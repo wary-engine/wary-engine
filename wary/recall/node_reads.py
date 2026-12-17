@@ -1,0 +1,1106 @@
+"""Deterministic exact-name resolution and exact-subject canonical reads.
+
+The batch cap bounds transport requests, never the matching population. Reads
+are separate queries, not an atomic or historical ingestion-state snapshot.
+"""
+import asyncio
+from collections import Counter
+import contextlib
+from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
+import json
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from uuid import UUID
+
+if __package__:
+    from wary.intake import owner
+else:
+    from wary.intake import owner
+
+MAX_BATCH = 50
+_WORD_RE = re.compile(r'\w+')
+_DATE_ONLY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_MAX_CATALOG_ENTRIES = 16
+
+
+def normalize_before(before: str | None) -> str | None:
+    """Validate and normalize an ISO-8601 `before` cutoff.
+
+    Accepts timezone-aware ISO timestamps unchanged and expands unambiguous ISO calendar dates
+    (`YYYY-MM-DD`) to midnight UTC (`YYYY-MM-DDT00:00:00+00:00`). Rejects naive clock timestamps
+    (missing timezone offset) and malformed values.
+    """
+    if before is None:
+        return None
+    if not isinstance(before, str) or len(before) > 64:
+        raise ValueError('Before requires a timezone-aware ISO timestamp (or YYYY-MM-DD date).')
+    raw = before.strip()
+    if not raw:
+        raise ValueError('Before requires a timezone-aware ISO timestamp (or YYYY-MM-DD date).')
+    try:
+        if _DATE_ONLY_RE.fullmatch(raw):
+            datetime.fromisoformat(raw)
+            return f'{raw}T00:00:00+00:00'
+        if datetime.fromisoformat(raw.replace('Z', '+00:00')).utcoffset() is None:
+            raise ValueError
+        return raw
+    except (ValueError, AttributeError):
+        raise ValueError('Before requires a timezone-aware ISO timestamp (or YYYY-MM-DD date).') from None
+_CATALOG_LOCK = threading.Lock()
+_ENTITY_CATALOG: dict[tuple[str, str, str], '_CatalogEntry'] = {}
+_SYNC_LOAD_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+_INFLIGHT_LOADS: dict[tuple[int, tuple[str, str, str]], asyncio.Task] = {}
+_CATALOG_GENERATION = 0
+
+
+def _side_citation(episode, edge):
+    return (owner.schema_text(f"({episode}.wary_screen_status IS NULL AND {episode}.wary_committed IS NULL AND "
+            f"(({episode}.wary_source_kind='article' AND {episode}.wary_body_sha256 IS NOT NULL AND "
+            f"{edge}.wary_contract='wary-link' AND {edge}.name='REFERENCE') OR ({episode}.wary_source_kind='email' "
+            f"AND {episode}.wary_contract='wary-email' AND {episode}.wary_body_hash IS NOT NULL AND {edge}.wary_contract='wary-email')))"))
+
+
+def _published_artifact_episode(alias, group='$group'):
+    return (owner.schema_text(f"{alias}.wary_source_kind='artifact' AND {alias}.wary_screen_status IS NULL AND {alias}.wary_body_sha256 IS NOT NULL "
+            f"AND EXISTS {{ MATCH (pubPart:ArtifactPassage {{group_id:{group}}})-[:PASSAGE_OF {{group_id:{group}}}]->"
+            f"(pubDoc:Artifact {{group_id:{group},wary_contract:'wary-artifact'}}) WHERE pubPart.episode={alias}.uuid AND "
+            f"pubPart.work=pubDoc.uuid AND pubPart.revision={alias}.wary_revision AND {alias}.wary_source_ref='document:' + pubDoc.wary_document_id }}"))
+
+
+def published_artifact_episode_for_passage(passage_alias, episode_alias, group='$group'):
+    """Fast O(1)-hop equivalent of `published_episode` when `passage_alias` is already a bound `ArtifactPassage`."""
+    screened = owner.schema_text(f"{episode_alias}.wary_screen_status IN ['screen_passed','sanitized_note']")
+    direct_artifact = owner.schema_text(
+        f"{episode_alias}.wary_committed IS NULL AND {episode_alias}.wary_source_kind='artifact' "
+        f"AND {episode_alias}.wary_screen_status IS NULL AND {episode_alias}.wary_body_sha256 IS NOT NULL "
+        f"AND {passage_alias}.revision={episode_alias}.wary_revision "
+        f"AND EXISTS {{ MATCH ({passage_alias})-[:PASSAGE_OF {{group_id:{group}}}]->"
+        f"(pubDoc:Artifact {{group_id:{group},wary_contract:'wary-artifact'}}) "
+        f"WHERE {passage_alias}.work=pubDoc.uuid "
+        f"AND {episode_alias}.wary_source_ref='document:' + pubDoc.wary_document_id }}"
+    )
+    return owner.schema_text(
+        f"({episode_alias}.group_id={group} AND (({episode_alias}.wary_committed = true AND {screened}) "
+        f"OR ({direct_artifact})))"
+    )
+
+
+def episode_before(node: str) -> str:
+    # Neo4j breaks ties between equal instants by timezone. Compare epoch seconds and nanos only.
+    return (f'($before IS NULL OR [{node}.valid_at.epochSeconds, {node}.valid_at.nanosecond] '
+            '< [datetime($before).epochSeconds, datetime($before).nanosecond])')
+
+
+def published_episode(alias, group='$group'):
+    """Published original evidence; derived accounts require their lifecycle reader."""
+    screened = owner.schema_text(f"{alias}.wary_screen_status IN ['screen_passed','sanitized_note']")
+    side_guard = owner.schema_text(
+        f"({alias}.wary_screen_status IS NULL AND "
+        f"(({alias}.wary_source_kind='article' AND {alias}.wary_body_sha256 IS NOT NULL) OR "
+        f"({alias}.wary_source_kind='email' AND {alias}.wary_contract='wary-email' AND {alias}.wary_body_hash IS NOT NULL)))"
+    )
+    citation = (
+        f"(({screened} OR {side_guard}) AND "
+        + owner.schema_text(
+            f"EXISTS {{ MATCH (:Entity {{group_id: {group}}})-[witness:RELATES_TO {{group_id: {group},wary_committed:true}}]->"
+            f"(:Entity {{group_id: {group}}}) WHERE {alias}.uuid IN witness.episodes AND "
+            f"({screened} OR {_side_citation(alias, 'witness')}) }}"
+        )
+        + ")"
+    )
+    artifact = _published_artifact_episode(alias, group)
+    email = (owner.schema_text(f"{alias}.wary_source_kind='email' AND {alias}.wary_contract='wary-email' AND {alias}.wary_screen_status IS NULL "
+             f"AND {alias}.wary_body_hash IS NOT NULL AND EXISTS {{ MATCH ({alias})-[:MENTIONS {{group_id:{group}}}]->"
+             f"(mail:Email {{group_id:{group},wary_contract:'wary-email'}})-[sent:RELATES_TO {{group_id:{group},wary_contract:'wary-email'}}]-"
+             f"(:Entity {{group_id: {group}}}) WHERE mail.wary_email_key={alias}.wary_email_key AND sent.name IN ['SENT','TO','CC','QUOTES'] "
+             f"AND sent.wary_email_key=mail.wary_email_key AND {alias}.uuid IN sent.episodes AND coalesce(sent.wary_committed,true) }}"))
+    return (owner.schema_text(f"({alias}.group_id={group} AND NOT ("
+            f"coalesce({alias}.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+            f"AND CASE WHEN {alias}.wary_committed IS NOT NULL "
+            f"THEN {alias}.wary_committed AND {screened} ELSE (({artifact}) OR ({email}) OR ({citation})) END)"))
+
+
+def published_edge(alias, group='$group'):
+    """Legacy relations require a screened episode's reciprocal citation. Explicit false is final."""
+    return (owner.schema_text(f"({alias}.group_id = {group} AND startNode({alias}).group_id = {group} "
+            f"AND endNode({alias}).group_id = {group} AND ({alias}.wary_committed = true OR "
+            f"({alias}.wary_committed IS NULL AND EXISTS {{ MATCH (vouched:Episodic {{group_id:{group},wary_committed:true}}) "
+            f"WHERE vouched.wary_screen_status = 'screen_passed' AND {alias}.uuid IN vouched.entity_edges }})) "
+            f"AND NOT EXISTS {{ UNWIND coalesce({alias}.episodes, []) AS cited WITH cited WHERE NOT EXISTS {{ "
+            f"MATCH (w:Episodic {{group_id:{group},uuid:cited}}) WHERE (w.wary_screen_status IN ['screen_passed','sanitized_note'] "
+            f"AND coalesce(w.wary_committed,true)) OR {_side_citation('w', alias)} "
+            f"OR ({_published_artifact_episode('w', group)}) }} RETURN cited }})"))
+
+
+def published_node(alias, group='$group'):
+    """A staged entity becomes discoverable through a published edge or a published source mention."""
+    return (owner.schema_text(f"({alias}.group_id = {group} AND (EXISTS {{ MATCH ({alias})-[link:RELATES_TO {{group_id:{group},"
+            f"wary_committed:true}}]-(peer:Entity {{group_id: {group}}}) WHERE {published_edge('link', group)} }} "
+            f"OR EXISTS {{ MATCH (ep:Episodic)-[pubMention:MENTIONS {{group_id:{group}}}]->"
+            f"({alias}) WHERE coalesce(pubMention.wary_committed,true) AND ") + published_episode('ep', group) + owner.schema_text(" } OR "
+            f"({alias}:Artifact AND {alias}.wary_contract='wary-artifact' AND EXISTS {{ MATCH (pass:ArtifactPassage "
+            f"{{group_id:{group}}})-[:PASSAGE_OF {{group_id:{group}}}]->({alias}) MATCH (revision:Episodic "
+            f"{{group_id:{group},uuid:pass.episode}}) WHERE revision.wary_source_kind='artifact' AND "
+            f"revision.wary_source_ref='document:' + {alias}.wary_document_id AND revision.wary_body_sha256 IS NOT NULL AND "
+            f"revision.wary_revision=pass.revision AND pass.work={alias}.uuid AND "
+            f"((revision.wary_committed IS NULL AND revision.wary_screen_status IS NULL) OR "
+            f"(revision.wary_committed=true AND revision.wary_screen_status IN ['screen_passed','sanitized_note'])) }})))"))
+
+DEFAULT_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT')
+ORDERING = 'source valid_at DESC, nulls last, edge UUID ASC; not authority or relevance'
+
+# Return native domain properties without pulling the potentially enormous
+# embedding vectors into ordinary entity-resolution responses.
+PROPERTY_COLUMNS = (owner.schema_text("n { .wary_contract, .wary_scope, .wary_url, .wary_attribute_evidence } AS attributes, "
+    "[k IN keys(n) WHERE NOT k IN ['uuid','name','group_id','summary','created_at','labels'] "
+    "AND NOT k STARTS WITH 'wary_' AND NOT k ENDS WITH '_embedding' | [k, n[k]]] AS domain_properties"))
+
+
+def _attributes(row):
+    result = dict(row.get('attributes') or {})
+    result.update(dict(row.get('domain_properties') or []))
+    return result
+
+
+CATALOG_WATERMARK_QUERY = (
+    'RETURN count { MATCH (:Entity {group_id: $group}) } AS entity_count, '
+    'count { MATCH (:Episodic {group_id: $group}) } AS episode_count, '
+    'count { MATCH ()-[:RELATES_TO {group_id: $group}]->() } AS edge_count'
+)
+
+# Set-based equivalent of `MATCH (n:Entity {group_id: $group}) WHERE published_node('n')`.
+# Pre-collects the small artifact and null-committed episode sets once instead of evaluating
+# nested EXISTS scans per entity, cutting cold catalog load from >60s to ~2.5s on ~26k entities.
+CATALOG_LOAD_QUERY = (
+    owner.schema_text(
+        "OPTIONAL MATCH (pass:ArtifactPassage {group_id: $group})-[:PASSAGE_OF {group_id: $group}]->"
+        "(doc:Artifact {group_id: $group, wary_contract: 'wary-artifact'}) "
+        "OPTIONAL MATCH (rev:Episodic {group_id: $group, uuid: pass.episode}) "
+        "WHERE NOT (coalesce(rev.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+        "AND rev.wary_source_kind = 'artifact' AND rev.wary_body_sha256 IS NOT NULL "
+        "AND rev.wary_revision = pass.revision AND pass.work = doc.uuid "
+        "AND rev.wary_source_ref = 'document:' + doc.wary_document_id "
+        "WITH collect(DISTINCT CASE WHEN rev IS NOT NULL AND rev.wary_screen_status IS NULL THEN rev.uuid END) AS pub_art_eps_raw, "
+        "collect(DISTINCT CASE WHEN rev IS NOT NULL AND ((rev.wary_committed IS NULL AND rev.wary_screen_status IS NULL) "
+        "OR (rev.wary_committed = true AND rev.wary_screen_status IN ['screen_passed','sanitized_note'])) "
+        "THEN doc.uuid END) AS pub_art_nodes_raw "
+        "WITH [x IN pub_art_eps_raw WHERE x IS NOT NULL] AS pub_art_eps, "
+        "[x IN pub_art_nodes_raw WHERE x IS NOT NULL] AS pub_art_nodes "
+        "OPTIONAL MATCH (ne:Episodic {group_id: $group}) "
+        "WHERE ne.wary_committed IS NULL "
+        "AND NOT (coalesce(ne.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+        "AND (ne.wary_screen_status IN ['screen_passed','sanitized_note'] "
+        "OR (ne.wary_screen_status IS NULL AND ("
+        "(ne.wary_source_kind = 'article' AND ne.wary_body_sha256 IS NOT NULL) "
+        "OR (ne.wary_source_kind = 'email' AND ne.wary_contract = 'wary-email' AND ne.wary_body_hash IS NOT NULL)))) "
+        "WITH pub_art_eps, pub_art_nodes, collect(DISTINCT ne.uuid) AS candidate_null_eps "
+        "CALL (pub_art_eps, pub_art_nodes, candidate_null_eps) { "
+        "MATCH (ep:Episodic {group_id: $group})-[m:MENTIONS {group_id: $group}]->(n:Entity {group_id: $group}) "
+        "WHERE ep.wary_committed = true AND ep.wary_screen_status IN ['screen_passed','sanitized_note'] "
+        "AND NOT (coalesce(ep.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+        "AND coalesce(m.wary_committed, true) "
+        "RETURN DISTINCT n "
+        "UNION "
+        "MATCH (a:Entity {group_id: $group})-[r:RELATES_TO {group_id: $group, wary_committed: true}]->(b:Entity {group_id: $group}) "
+        "WHERE NOT EXISTS { "
+        "UNWIND coalesce(r.episodes, []) AS cited WITH cited WHERE NOT EXISTS { "
+        "MATCH (w:Episodic {group_id: $group, uuid: cited}) "
+        "WHERE (w.wary_screen_status IN ['screen_passed','sanitized_note'] AND coalesce(w.wary_committed, true)) "
+        "OR "
+    ) + _side_citation('w', 'r') + owner.schema_text(
+        " OR w.uuid IN pub_art_eps } RETURN cited } "
+        "UNWIND [a, b] AS n "
+        "RETURN DISTINCT n "
+        "UNION "
+        "UNWIND pub_art_nodes AS uid "
+        "MATCH (n:Entity {group_id: $group, uuid: uid}) "
+        "RETURN DISTINCT n "
+        "UNION "
+        "UNWIND pub_art_eps AS uid "
+        "MATCH (ep:Episodic {group_id: $group, uuid: uid})-[m:MENTIONS {group_id: $group}]->(n:Entity {group_id: $group}) "
+        "WHERE ep.wary_committed IS NULL AND NOT (coalesce(ep.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+        "AND coalesce(m.wary_committed, true) "
+        "RETURN DISTINCT n "
+        "UNION "
+        "MATCH (ep:Episodic {group_id: $group})-[:MENTIONS {group_id: $group}]->"
+        "(mail:Email {group_id: $group, wary_contract: 'wary-email'})-"
+        "[sent:RELATES_TO {group_id: $group, wary_contract: 'wary-email'}]-(:Entity {group_id: $group}) "
+        "WHERE ep.wary_committed IS NULL AND NOT (coalesce(ep.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+        "AND ep.wary_source_kind = 'email' AND ep.wary_contract = 'wary-email' "
+        "AND ep.wary_screen_status IS NULL AND ep.wary_body_hash IS NOT NULL "
+        "AND mail.wary_email_key = ep.wary_email_key AND sent.name IN ['SENT','TO','CC','QUOTES'] "
+        "AND sent.wary_email_key = mail.wary_email_key AND ep.uuid IN sent.episodes "
+        "AND coalesce(sent.wary_committed, true) "
+        "MATCH (ep)-[m:MENTIONS {group_id: $group}]->(n:Entity {group_id: $group}) "
+        "WHERE coalesce(m.wary_committed, true) "
+        "RETURN DISTINCT n "
+        "UNION "
+        "MATCH (:Entity {group_id: $group})-[witness:RELATES_TO {group_id: $group, wary_committed: true}]->(:Entity {group_id: $group}) "
+        "UNWIND coalesce(witness.episodes, []) AS cited "
+        "WITH witness, cited "
+        "WHERE cited IN candidate_null_eps "
+        "MATCH (ep:Episodic {group_id: $group, uuid: cited}) "
+        "WHERE NOT (coalesce(ep.wary_source_ref,'') STARTS WITH 'document:context-account/') "
+        "AND (ep.wary_screen_status IN ['screen_passed','sanitized_note'] OR "
+    ) + _side_citation('ep', 'witness') + owner.schema_text(
+        ") MATCH (ep)-[m:MENTIONS {group_id: $group}]->(n:Entity {group_id: $group}) "
+        "WHERE coalesce(m.wary_committed, true) "
+        "RETURN DISTINCT n "
+        "} "
+        "WITH DISTINCT n "
+        "RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, "
+        "coalesce(n.wary_aliases, []) AS aliases, "
+    ) + PROPERTY_COLUMNS
+)
+
+
+def _catalog_ttl() -> float:
+    return max(0.0, float(owner.env('ENTITY_CATALOG_TTL', '300')))
+
+
+def _catalog_watermark_ttl() -> float:
+    return max(0.0, float(owner.env('ENTITY_CATALOG_WATERMARK_TTL', '15')))
+
+
+def _catalog_refresh_wait() -> float:
+    return max(0.0, float(owner.env('ENTITY_CATALOG_REFRESH_WAIT', '0.25')))
+
+
+def supports_catalog(driver) -> bool:
+    """Use the in-memory per-group entity catalog for live Neo4j/Graphiti drivers (or opt-in test drivers)."""
+    if driver is None:
+        return False
+    if owner.env('ENTITY_CATALOG', 'on').strip().lower() in ('0', 'false', 'off', 'no'):
+        return False
+    explicit = getattr(driver, '_wary_catalog_enabled', None)
+    if explicit is not None:
+        return bool(explicit)
+    return any(
+        (getattr(cls, '__module__', '') or '').startswith(('neo4j.', 'graphiti_core.'))
+        for cls in type(driver).__mro__
+    )
+
+
+@lru_cache(maxsize=8192)
+def _mention_pattern(name: str) -> re.Pattern:
+    return re.compile(r'(?<!\w)(?<!\w-)' + re.escape(name) + r'(?!\w)(?!-\w)', re.IGNORECASE)
+
+
+def _row_field(row, key, default=None):
+    try:
+        return row[key]
+    except (KeyError, TypeError, IndexError):
+        return default
+
+
+def _watermark_from_rows(rows) -> tuple[int, int, int] | None:
+    if not rows:
+        return None
+    first = rows[0]
+    ec = _row_field(first, 'entity_count')
+    ep = _row_field(first, 'episode_count')
+    rc = _row_field(first, 'edge_count')
+    if ec is None or ep is None or rc is None:
+        return None
+    return (int(ec), int(ep), int(rc))
+
+
+class EntityCatalog:
+    """Immutable in-memory index over all published Entity nodes for one group.
+
+    Supports O(1) exact name/alias lookups (`resolve_nodes`), rarest-token inverted-index
+    word-boundary mention matching (`resolve_mentions`), zero-query Project/Topic filtering
+    (`projects`), and fast substring search (`search_substring`).
+    """
+
+    __slots__ = ('entities', 'by_exact', 'projects', '_by_token', '_symbol_entries', '_search_rows')
+
+    def __init__(self, entities: list[dict], by_exact: dict[str, list[int]], projects: list[dict],
+                 by_token: dict[str, list[tuple[int, str, str, str]]],
+                 symbol_entries: list[tuple[int, str, str, str]],
+                 search_rows: list[tuple[int, str, tuple[str, ...]]]):
+        self.entities = entities
+        self.by_exact = by_exact
+        self.projects = projects
+        self._by_token = by_token
+        self._symbol_entries = symbol_entries
+        self._search_rows = search_rows
+
+    @classmethod
+    def from_rows(cls, rows) -> 'EntityCatalog':
+        from wary.recall.url_fields import extract_url_fields
+
+        entities: list[dict] = []
+        by_exact: dict[str, list[int]] = {}
+        projects: list[dict] = []
+        search_rows: list[tuple[int, str, tuple[str, ...]]] = []
+        raw_entries: list[tuple[int, str, str, str, tuple[str, ...]]] = []
+        df: Counter[str] = Counter()
+
+        for row in rows:
+            uid = _row_field(row, 'uuid')
+            name = _row_field(row, 'name')
+            labels = list(_row_field(row, 'labels') or [])
+            aliases = list(_row_field(row, 'aliases') or [])
+            attrs = _attributes(row) if isinstance(row, dict) else _attributes(dict(row))
+            idx = len(entities)
+            seen_exact: set[str] = set()
+            low_name = name.lower() if isinstance(name, str) else ''
+            if isinstance(name, str):
+                seen_exact.add(low_name)
+                by_exact.setdefault(low_name, []).append(idx)
+            low_aliases: list[str] = []
+            for a in aliases:
+                if isinstance(a, str):
+                    al = a.lower()
+                    low_aliases.append(al)
+                    if al not in seen_exact:
+                        seen_exact.add(al)
+                        by_exact.setdefault(al, []).append(idx)
+
+            # Deterministic URL/domain/stem indexing (zero LLM calls; does not mutate stored aliases).
+            url_sources = [v for k in (owner.prop('url'), 'url') if isinstance((v := attrs.get(k)), str) and v]
+            if isinstance(name, str) and ('://' in name or '.' in name):
+                url_sources.append(name)
+            url_terms: list[str] = []
+            if url_sources:
+                extracted = extract_url_fields(' '.join(url_sources))
+                for term in (*extracted.domains, *extracted.domain_stems, *extracted.repo_slugs):
+                    tl = term.lower()
+                    if tl not in seen_exact:
+                        seen_exact.add(tl)
+                        by_exact.setdefault(tl, []).append(idx)
+                        url_terms.append(term)
+                        low_aliases.append(tl)
+            entities.append(dict(
+                uuid=uid, name=name, labels=labels, aliases=aliases,
+                url_terms=tuple(url_terms), attributes=attrs,
+            ))
+            search_rows.append((idx, low_name, tuple(low_aliases)))
+
+            if ('Project' in labels or 'Topic' in labels) and isinstance(uid, str) and uid and isinstance(name, str) and name:
+                projects.append(dict(uuid=uid, name=name, aliases=[a for a in aliases if isinstance(a, str)]))
+
+            for stored, basis in [(name, 'name'), *[(a, 'alias') for a in aliases], *[(u, 'alias') for u in url_terms]]:
+                if not isinstance(stored, str) or not stored.strip():
+                    continue
+                needle = stored.lower()
+                toks = tuple(dict.fromkeys(_WORD_RE.findall(needle)))
+                for tok in toks:
+                    df[tok] += 1
+                raw_entries.append((idx, stored, needle, basis, toks))
+
+        by_token: dict[str, list[tuple[int, str, str, str]]] = {}
+        symbol_entries: list[tuple[int, str, str, str]] = []
+        for idx, stored, needle, basis, toks in raw_entries:
+            entry = (idx, stored, needle, basis)
+            if not toks:
+                symbol_entries.append(entry)
+            else:
+                rarest = min(toks, key=lambda t: (df[t], -len(t), t))
+                by_token.setdefault(rarest, []).append(entry)
+
+        return cls(entities, by_exact, projects, by_token, symbol_entries, search_rows)
+
+    def resolve_nodes(self, requested: list[str]) -> list[dict]:
+        results = []
+        for name in requested:
+            req_low = name.lower()
+            matches = []
+            for idx in self.by_exact.get(req_low, ()):
+                e = self.entities[idx]
+                en = e['name']
+                aliases = e['aliases']
+                url_terms = e.get('url_terms', ())
+                name_match = isinstance(en, str) and en.lower() == req_low
+                matched_aliases = [a for a in aliases if isinstance(a, str) and a.lower() == req_low]
+                matched_url_terms = [u for u in url_terms if isinstance(u, str) and u.lower() == req_low]
+                if not name_match and not matched_aliases and not matched_url_terms:
+                    continue
+                if matched_url_terms:
+                    matched_aliases = [*matched_aliases, *matched_url_terms]
+                matches.append(dict(
+                    uuid=e['uuid'],
+                    name=en,
+                    labels=list(e['labels']),
+                    aliases=list(aliases),
+                    matched_aliases=matched_aliases,
+                    attributes=dict(e['attributes']),
+                    types=sorted(x for x in e['labels'] if x != 'Entity'),
+                    match_basis=(['name'] if name_match else []) + (['alias'] if matched_aliases else []),
+                ))
+            matches.sort(key=lambda m: (m['name'] or '', m['uuid'] or ''))
+            results.append(dict(requested=name, matches=matches, match_count=len(matches),
+                                ambiguous=len(matches) > 1, truncated=False))
+        return results
+
+    def resolve_mentions(self, requested: list[str]) -> list[dict]:
+        lowered = [text.lower() for text in requested]
+        found_by_entity: dict[int, list[dict]] = {}
+        by_token = self._by_token
+        symbols = self._symbol_entries
+
+        for index, (text, low) in enumerate(zip(requested, lowered)):
+            text_tokens = set(_WORD_RE.findall(low))
+            candidates: list[tuple[int, str, str, str]] = []
+            for tok in text_tokens:
+                bucket = by_token.get(tok)
+                if bucket:
+                    candidates.extend(bucket)
+            if symbols:
+                candidates.extend(symbols)
+            for idx, stored, needle, basis in candidates:
+                if needle not in low:
+                    continue
+                pattern = _mention_pattern(stored)
+                hits = None
+                for hit in pattern.finditer(text):
+                    if hits is None:
+                        hits = found_by_entity.setdefault(idx, [])
+                    hits.append(dict(text_index=index, start=hit.start(), end=hit.end(),
+                                     matched=hit.group(), stored=stored, basis=basis))
+
+        matches = []
+        for idx, found in found_by_entity.items():
+            e = self.entities[idx]
+            found.sort(key=lambda x: (x['text_index'], x['start'], -(x['end'] - x['start']), x['stored']))
+            matches.append(dict(uuid=e['uuid'], name=e['name'], labels=list(e['labels']),
+                                aliases=list(e['aliases']), attributes=dict(e['attributes']),
+                                mentions=found))
+        matches.sort(key=lambda x: (x['mentions'][0]['text_index'], x['mentions'][0]['start'],
+                                    -(x['mentions'][0]['end'] - x['mentions'][0]['start']),
+                                    x['name'] or '', x['uuid'] or ''))
+        return matches
+
+    def search_substring(self, q: str, limit: int = 51) -> list[dict]:
+        ql = q.lower()
+        hits = []
+        for idx, low_name, low_aliases in self._search_rows:
+            if ql == low_name:
+                rank = 0
+            elif ql in low_aliases:
+                rank = 1
+            elif ql in low_name or any(ql in a for a in low_aliases):
+                rank = 2
+            else:
+                continue
+            e = self.entities[idx]
+            hits.append((rank, e['name'] or '', e['uuid'] or '', e))
+        hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        out = []
+        for rank, _, _, e in hits[:limit]:
+            out.append(dict(
+                uuid=e['uuid'],
+                name=e['name'],
+                labels=list(e['labels']),
+                scope=e['attributes'].get(owner.prop('scope')),
+                aliases=list(e['aliases']),
+                _rank=rank,
+            ))
+        return out
+
+    def matching_projects(self, pattern: re.Pattern, *, label: str = 'Project') -> list[dict]:
+        out = []
+        for e in self.entities:
+            if label not in e['labels']:
+                continue
+            name = e['name']
+            aliases = [a for a in e['aliases'] if isinstance(a, str)]
+            if (isinstance(name, str) and pattern.fullmatch(name)) or any(pattern.fullmatch(a) for a in aliases):
+                out.append(dict(uuid=e['uuid'], name=name, aliases=aliases))
+        return out
+
+
+@dataclass
+class _CatalogEntry:
+    catalog: EntityCatalog
+    watermark: tuple[int, int, int] | None
+    loaded_at: float
+    checked_at: float
+
+
+def _catalog_cache_key(driver, group: str, database: str | None, cache_key: str | None) -> tuple[str, str, str]:
+    target = cache_key if cache_key is not None else f'driver:{id(driver)}'
+    bound = getattr(driver, '_database', None)
+    return (target, database or (bound if isinstance(bound, str) else ''), group)
+
+
+def cached_entity_count(driver, group: str, *, database: str | None = None) -> int | None:
+    """Return None on a cold cache, or the size of this driver's bound database/group catalog."""
+    with _CATALOG_LOCK:
+        entry = _ENTITY_CATALOG.get(_catalog_cache_key(driver, group, database, None))
+        return len(entry.catalog.entities) if entry is not None else None
+
+
+def _store_catalog(key: tuple[str, str, str], entry: _CatalogEntry) -> None:
+    with _CATALOG_LOCK:
+        _ENTITY_CATALOG[key] = entry
+        if len(_ENTITY_CATALOG) > _MAX_CATALOG_ENTRIES:
+            oldest = min(_ENTITY_CATALOG.items(), key=lambda kv: kv[1].checked_at)[0]
+            if oldest != key:
+                _ENTITY_CATALOG.pop(oldest, None)
+
+
+def invalidate_catalog(group: str | None = None) -> int:
+    """Clear cached entity catalogs for one group (or all groups when group is None)."""
+    global _CATALOG_GENERATION
+    with _CATALOG_LOCK:
+        _CATALOG_GENERATION += 1
+        if group is None:
+            removed = len(_ENTITY_CATALOG)
+            _ENTITY_CATALOG.clear()
+            _INFLIGHT_LOADS.clear()
+            return removed
+        keys = [k for k in _ENTITY_CATALOG if k[2] == group]
+        for k in keys:
+            _ENTITY_CATALOG.pop(k, None)
+        inflight_keys = [tk for tk in _INFLIGHT_LOADS if tk[1][2] == group]
+        for tk in inflight_keys:
+            _INFLIGHT_LOADS.pop(tk, None)
+        return len(keys)
+
+
+def _sync_reload_lock(key: tuple[str, str, str]) -> threading.Lock:
+    with _CATALOG_LOCK:
+        lock = _SYNC_LOAD_LOCKS.get(key)
+        if lock is None:
+            if len(_SYNC_LOAD_LOCKS) >= _MAX_CATALOG_ENTRIES * 4:
+                _SYNC_LOAD_LOCKS.clear()
+            lock = threading.Lock()
+            _SYNC_LOAD_LOCKS[key] = lock
+        return lock
+
+
+def _consume_task_exception(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+
+
+async def catalog_for_group(driver, group: str, *, database: str | None = None,
+                            cache_key: str | None = None) -> EntityCatalog:
+    """Load or reuse the published entity catalog for `group`, using stale-while-revalidate on warm caches.
+
+    Slow catalog reloads (e.g. 27k+ entities after background ingestion writes) run inside a detached
+    background task shielded from per-request hook timeouts and build the token index off the event loop,
+    preventing caller-cancellation livelocks when hook budgets are shorter than a full catalog load.
+    """
+    key = _catalog_cache_key(driver, group, database, cache_key)
+    ttl = _catalog_ttl()
+    wm_ttl = _catalog_watermark_ttl()
+    now = time.monotonic()
+    route = {'database_': database} if database else {}
+
+    if ttl <= 0:
+        rows, _, _ = await driver.execute_query(CATALOG_LOAD_QUERY, group=group, routing_='r', **route)
+        return await asyncio.to_thread(EntityCatalog.from_rows, rows)
+
+    with _CATALOG_LOCK:
+        entry = _ENTITY_CATALOG.get(key)
+    if entry is not None and (now - entry.loaded_at) < ttl and (now - entry.checked_at) < wm_ttl:
+        return entry.catalog
+
+    loop = asyncio.get_running_loop()
+    task_key = (id(loop), key)
+
+    async def _refresh(existing: _CatalogEntry | None, expected_gen: int) -> EntityCatalog:
+        try:
+            checked = time.monotonic()
+            wm_rows, _, _ = await driver.execute_query(CATALOG_WATERMARK_QUERY, group=group, routing_='r', **route)
+            wm = _watermark_from_rows(wm_rows)
+            # Counts detect structural changes between full loads. Renames and alias edits keep the counts.
+            if (existing is not None and checked - existing.loaded_at < ttl
+                    and wm is not None and wm == existing.watermark):
+                with _CATALOG_LOCK:
+                    if _CATALOG_GENERATION == expected_gen and _ENTITY_CATALOG.get(key) is existing:
+                        existing.checked_at = checked
+                return existing.catalog
+            rows, _, _ = await driver.execute_query(CATALOG_LOAD_QUERY, group=group, routing_='r', **route)
+            catalog = await asyncio.to_thread(EntityCatalog.from_rows, rows)
+            loaded = time.monotonic()
+            with _CATALOG_LOCK:
+                if _CATALOG_GENERATION == expected_gen:
+                    _ENTITY_CATALOG[key] = _CatalogEntry(catalog=catalog, watermark=wm, loaded_at=loaded, checked_at=loaded)
+                    if len(_ENTITY_CATALOG) > _MAX_CATALOG_ENTRIES:
+                        oldest = min(_ENTITY_CATALOG.items(), key=lambda kv: kv[1].checked_at)[0]
+                        if oldest != key:
+                            _ENTITY_CATALOG.pop(oldest, None)
+            return catalog
+        except Exception:
+            if existing is not None:
+                with _CATALOG_LOCK:
+                    if _CATALOG_GENERATION == expected_gen and _ENTITY_CATALOG.get(key) is existing:
+                        existing.checked_at = time.monotonic()
+            raise
+        finally:
+            current = asyncio.current_task()
+            with _CATALOG_LOCK:
+                if _INFLIGHT_LOADS.get(task_key) is current:
+                    _INFLIGHT_LOADS.pop(task_key, None)
+
+    with _CATALOG_LOCK:
+        entry = _ENTITY_CATALOG.get(key)
+        now = time.monotonic()
+        if entry is not None and (now - entry.loaded_at) < ttl and (now - entry.checked_at) < wm_ttl:
+            return entry.catalog
+        task = _INFLIGHT_LOADS.get(task_key)
+        already_running = task is not None and not task.done() and task.get_loop() is loop
+        if not already_running:
+            if len(_INFLIGHT_LOADS) >= _MAX_CATALOG_ENTRIES * 4:
+                for tk, t in list(_INFLIGHT_LOADS.items()):
+                    if t.done():
+                        _INFLIGHT_LOADS.pop(tk, None)
+            gen = _CATALOG_GENERATION
+            task = loop.create_task(_refresh(entry, gen))
+            task.add_done_callback(_consume_task_exception)
+            _INFLIGHT_LOADS[task_key] = task
+
+    # Warm cache with refresh already running: serve immediately with zero added wait.
+    if entry is not None and already_running:
+        return entry.catalog
+
+    # Warm cache starting a refresh: allow fast watermark checks / small reloads to complete inline
+    # within the short grace cap, then serve the warm catalog while the detached task finishes in background.
+    if entry is not None:
+        wait_cap = _catalog_refresh_wait()
+        if wait_cap <= 0:
+            return entry.catalog
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), wait_cap)
+        except (asyncio.TimeoutError, TimeoutError):
+            return entry.catalog
+        except Exception:
+            return entry.catalog
+
+    # Cold cache: shield the shared load task so a short hook timeout does not cancel it before storing.
+    return await asyncio.shield(task)
+
+
+def _run_sync(driver_or_session, query: str, group: str, database: str | None) -> list[dict]:
+    if hasattr(driver_or_session, 'run'):
+        return driver_or_session.run(query, group=group).data()
+    kwargs = {'database_': database} if database else {}
+    res = driver_or_session.execute_query(query, {'group': group}, **kwargs)
+    return [r.data() if hasattr(r, 'data') else dict(r) for r in res.records]
+
+
+def sync_catalog_for_group(driver_or_session, group: str, *, database: str | None = None,
+                           cache_key: str | None = None) -> EntityCatalog:
+    """Synchronous counterpart to `catalog_for_group` for Neo4j Session / sync Driver callers."""
+    key = _catalog_cache_key(driver_or_session, group, database, cache_key)
+    ttl = _catalog_ttl()
+    wm_ttl = _catalog_watermark_ttl()
+    now = time.monotonic()
+
+    if ttl > 0:
+        with _CATALOG_LOCK:
+            entry = _ENTITY_CATALOG.get(key)
+        if entry is not None and (now - entry.loaded_at) < ttl and (now - entry.checked_at) < wm_ttl:
+            return entry.catalog
+
+    with _sync_reload_lock(key):
+        now = time.monotonic()
+        with _CATALOG_LOCK:
+            entry = _ENTITY_CATALOG.get(key)
+        if ttl > 0 and entry is not None and (now - entry.loaded_at) < ttl and (now - entry.checked_at) < wm_ttl:
+            return entry.catalog
+        wm = _watermark_from_rows(_run_sync(driver_or_session, CATALOG_WATERMARK_QUERY, group, database))
+        if entry is not None and now - entry.loaded_at < ttl and wm is not None and wm == entry.watermark:
+            with _CATALOG_LOCK:
+                if _ENTITY_CATALOG.get(key) is entry:
+                    entry.checked_at = now
+            return entry.catalog
+        rows = _run_sync(driver_or_session, CATALOG_LOAD_QUERY, group, database)
+        catalog = EntityCatalog.from_rows(rows)
+        loaded = time.monotonic()
+        _store_catalog(key, _CatalogEntry(catalog=catalog, watermark=wm, loaded_at=loaded, checked_at=loaded))
+        return catalog
+
+
+def _batch(values, label):
+    if not isinstance(values, list) or not 1 <= len(values) <= MAX_BATCH:
+        raise ValueError(f'Request between 1 and {MAX_BATCH} {label}.')
+    if any(not isinstance(v, str) or not v.strip() for v in values):
+        raise ValueError(f'{label} must be nonempty strings.')
+    return list(dict.fromkeys(values))
+
+
+async def resolve_nodes(driver, group, names):
+    requested = _batch(names, 'names')
+    if supports_catalog(driver):
+        catalog = await catalog_for_group(driver, group)
+        results = catalog.resolve_nodes(requested)
+    else:
+        rows, _, _ = await driver.execute_query(
+            owner.schema_text('UNWIND $names AS requested MATCH (n:Entity {group_id: $group}) '
+            'WHERE (toLower(n.name) = toLower(requested) OR '
+            'any(a IN coalesce(n.wary_aliases, []) WHERE toLower(a) = toLower(requested))) AND ') + published_node('n') + owner.schema_text(' '
+            'RETURN requested, n.uuid AS uuid, n.name AS name, labels(n) AS labels, '
+            'coalesce(n.wary_aliases, []) AS aliases, ')
+            + PROPERTY_COLUMNS + owner.schema_text(', '
+            'toLower(n.name) = toLower(requested) AS name_match, '
+            '[a IN coalesce(n.wary_aliases, []) WHERE toLower(a) = toLower(requested)] AS matched_aliases '
+            'ORDER BY requested, name, uuid'), group=group, names=requested, routing_='r')
+        results = []
+        for name in requested:
+            matches = []
+            for row in rows:
+                if row['requested'] != name:
+                    continue
+                candidate = {k: row[k] for k in ('uuid', 'name', 'labels', 'aliases', 'matched_aliases')}
+                candidate['attributes'] = _attributes(row)
+                candidate['types'] = sorted(x for x in row['labels'] if x != 'Entity')
+                candidate['match_basis'] = (['name'] if row['name_match'] else []) + (['alias'] if row['matched_aliases'] else [])
+                matches.append(candidate)
+            results.append(dict(requested=name, matches=matches, match_count=len(matches),
+                                ambiguous=len(matches) > 1, truncated=False))
+    return dict(group=group, results=results, requested_count=len(names), unique_request_count=len(requested),
+                batch_limit=MAX_BATCH, scope='case-insensitive whole stored name or alias equality',
+                limitations=['Matching is not session referent binding; no candidate is automatically selected.'])
+
+
+async def resolve_mentions(driver, group, texts):
+    """Find whole stored names/aliases in bounded text; return every matching typed identity."""
+    requested = _batch(texts, 'texts')
+    if any(len(text) > 12000 for text in requested):
+        raise ValueError('Each mention text is limited to 12000 characters.')
+    if supports_catalog(driver):
+        catalog = await catalog_for_group(driver, group)
+        matches = catalog.resolve_mentions(requested)
+    else:
+        lowered = [text.lower() for text in requested]
+        rows, _, _ = await driver.execute_query(
+            owner.schema_text('MATCH (n:Entity {group_id: $group}) '
+            'WHERE any(t IN $lowered WHERE (n.name IS NOT NULL AND n.name <> "" AND t CONTAINS toLower(n.name)) OR '
+            'any(a IN coalesce(n.wary_aliases, []) WHERE a IS NOT NULL AND a <> "" AND t CONTAINS toLower(a))) AND ')
+            + published_node('n') + owner.schema_text(' '
+            'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, '
+            'coalesce(n.wary_aliases, []) AS aliases, ')
+            + PROPERTY_COLUMNS,
+            group=group, lowered=lowered, routing_='r')
+        matches = []
+        for row in rows:
+            names = [(row.get('name'), 'name')] + [(a, 'alias') for a in (row.get('aliases') or [])]
+            found = []
+            for name, basis in names:
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                needle = name.lower()
+                targets = [(index, text) for index, (text, low) in enumerate(zip(requested, lowered)) if needle in low]
+                if not targets:
+                    continue
+                pattern = _mention_pattern(name)
+                for index, text in targets:
+                    for hit in pattern.finditer(text):
+                        found.append(dict(text_index=index, start=hit.start(), end=hit.end(),
+                                          matched=hit.group(), stored=name, basis=basis))
+            if found:
+                found.sort(key=lambda x: (x['text_index'], x['start'], -(x['end'] - x['start']), x['stored']))
+                matches.append(dict(uuid=row['uuid'], name=row['name'], labels=row['labels'],
+                                    aliases=row.get('aliases') or [], attributes=_attributes(row),
+                                    mentions=found))
+        matches.sort(key=lambda x: (x['mentions'][0]['text_index'], x['mentions'][0]['start'],
+                                    -(x['mentions'][0]['end'] - x['mentions'][0]['start']), x['name'], x['uuid']))
+    return dict(group=group, matches=matches, unique_texts=requested,
+                requested_count=len(texts), unique_request_count=len(requested),
+                truncated=False, scope='case-insensitive stored name/alias matches at Unicode word boundaries',
+                limitations=['Text matches are candidate identities, not session referent binding.',
+                             'Database lowercase substring prefilter and Python Unicode boundaries may differ for some scripts.',
+                             'Node catalog and later claim reads are separate snapshots.'])
+
+
+async def get_node_links(driver, group, node_uuids, *, before=None, include_incoming_members=False):
+    """Bounded outgoing assistant-family links, project placements, and reviewed containment links."""
+    if type(include_incoming_members) is not bool:
+        raise ValueError('include_incoming_members must be a boolean.')
+    requested = _batch(node_uuids, 'node UUIDs')
+    try:
+        if any(str(UUID(v)) != v for v in requested):
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise ValueError('Node IDs must be canonical UUID strings.') from None
+    if before is not None:
+        before = normalize_before(before)
+        return dict(group=group, links=[], requested_count=len(node_uuids), unique_request_count=len(requested),
+                    withheld='Structural links have no source-time provenance; not used for historical cutoff.')
+    rows, _, _ = await driver.execute_query(
+        owner.schema_text('MATCH (a:Entity:Assistant {group_id: $group})-[r:VARIANT_OF]->'
+        '(b:Entity:Assistant {group_id: $group}) '
+        'WHERE a.uuid IN $uuids AND r.group_id = $group AND r.wary_contract = $contract '
+        'RETURN a.uuid AS from_uuid, a.name AS from_name, labels(a) AS from_labels, '
+        'r.uuid AS edge_uuid, b.uuid AS to_uuid, b.name AS to_name, labels(b) AS to_labels '
+        'ORDER BY from_uuid, to_uuid, edge_uuid'), group=group, uuids=requested,
+        contract=owner.contract('assistant-family'), routing_='r')
+    links = [dict(from_node=dict(uuid=r['from_uuid'], name=r['from_name'], labels=r['from_labels']),
+                  type='VARIANT_OF', edge_uuid=r['edge_uuid'],
+                  to_node=dict(uuid=r['to_uuid'], name=r['to_name'], labels=r['to_labels']),
+                  contract=owner.contract('assistant-family')) for r in rows]
+    placements, _, _ = await driver.execute_query(
+        owner.schema_text('MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity:Project {group_id: $group}) '
+        'WHERE a.uuid IN $uuids AND NOT a:Person AND e.group_id = $group AND e.name = $kind '
+        'AND e.wary_contract = $contract AND e.wary_committed = true AND e.wary_current = true AND e.invalid_at IS NULL '
+        'RETURN a.uuid AS from_uuid, a.name AS from_name, labels(a) AS from_labels, e.uuid AS edge_uuid, '
+        'b.uuid AS to_uuid, b.name AS to_name, labels(b) AS to_labels, e.wary_record AS cited_logical, '
+        'e.wary_stance AS stance, e.wary_uncertainty AS uncertainty, e.wary_evidence AS evidence '
+        'ORDER BY from_uuid, to_uuid, edge_uuid'), group=group, uuids=requested,
+        kind='PART_OF', contract=owner.contract('project'), routing_='r')
+    for row in placements:
+        links.append(dict(from_node=dict(uuid=row['from_uuid'], name=row['from_name'], labels=row['from_labels']),
+                          type='PART_OF', edge_uuid=row['edge_uuid'],
+                          to_node=dict(uuid=row['to_uuid'], name=row['to_name'], labels=row['to_labels']),
+                          contract=owner.contract('project'), cited_logical=row['cited_logical'], stance=row['stance'],
+                          uncertainty=row['uncertainty'], evidence=row['evidence']))
+    incoming_members, incoming_counts = [], {}
+    if include_incoming_members:
+        count_rows, _, _ = await driver.execute_query(
+            owner.schema_text('MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity:Project {group_id: $group}) '
+            'WHERE b.uuid IN $uuids AND NOT a:Person AND e.group_id = $group AND e.name = $kind '
+            'AND e.wary_contract = $contract AND e.wary_committed = true AND e.wary_current = true AND e.invalid_at IS NULL '
+            'RETURN b.uuid AS to_uuid, count(DISTINCT a.uuid) AS member_count'),
+            group=group, uuids=requested, kind='PART_OF', contract=owner.contract('project'), routing_='r')
+        incoming_counts = {r['to_uuid']: r['member_count'] for r in count_rows}
+        member_rows, _, _ = await driver.execute_query(
+            owner.schema_text('MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity:Project {group_id: $group}) '
+            'WHERE b.uuid IN $uuids AND NOT a:Person AND e.group_id = $group AND e.name = $kind '
+            'AND e.wary_contract = $contract AND e.wary_committed = true AND e.wary_current = true AND e.invalid_at IS NULL '
+            'WITH b.uuid AS to_uuid, b.name AS to_name, labels(b) AS to_labels, '
+            'a.uuid AS from_uuid, a.name AS from_name, labels(a) AS from_labels, a.wary_scope AS from_scope, '
+            'collect(e.uuid)[0] AS edge_uuid, '
+            'CASE WHEN a:Project THEN 0 WHEN a:Topic THEN 1 WHEN a:Event THEN 2 ELSE 3 END AS rank '
+            'ORDER BY to_uuid, rank, from_name, from_uuid '
+            'WITH to_uuid, collect({from_uuid: from_uuid, from_name: from_name, from_labels: from_labels, '
+            'from_scope: from_scope, to_uuid: to_uuid, to_name: to_name, to_labels: to_labels, edge_uuid: edge_uuid})[0..30] AS rows '
+            'UNWIND rows AS row RETURN row'),
+            group=group, uuids=requested, kind='PART_OF', contract=owner.contract('project'), routing_='r')
+        for r in member_rows:
+            row = r['row']
+            incoming_members.append(dict(
+                from_node=dict(uuid=row['from_uuid'], name=row['from_name'], labels=row['from_labels'], scope=row.get('from_scope')),
+                type='PART_OF', edge_uuid=row['edge_uuid'],
+                to_node=dict(uuid=row['to_uuid'], name=row['to_name'], labels=row['to_labels']),
+                contract=owner.contract('project'), navigation_direction='incoming'))
+    structural, _, _ = await driver.execute_query(
+        owner.schema_text('MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->'
+        '(b:Entity {group_id: $group}) '
+        'WHERE (a.uuid IN $uuids OR b.uuid IN $uuids) AND NOT a:Person AND NOT b:Person AND e.group_id = $group AND e.name = $kind '
+        'AND e.wary_contract = $contract '
+        'RETURN a.uuid AS from_uuid, a.name AS from_name, labels(a) AS from_labels, e.uuid AS edge_uuid, '
+        'b.uuid AS to_uuid, b.name AS to_name, labels(b) AS to_labels, e.fact AS fact, '
+        'e.wary_review AS review, e.wary_reviewer AS reviewer, e.wary_operation_id AS operation_id, '
+        'e.wary_operation_digest AS operation_digest, '
+        'e.wary_committed AS committed, e.wary_current AS current, e.wary_source_time_known AS source_time_known, '
+        'e.invalid_at AS invalid_at, '
+        'e.wary_uncertainty AS uncertainty, e.wary_evidence AS evidence '
+        'ORDER BY from_uuid, to_uuid, edge_uuid'), group=group, uuids=requested,
+        kind='PART_OF', contract=owner.contract('concept-correspondence-1'), routing_='r')
+    anomalies, excluded = [], []
+    for row in structural:
+        if row.get('committed') is False or row.get('current') is False:
+            excluded.append(dict(edge_uuid=row.get('edge_uuid'), reason='uncommitted or noncurrent'))
+            continue
+        if (row.get('review') != 'reviewed structural relationship' or row.get('committed') is not True or
+                row.get('current') is not True or row.get('source_time_known') is not False or
+                row.get('invalid_at') is not None):
+            anomalies.append(dict(edge_uuid=row.get('edge_uuid'), reason='reviewed structural edge has invalid state markers'))
+            continue
+        try:
+            evidence = json.loads(row['evidence'])
+            both_artifacts = 'Artifact' in row['from_labels'] and 'Artifact' in row['to_labels']
+            if (not isinstance(evidence, dict) or not isinstance(evidence.get('native_references'), list)
+                    or not evidence['native_references'] or not isinstance(evidence.get('structural_witnesses'), list)
+                    or (both_artifacts and not evidence['structural_witnesses'])
+                    or (not both_artifacts and not ({'Project', 'Topic'} & set(row['to_labels'])))):
+                raise ValueError('missing source witnesses')
+            for ref in evidence['native_references']:
+                if not isinstance(ref, dict) or any(not isinstance(ref.get(k), str) or not ref[k].strip()
+                                                    for k in ('source_ref', 'native_id', 'role', 'quote', 'source_digest')):
+                    raise ValueError('invalid native reference')
+                if (type(ref.get('start')) is not int or type(ref.get('end')) is not int or ref['start'] < 0 or
+                        ref['end'] <= ref['start'] or ref['end'] - ref['start'] != len(ref['quote']) or
+                        not re.fullmatch(r'[0-9a-f]{64}', ref['source_digest'])):
+                    raise ValueError('invalid native character span')
+            for ref in evidence['structural_witnesses']:
+                if not isinstance(ref, dict) or any(not isinstance(ref.get(k), str) or not ref[k].strip()
+                                                    for k in ('source_path', 'sha256', 'locator', 'quote', 'role')):
+                    raise ValueError('invalid structural witness')
+                if (ref['role'] != 'imported_page_navigation' or type(ref.get('start')) is not int or
+                        type(ref.get('end')) is not int or ref['start'] < 0 or ref['end'] <= ref['start'] or
+                        ref['end'] - ref['start'] != len(ref['quote']) or not re.fullmatch(r'[0-9a-f]{64}', ref['sha256'])):
+                    raise ValueError('invalid structural character span')
+            if any(not isinstance(row.get(k), str) or not row[k].strip() for k in ('reviewer', 'operation_id', 'operation_digest')):
+                raise ValueError('missing review metadata')
+        except (KeyError, TypeError, ValueError):
+            anomalies.append(dict(edge_uuid=row.get('edge_uuid'), reason='reviewed structural edge has invalid evidence'))
+            continue
+        start = dict(uuid=row['from_uuid'], name=row['from_name'], labels=row['from_labels'])
+        end = dict(uuid=row['to_uuid'], name=row['to_name'], labels=row['to_labels'])
+        for origin, destination, direction in ((start, end, 'outgoing'), (end, start, 'incoming')):
+            if origin['uuid'] in requested:
+                links.append(dict(from_node=start, to_node=end, type='PART_OF', edge_uuid=row['edge_uuid'],
+                                  contract=owner.contract('concept-correspondence-1'), navigation_from=origin,
+                                  navigation_to=destination, navigation_direction=direction, fact=row['fact'],
+                                  review=row['review'], reviewer=row['reviewer'], operation_id=row['operation_id'],
+                                  operation_digest=row['operation_digest'], uncertainty=row['uncertainty'],
+                                  evidence=evidence))
+    out = dict(group=group, links=links, anomalies=anomalies, excluded=excluded,
+               requested_count=len(node_uuids), unique_request_count=len(requested),
+               limitations=['VARIANT_OF links carry no source quotation or source-time currentness.',
+                            owner.schema_text('wary-project PART_OF is an unreviewed placement hypothesis, not record ownership or adoption.'),
+                            'Reviewed PART_OF links support navigation in either direction; edge direction is unchanged.',
+                            'Only the listed VARIANT_OF and PART_OF contracts are read.'])
+    if include_incoming_members:
+        out.update(incoming_members=incoming_members, incoming_member_counts=incoming_counts)
+    return out
+
+
+async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_node=10,
+                          history=False, before=None, group_assertions=False, after=None,
+                          include_outgoing=False):
+    from wary.graph import records
+    from wary.recall import canonical_search
+    from graphiti_core.edges import get_entity_edge_from_record
+    from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
+
+    requested = _batch(node_uuids, 'node UUIDs')
+    try:
+        if any(str(UUID(v)) != v for v in requested):
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise ValueError('Node IDs must be canonical UUID strings.') from None
+    if type(limit_per_node) is not int or not 1 <= limit_per_node <= 50:
+        raise ValueError('Limit per node must be an integer between 1 and 50.')
+    if type(history) is not bool or type(group_assertions) is not bool or type(include_outgoing) is not bool:
+        raise ValueError('history, group_assertions and include_outgoing must be booleans.')
+    if after is not None:
+        if len(requested) != 1 or group_assertions or not isinstance(after, dict) or set(after) != {'valid_at', 'uuid'}:
+            raise ValueError('After requires one node, ungrouped reads, and valid_at/uuid cursor fields.')
+        try:
+            if str(UUID(after['uuid'])) != after['uuid']:
+                raise ValueError
+            if after['valid_at'] is not None and datetime.fromisoformat(after['valid_at'].replace('Z', '+00:00')).utcoffset() is None:
+                raise ValueError
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError('After requires a canonical edge UUID and timezone-aware source time or null.') from None
+    allowed = records.LIBRARIAN_KINDS
+    if kinds is None:
+        selected = list(DEFAULT_KINDS)
+    elif not isinstance(kinds, list) or not kinds or any(not isinstance(k, str) or k not in allowed for k in kinds):
+        raise ValueError(f'Kinds must be a nonempty list drawn from {", ".join(allowed)}.')
+    else:
+        selected = list(dict.fromkeys(kinds))
+    if before is not None:
+        before = normalize_before(before)
+    nodes, _, _ = await driver.execute_query(
+        'MATCH (n:Entity {group_id: $group}) WHERE n.uuid IN $uuids AND ' + published_node('n') + owner.schema_text(' '
+        'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, coalesce(n.wary_aliases, []) AS aliases, n.wary_scope AS scope'),
+        group=group, uuids=requested, routing_='r')
+    found = {row['uuid']: dict(row) for row in nodes}
+    results = []
+    for uid in requested:
+        result = dict(node_uuid=uid, available=uid in found, node=found.get(uid))
+        if uid not in found:
+            results.append(dict(result, eligible_leaf_count=None, returned_unit_count=0, truncated=False,
+                                **({'assertions': []} if group_assertions else {'claims': []})))
+            continue
+        rows, _, _ = await driver.execute_query(
+            'MATCH (:Entity)-[e:RELATES_TO]->(subject:Entity {group_id: $group, uuid: $subject_uuid}) WHERE ' +
+            canonical_search.eligibility(history=history) +
+            ' AND e.name IN $kinds RETURN ' +
+            get_entity_edge_return_query(driver.provider) +
+            ' ORDER BY CASE WHEN e.valid_at IS NULL THEN 1 ELSE 0 END ASC, e.valid_at DESC, e.uuid ASC',
+            group=group, contracts=list(records.SERVED), kind=None,
+            kinds=[kind for kind in selected if kind != 'PART_OF'], history=history,
+            before=before, subject_uuid=uid, routing_='r')
+        leaves = [records.claim(get_entity_edge_from_record(row, driver.provider)) for row in rows]
+        if not leaves and 'PART_OF' in selected and 'Project' in found[uid]['labels']:
+            # An incoming project placement names the member and cites that member's
+            # record. Retrieve its native evidence; the placement summary is not a quote.
+            placements, _, _ = await driver.execute_query(
+                owner.schema_text('MATCH (member:Entity {group_id:$group})-[e:RELATES_TO]->'
+                '(project:Entity:Project {group_id:$group,uuid:$subject_uuid}) '
+                'WHERE e.name = "PART_OF" AND e.wary_contract = "wary-project" '
+                'AND e.group_id = $group AND e.wary_committed = true AND e.wary_current = true AND e.invalid_at IS NULL '
+                'AND ($before IS NULL OR e.valid_at < datetime($before)) '
+                'MATCH (:Entity)-[w:RELATES_TO]->(member) WHERE w.wary_logical_id = e.wary_record '
+                'AND w.group_id = $group AND w.wary_committed = true AND w.wary_current = true AND w.invalid_at IS NULL '
+                'AND ($before IS NULL OR w.valid_at < datetime($before)) '
+                'WITH e, member, collect(w) AS witnesses WHERE size(witnesses) = 1 '
+                'WITH e, member, witnesses[0] AS w RETURN ') + get_entity_edge_return_query(driver.provider) +
+                owner.schema_text(', member.uuid AS member_uuid, w.uuid AS witness_uuid, w.wary_evidence AS witness_evidence, '
+                'coalesce(w.wary_source_ref, w.wary_world_source) AS witness_source '
+                'ORDER BY e.valid_at DESC, e.uuid ASC'),
+                group=group, subject_uuid=uid, before=before, routing_='r')
+            for row in placements:
+                leaf = records.claim(get_entity_edge_from_record(row, driver.provider))
+                leaf['evidence'] = [dict(anchor, verbatim=anchor.get('match') == 'exact')
+                                    for anchor in json.loads(row['witness_evidence'] or '[]')]
+                leaf['source_ref'] = row['witness_source'] or leaf['source_ref']
+                leaf['membership_source'] = dict(member_uuid=row['member_uuid'], record_uuid=row['witness_uuid'])
+                leaves.append(leaf)
+        if include_outgoing and not group_assertions and not leaves:
+            out_rows, _, _ = await driver.execute_query(
+                'MATCH (subject:Entity {group_id: $group, uuid: $subject_uuid})-[e:RELATES_TO]->(:Entity) WHERE ' +
+                canonical_search.eligibility(history=history) +
+                ' AND e.name IN $kinds RETURN ' +
+                get_entity_edge_return_query(driver.provider) +
+                ' ORDER BY CASE WHEN e.valid_at IS NULL THEN 1 ELSE 0 END ASC, e.valid_at DESC, e.uuid ASC',
+                group=group, contracts=list(records.SERVED), kind=None,
+                kinds=[*selected, 'PART_OF'] if kinds is None else selected, history=history,
+                before=before, subject_uuid=uid, routing_='r')
+            for row in out_rows:
+                leaf = records.claim(get_entity_edge_from_record(row, driver.provider))
+                leaf['direction'] = 'outgoing'
+                leaves.append(leaf)
+            if not leaves:
+                mentions, _, _ = await driver.execute_query(
+                    owner.schema_text('MATCH (ep:Episodic {group_id:$group})-[m:MENTIONS {group_id:$group}]->'
+                    '(n:Entity {group_id:$group,uuid:$subject_uuid}) '
+                    'WHERE coalesce(m.wary_committed,true) AND ($before IS NULL OR ep.valid_at < datetime($before)) AND ') + published_episode('ep') + owner.schema_text(' '
+                    'RETURN ep.uuid AS episode, toString(ep.valid_at) AS valid_at, ep.wary_source_ref AS source_ref '
+                    'ORDER BY ep.valid_at DESC, ep.uuid ASC LIMIT 5'),
+                    group=group, subject_uuid=uid, before=before, routing_='r')
+                result['mention_episodes'] = [dict(row) for row in mentions]
+        if group_assertions:
+            from wary.graph import assertion_reader
+            grouped = await assertion_reader.read_grouped(
+                driver, group, leaves, contracts=records.SERVED, render=records.claim,
+                limit=limit_per_node, history=history, before=before, kinds=selected, subject_uuid=uid,
+                candidate_window=max(1, len(leaves)))
+            # This endpoint enumerates the exact eligible subject population, not
+            # the finite text-search candidate window described by the assembler.
+            count = grouped['counts']['units_before_limit']
+            result.update(assertions=grouped['assertions'], counts=grouped['counts'], eligible_assertion_unit_count=count)
+            returned = len(grouped['assertions'])
+        else:
+            count = len(leaves)
+            start = 0
+            if after is not None:
+                positions = [i for i, leaf in enumerate(leaves)
+                             if leaf.get('uuid') == after['uuid'] and leaf.get('valid_at') == after['valid_at']]
+                if len(positions) != 1:
+                    raise ValueError('Cursor record is no longer in the eligible subject population; restart paging.')
+                start = positions[0] + 1
+            result['claims'] = leaves[start:start + limit_per_node]
+            returned = len(result['claims'])
+            count = len(leaves) - start
+            if returned and count > returned:
+                last = result['claims'][-1]
+                result['next_cursor'] = dict(valid_at=last.get('valid_at'), uuid=last['uuid'])
+        result.update(eligible_leaf_count=len(leaves), returned_unit_count=returned,
+                      eligible_leaf_count_basis='candidate query before hydration; separate read snapshot',
+                      count_unit='assertion units' if group_assertions else 'leaves', truncated=count > returned)
+        results.append(result)
+    return dict(group=group, results=results, kinds=selected, limit_per_node=limit_per_node,
+                history=history, before=before, group_assertions=group_assertions, ordering=ORDERING,
+                batch_limit=MAX_BATCH, requested_count=len(node_uuids), unique_request_count=len(requested),
+                limitations=['Node metadata, candidates and group hydration are separate read queries, not an atomic snapshot.',
+                             'A cursor resumes only while its exact row remains eligible; pages are not an atomic snapshot.',
+                             'Cutoff/history concern source-time eligibility, not historical ingestion state.',
+                             'Exact TARGET subject membership is distinct from project ownership or PART_OF.'])

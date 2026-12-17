@@ -1,0 +1,723 @@
+"""Cross-platform lifecycle manager for Wary's loopback-only Neo4j Community 5 instance (`wary database`)."""
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+import psutil
+
+from wary.intake import owner
+from wary.intake.process_lock import locked
+from wary.setup.platform import (
+    assert_not_dev_runtime,
+    default_state_root,
+    discover_neo4j,
+    install_cli_shim,
+    is_real_console_stdin,
+    register_darwin_launch_agent,
+    register_windows_user_task,
+    unregister_darwin_launch_agent,
+    unregister_windows_user_task,
+)
+
+DEFAULT_PORT = 19187
+MARKER = "wary-neo4j5-v2"
+
+
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _neo4j_config_text(db_dir: Path, port: int) -> str:
+    lines = [
+        "server.default_listen_address=127.0.0.1",
+        "server.default_advertised_address=127.0.0.1",
+        f"server.bolt.listen_address=127.0.0.1:{port}",
+        f"server.bolt.advertised_address=127.0.0.1:{port}",
+        "server.http.enabled=false",
+        "server.https.enabled=false",
+        "dbms.security.auth_enabled=true",
+        "dbms.usage_report.enabled=false",
+        "server.memory.heap.initial_size=128m",
+        "server.memory.heap.max_size=512m",
+        "server.memory.pagecache.size=128m",
+    ]
+    for role in ("data", "logs", "run", "plugins", "import", "transaction.logs.root"):
+        lines.append(f"server.directories.{role}={(db_dir / role).as_posix()}")
+    return "\n".join(lines) + "\n"
+
+
+def validate_neo4j_home(home: Path) -> Path:
+    resolved = home.expanduser().resolve()
+    launcher = resolved / "bin" / ("neo4j.bat" if os.name == "nt" else "neo4j")
+    lib = resolved / "lib"
+    if not launcher.is_file() or not lib.is_dir():
+        raise ValueError(f"Neo4j Community installation missing bin/neo4j or lib/: {resolved}")
+    if list(lib.glob("neo4j-enterprise-*.jar")):
+        raise ValueError("`wary database` manages Neo4j Community 5.24+ installations (Enterprise jar detected).")
+    versions = [re.fullmatch(r"neo4j-5\.(\d+)\.\d+\.jar", jar.name) for jar in lib.glob("neo4j-5.*.jar")]
+    if not any(v and int(v.group(1)) >= 24 for v in versions):
+        calver = sorted(jar.name for jar in lib.glob("neo4j-202*.jar"))
+        if calver:
+            raise ValueError(
+                f"Detected Neo4j CalVer ({calver[0]}) in {resolved}, but `wary database` requires Neo4j Community 5.24+ "
+                "(5.26 LTS recommended). Download Neo4j Community 5.26 LTS from https://neo4j.com/deployment-center/ "
+                "(unversioned `brew install neo4j` installs 2025/2026+ CalVer)."
+            )
+        raise ValueError(f"Neo4j Community 5.24 or newer 5.x required in {resolved}.")
+    return resolved
+
+
+def resolve_neo4j_home(state_root: Path, explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return validate_neo4j_home(explicit)
+    discovered = discover_neo4j(state_root=state_root)
+    rec = discovered.get("recommended_neo4j_home")
+    return Path(rec) if rec else None
+
+
+def _upsert_env_values(env_path: Path, updates: dict[str, str]) -> None:
+    existing = env_path.read_text(encoding="utf-8-sig") if env_path.is_file() else ""
+    lines = existing.splitlines()
+    remaining = dict(updates)
+    managed = set(updates)
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            cand = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            key = cand.split("=", 1)[0].strip()
+            if key in managed:
+                if key in remaining:
+                    out.append(f"{key}={remaining.pop(key)}")
+                # Drop any duplicate assignments for keys we just updated so last-wins readers see the new value.
+                continue
+        out.append(line)
+    for key, val in remaining.items():
+        out.append(f"{key}={val}")
+    text = "\n".join(out).rstrip("\n") + "\n"
+    _atomic_write_bytes(env_path, text.encode("utf-8"))
+
+
+def _read_dotenv_value(env_path: Path, key: str) -> str | None:
+    """Read a single KEY=VALUE entry from a `.env` file using python-dotenv parsing (last-wins, comment-safe)."""
+    if not env_path.is_file():
+        return None
+    try:
+        from dotenv import dotenv_values
+        values = dotenv_values(env_path)
+        val = values.get(key)
+        return val.strip() if isinstance(val, str) and val.strip() else None
+    except ImportError:
+        pass
+    except OSError:
+        return None
+    try:
+        lines = env_path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return None
+    found: str | None = None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        k, v = line.split("=", 1)
+        if k.strip() != key:
+            continue
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        found = val.strip() or None
+    return found
+
+
+def _target_env_file(state_root: Path) -> Path:
+    """Resolve the dotenv target file, honoring explicit WARY_ENV_FILE over `<state_root>/.env`."""
+    explicit_env = owner.env("ENV_FILE")
+    return Path(explicit_env).expanduser() if explicit_env else (state_root / ".env")
+
+
+def _resolve_neo4j_password(state_root: Path) -> str | None:
+    """Resolve NEO4J_PASSWORD honoring WARY_NO_DOTENV and WARY_ENV_FILE before falling back to `<state_root>/.env`."""
+    direct = owner.secret("NEO4J_PASSWORD")
+    if direct:
+        return direct
+    if owner._no_dotenv():
+        return None
+    return _read_dotenv_value(_target_env_file(state_root), "NEO4J_PASSWORD")
+
+
+def _store_or_fallback_password(state_root: Path, password: str) -> str:
+    """Store NEO4J_PASSWORD in Windows Credential Manager / OS keychain by default; fall back to dotenv only if unavailable."""
+    try:
+        owner.store_secret("NEO4J_PASSWORD", password)
+        return "os_credential_vault"
+    except (RuntimeError, OSError):
+        _upsert_env_values(_target_env_file(state_root), {"NEO4J_PASSWORD": password})
+        return "dotenv_fallback"
+
+
+def _port_open(port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _configured_port(state_root: Path, explicit_port: int | None = None) -> int:
+    if explicit_port is not None:
+        return explicit_port
+    marker = state_root / "database/instance.json"
+    if marker.is_file():
+        try:
+            spec = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(spec.get("port"), int):
+                return spec["port"]
+        except (OSError, ValueError):
+            pass
+    uri = (os.environ.get("WARY_LOCAL_NEO4J_URI") or os.environ.get("NEO4J_URI") or "").strip()
+    if uri:
+        parsed = urlsplit(uri)
+        if parsed.port:
+            return parsed.port
+    return DEFAULT_PORT
+
+
+def _read_owner_record(db_dir: Path) -> dict[str, Any] | None:
+    path = db_dir / "run/wary-owner.json"
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _verified_running_pid(db_dir: Path) -> int | None:
+    info = _read_owner_record(db_dir)
+    if not info:
+        return None
+    pid = info.get("pid")
+    started = info.get("started")
+    if not isinstance(pid, int) or not isinstance(started, (int, float)):
+        return None
+    try:
+        proc = psutil.Process(pid)
+        if proc.is_running() and abs(proc.create_time() - float(started)) < 2.0:
+            return pid
+    except (psutil.Error, OSError):
+        pass
+    return None
+
+
+def _clean_neo4j_env(home: Path, db_dir: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NEO4J_", "OPENAI_", "GRAPHITI_"))}
+    env["NEO4J_HOME"] = str(home)
+    env["NEO4J_CONF"] = str(db_dir / "conf")
+    return env
+
+
+def _set_initial_password(home: Path, db_dir: Path, password: str) -> bool:
+    admin_bin = home / "bin" / ("neo4j-admin.bat" if os.name == "nt" else "neo4j-admin")
+    if not admin_bin.is_file():
+        return False
+    cmd = (
+        [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(admin_bin), "dbms", "set-initial-password", password]
+        if os.name == "nt"
+        else [str(admin_bin), "dbms", "set-initial-password", password]
+    )
+    kwargs: dict[str, Any] = {
+        "cwd": home,
+        "env": _clean_neo4j_env(home, db_dir),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 45,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+    except (subprocess.TimeoutExpired, OSError):
+        # Never allow TimeoutExpired to dump the password-bearing command argv into a traceback.
+        return False
+    return proc.returncode == 0
+
+
+def _init_database_internal(
+    state_root: Path,
+    *,
+    neo4j_home: Path | None = None,
+    port: int | None = None,
+    password: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Prepare loopback-only Neo4j Community config and return `(public_result, chosen_password)`."""
+    resolved_state = state_root.expanduser().resolve()
+    assert_not_dev_runtime(resolved_state)
+    resolved_home = resolve_neo4j_home(resolved_state, neo4j_home)
+    if resolved_home is None:
+        raise ValueError(
+            "No Neo4j Community 5.24+ installation found. Extract Neo4j Community 5.26 LTS into "
+            f"{resolved_state / 'vendor' / 'neo4j'} and pass `--home PATH`."
+        )
+    resolved_state.mkdir(parents=True, exist_ok=True)
+    (resolved_state / "neo4j-home.txt").write_text(str(resolved_home) + "\n", encoding="utf-8")
+
+    db_dir = resolved_state / "database"
+    chosen_port = _configured_port(resolved_state, port)
+    uri = f"bolt://127.0.0.1:{chosen_port}"
+    marker = db_dir / "instance.json"
+
+    with locked(resolved_state / "database.lock", timeout=10):
+        existing_secret = password or _resolve_neo4j_password(resolved_state)
+        if existing_secret:
+            chosen_password = existing_secret
+            storage = "existing"
+        else:
+            if is_real_console_stdin():
+                entered = getpass.getpass("Neo4j password (press Enter to generate a strong random password): ").strip()
+                chosen_password = entered or secrets.token_urlsafe(32)
+            else:
+                chosen_password = secrets.token_urlsafe(32)
+            storage = _store_or_fallback_password(resolved_state, chosen_password)
+
+        if password is not None:
+            storage = _store_or_fallback_password(resolved_state, chosen_password)
+
+        for sub in ("conf", "data", "logs", "run", "plugins", "import", "transaction.logs.root"):
+            (db_dir / sub).mkdir(parents=True, exist_ok=True)
+        conf_path = db_dir / "conf/neo4j.conf"
+        conf_path.write_text(_neo4j_config_text(db_dir, chosen_port), encoding="utf-8")
+
+        initial_password_applied = False
+        if not marker.is_file():
+            initial_password_applied = _set_initial_password(resolved_home, db_dir, chosen_password)
+            spec = {
+                "format": MARKER,
+                "port": chosen_port,
+                "uri": uri,
+                "database": "neo4j",
+                "password_sha256": hashlib.sha256(chosen_password.encode("utf-8")).hexdigest(),
+                "password_storage": storage,
+                "initial_password_applied": initial_password_applied,
+            }
+            _atomic_write_bytes(marker, (json.dumps(spec, indent=2) + "\n").encode("utf-8"))
+
+        _upsert_env_values(
+            _target_env_file(resolved_state),
+            {
+                "NEO4J_URI": uri,
+                "NEO4J_DATABASE": "neo4j",
+                "NEO4J_USER": "neo4j",
+                "WARY_LOCAL_NEO4J_URI": uri,
+                "WARY_LOCAL_NEO4J_DATABASE": "neo4j",
+            },
+        )
+    return (
+        {
+            "status": "initialized",
+            "neo4j_home": str(resolved_home),
+            "database_dir": str(db_dir),
+            "uri": uri,
+            "port": chosen_port,
+            "password_storage": storage,
+            "initial_password_applied": initial_password_applied,
+        },
+        chosen_password,
+    )
+
+
+def init_database(
+    state_root: Path,
+    *,
+    neo4j_home: Path | None = None,
+    port: int | None = None,
+    password: str | None = None,
+) -> dict[str, Any]:
+    """Prepare loopback-only Neo4j Community config, remember home, and store password in Credential Manager / keychain."""
+    result, _ = _init_database_internal(state_root, neo4j_home=neo4j_home, port=port, password=password)
+    return result
+
+
+def _verify_bolt_login(uri: str, password: str, *, allow_initial_alter: bool = False) -> bool:
+    from neo4j import GraphDatabase
+    from neo4j.exceptions import AuthError, DriverError, Neo4jError, ServiceUnavailable
+
+    try:
+        with GraphDatabase.driver(uri, auth=("neo4j", password), connection_timeout=3, max_transaction_retry_time=0) as drv:
+            with drv.session(database="neo4j") as session:
+                session.run("RETURN 1").consume()
+        return True
+    except AuthError:
+        if not allow_initial_alter:
+            raise
+        try:
+            with GraphDatabase.driver(uri, auth=("neo4j", "neo4j"), connection_timeout=3, max_transaction_retry_time=0) as drv:
+                with drv.session(database="system") as session:
+                    session.run("ALTER CURRENT USER SET PASSWORD FROM $old TO $new", old="neo4j", new=password).consume()
+            return True
+        except (AuthError, DriverError, Neo4jError, ServiceUnavailable):
+            return False
+    except (DriverError, Neo4jError, ServiceUnavailable, OSError):
+        return False
+
+
+def start_database(
+    state_root: Path,
+    *,
+    neo4j_home: Path | None = None,
+    port: int | None = None,
+    wait_seconds: int = 90,
+) -> dict[str, Any]:
+    """Initialize if needed and start Wary's managed loopback Neo4j instance cleanly in the background."""
+    resolved_state = state_root.expanduser().resolve()
+    assert_not_dev_runtime(resolved_state)
+    db_dir = resolved_state / "database"
+    chosen_port = _configured_port(resolved_state, port)
+    uri = f"bolt://127.0.0.1:{chosen_port}"
+
+    existing_pid = _verified_running_pid(db_dir)
+    if existing_pid is not None and _port_open(chosen_port):
+        return {"status": "already_running", "pid": existing_pid, "uri": uri, "port": chosen_port}
+
+    init_password: str | None = None
+    if not (db_dir / "instance.json").is_file() or neo4j_home is not None:
+        _, init_password = _init_database_internal(resolved_state, neo4j_home=neo4j_home, port=chosen_port)
+
+    resolved_home = resolve_neo4j_home(resolved_state, neo4j_home)
+    if resolved_home is None:
+        raise ValueError("Neo4j home not configured. Run `wary database init --home PATH`.")
+
+    password = init_password or _resolve_neo4j_password(resolved_state)
+    if not password:
+        raise ValueError("NEO4J_PASSWORD is not configured. Run `wary setup --secrets` in your terminal.")
+
+    if _port_open(chosen_port):
+        if _verify_bolt_login(uri, password):
+            return {"status": "external_running", "uri": uri, "port": chosen_port}
+        raise ValueError(f"Port {chosen_port} is already in use by another process that did not accept Wary credentials.")
+
+    log_path = db_dir / "logs/wary-console.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    env = _clean_neo4j_env(resolved_home, db_dir)
+    if os.name == "nt":
+        cmd = [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(resolved_home / "bin/neo4j.bat"), "console"]
+        popen_kwargs: dict[str, Any] = {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        }
+    else:
+        cmd = [str(resolved_home / "bin/neo4j"), "console"]
+        popen_kwargs = {"start_new_session": True}
+
+    with log_path.open("ab") as log_stream:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=resolved_home,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_stream,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs,
+        )
+
+    owner_file = db_dir / "run/wary-owner.json"
+    ps_proc = psutil.Process(proc.pid)
+    _atomic_write_bytes(
+        owner_file,
+        (json.dumps({
+            "pid": proc.pid,
+            "started": ps_proc.create_time(),
+            "port": chosen_port,
+            "uri": uri,
+            "log": str(log_path),
+        }, indent=2) + "\n").encode("utf-8"),
+    )
+
+    deadline = time.monotonic() + max(5, wait_seconds)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            owner_file.unlink(missing_ok=True)
+            raise RuntimeError(f"Neo4j exited early (code {proc.returncode}). Inspect {log_path}.")
+        if _port_open(chosen_port) and _verify_bolt_login(uri, password, allow_initial_alter=True):
+            return {
+                "status": "started",
+                "pid": proc.pid,
+                "uri": uri,
+                "port": chosen_port,
+                "log": str(log_path),
+            }
+        time.sleep(1.0)
+
+    stop_database(resolved_state)
+    raise RuntimeError(f"Neo4j did not become ready on {uri} within {wait_seconds}s. Inspect {log_path}.")
+
+
+def stop_database(state_root: Path) -> dict[str, Any]:
+    """Stop only the verified Wary-managed Neo4j process tree."""
+    resolved_state = state_root.expanduser().resolve()
+    db_dir = resolved_state / "database"
+    owner_file = db_dir / "run/wary-owner.json"
+    pid = _verified_running_pid(db_dir)
+    if pid is None:
+        owner_file.unlink(missing_ok=True)
+        return {"status": "not_running"}
+    try:
+        parent = psutil.Process(pid)
+        family = [*reversed(parent.children(recursive=True)), parent]
+        for child in family:
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        _, alive = psutil.wait_procs(family, timeout=15)
+        for child in alive:
+            try:
+                child.kill()
+            except psutil.NoSuchProcess:
+                pass
+        psutil.wait_procs(alive, timeout=5)
+    finally:
+        owner_file.unlink(missing_ok=True)
+    return {"status": "stopped", "pid": pid}
+
+
+def database_status(state_root: Path) -> dict[str, Any]:
+    resolved_state = state_root.expanduser().resolve()
+    db_dir = resolved_state / "database"
+    port = _configured_port(resolved_state)
+    disc = discover_neo4j(state_root=resolved_state)
+    managed_pid = _verified_running_pid(db_dir)
+    return {
+        "state_root": str(resolved_state),
+        "database_dir": str(db_dir),
+        "initialized": (db_dir / "instance.json").is_file(),
+        "managed_pid": managed_pid,
+        "port": port,
+        "uri": f"bolt://127.0.0.1:{port}",
+        "bolt_listening": _port_open(port),
+        "neo4j_password_configured": bool(_resolve_neo4j_password(resolved_state)),
+        **disc,
+    }
+
+
+def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str, Any]:
+    """Register or remove OS sign-in autostart for Wary Neo4j + read-only MCP reader."""
+    from xml.sax.saxutils import escape as xml_escape
+
+    resolved_state = state_root.expanduser().resolve()
+    assert_not_dev_runtime(resolved_state)
+    shim = install_cli_shim(resolved_state)
+    if os.name == "nt":
+        from wary.setup.platform import _windows_wary_target_cmd
+
+        task_name = "Wary Services"
+        launcher = resolved_state / "bin/start-services.cmd"
+        if disable:
+            return unregister_windows_user_task(task_name=task_name, launcher=launcher, runner=subprocess.run)
+        esc_state = str(resolved_state).replace("%", "%%")
+        target_cmd = _windows_wary_target_cmd()
+        launcher.write_text(
+            "@echo off\r\n"
+            "REM Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\r\n"
+            "setlocal\r\n"
+            f'set "WARY_STATE_ROOT={esc_state}"\r\n'
+            f"{target_cmd} database start\r\n"
+            "if errorlevel 1 exit /b %errorlevel%\r\n"
+            f"{target_cmd} serve --transport http --host 127.0.0.1 --port 18090\r\n",
+            encoding="utf-8",
+        )
+        return register_windows_user_task(
+            task_name=task_name,
+            launcher=launcher,
+            description="Wary Engine: local Neo4j graph and read-only MCP memory reader.",
+            trigger_kind="logon",
+            unlimited_runtime=True,
+            runner=subprocess.run,
+        )
+
+    if sys.platform == "darwin":
+        label = "dev.wary.services"
+        plist_path = Path.home() / f"Library/LaunchAgents/{label}.plist"
+        if disable:
+            return unregister_darwin_launch_agent(plist_path=plist_path, label=label, runner=subprocess.run)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        launcher = resolved_state / "bin/start-services.sh"
+        launcher.write_text(
+            f'#!/bin/sh\n# Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\nexport WARY_STATE_ROOT="{resolved_state}"\n"{shim}" database start || exit $?\nexec "{shim}" serve --transport http --host 127.0.0.1 --port 18090\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        plist_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            f'  <key>Label</key><string>{label}</string>\n'
+            f'  <key>ProgramArguments</key><array><string>{xml_escape(str(launcher))}</string></array>\n'
+            '  <key>RunAtLoad</key><true/>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        res = register_darwin_launch_agent(plist_path=plist_path, label=label, runner=subprocess.run)
+        res["launcher"] = str(launcher)
+        return res
+
+    unit_path = Path.home() / ".config/systemd/user/wary-services.service"
+    systemctl = shutil.which("systemctl")
+    if disable:
+        existed = unit_path.exists()
+        if existed:
+            if not systemctl:
+                raise RuntimeError(
+                    f"Could not disable wary-services.service: `systemctl` not found on PATH; preserved {unit_path}. "
+                    "Disable and stop wary-services.service manually before deleting the unit file."
+                )
+            dis = subprocess.run([systemctl, "--user", "disable", "--now", "wary-services.service"], capture_output=True, text=True)
+            detail = (dis.stderr or dis.stdout or "").strip()
+            low = detail.lower()
+            bus_error = "connect to bus" in low or "dbus" in low or "failed to get d-bus" in low
+            benign = (not bus_error) and any(
+                tok in low
+                for tok in (
+                    "unit wary-services.service not loaded",
+                    "unit wary-services.service does not exist",
+                    "wary-services.service does not exist",
+                    "wary-services.service not-found",
+                )
+            )
+            if dis.returncode != 0 and not benign:
+                raise RuntimeError(
+                    f"Could not disable wary-services.service via systemctl ({detail[:200]}); preserved {unit_path}. "
+                    "Run `systemctl --user disable --now wary-services.service` in a user systemd session."
+                )
+        unit_path.unlink(missing_ok=True)
+        if systemctl:
+            subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True, text=True)
+        return {"platform": "linux", "unit": str(unit_path), "enabled": False, "removed": existed}
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(
+        "[Unit]\nDescription=Wary Engine Neo4j and Read-Only MCP Reader\n\n"
+        f'[Service]\nEnvironment="WARY_STATE_ROOT={resolved_state}"\nExecStartPre="{shim}" database start\n'
+        f'ExecStart="{shim}" serve --transport http --host 127.0.0.1 --port 18090\nRestart=on-failure\n\n'
+        "[Install]\nWantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    activated = False
+    action_required = None
+    if systemctl:
+        rl = subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True, text=True)
+        en = subprocess.run([systemctl, "--user", "enable", "--now", "wary-services.service"], capture_output=True, text=True) if rl.returncode == 0 else rl
+        activated = rl.returncode == 0 and en.returncode == 0
+        if not activated:
+            action_required = (
+                "Wrote systemd user service, but `systemctl --user daemon-reload && systemctl --user enable --now wary-services.service` failed "
+                f"({(en.stderr or en.stdout).strip()[:200]}). Run it from a user session with systemd --user active."
+            )
+    else:
+        action_required = "Wrote systemd user service, but `systemctl` was not found on PATH; enable wary-services.service manually."
+    out: dict[str, Any] = {"platform": "linux", "unit": str(unit_path), "enabled": activated, "unit_written": True}
+    if action_required:
+        out["action_required"] = action_required
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="wary database",
+        description="Initialize, start, stop, and inspect Wary's loopback-only Neo4j Community 5 database.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_st = sub.add_parser("status", help="Inspect Neo4j installation, port, and password readiness")
+    p_st.add_argument("--state-root", type=Path, default=None)
+    p_st.add_argument("--json", action="store_true")
+
+    p_init = sub.add_parser("init", help="Configure loopback Neo4j Community and store password in OS keychain")
+    p_init.add_argument("--home", type=Path, default=None, help="Neo4j Community 5.24+ directory")
+    p_init.add_argument("--port", type=int, default=None, help=f"Loopback Bolt port (default: {DEFAULT_PORT})")
+    p_init.add_argument("--state-root", type=Path, default=None)
+    p_init.add_argument("--json", action="store_true")
+
+    p_start = sub.add_parser("start", help="Initialize if needed and start managed loopback Neo4j")
+    p_start.add_argument("--home", type=Path, default=None, help="Neo4j Community 5.24+ directory")
+    p_start.add_argument("--port", type=int, default=None)
+    p_start.add_argument("--wait", type=int, default=90, help="Seconds to wait for Bolt readiness (default: 90)")
+    p_start.add_argument("--state-root", type=Path, default=None)
+    p_start.add_argument("--json", action="store_true")
+
+    p_stop = sub.add_parser("stop", help="Stop Wary's managed loopback Neo4j process")
+    p_stop.add_argument("--state-root", type=Path, default=None)
+    p_stop.add_argument("--json", action="store_true")
+
+    p_auto = sub.add_parser("autostart", help="Register or remove OS sign-in startup for Neo4j + read-only MCP reader")
+    p_auto.add_argument("--disable", action="store_true", help="Remove sign-in startup registration")
+    p_auto.add_argument("--state-root", type=Path, default=None)
+    p_auto.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    state_root = (args.state_root or default_state_root()).expanduser().resolve()
+    try:
+        if args.action == "status":
+            result = database_status(state_root)
+        elif args.action == "init":
+            result = init_database(state_root, neo4j_home=args.home, port=args.port)
+        elif args.action == "start":
+            result = start_database(state_root, neo4j_home=args.home, port=args.port, wait_seconds=args.wait)
+        elif args.action == "stop":
+            result = stop_database(state_root)
+        else:
+            result = configure_autostart(state_root, disable=args.disable)
+    except (ValueError, RuntimeError, OSError) as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+        else:
+            print(f"wary database error: {exc}", file=sys.stderr)
+        return 1
+
+    autostart_failed = args.action == "autostart" and not args.disable and result.get("enabled") is False
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        status_label = "action_required" if autostart_failed else result.get("status", "ok")
+        detail = result.get("uri", result.get("state_root", result.get("unit", "")))
+        print(f"wary database {args.action}: {status_label}" + (f" ({detail})" if detail else ""))
+        if result.get("action_required"):
+            print(f"  action_required: {result['action_required']}", file=sys.stderr)
+        if result.get("password_storage") == "dotenv_fallback":
+            print("  note: OS credential vault unavailable; NEO4J_PASSWORD saved to .env fallback.", file=sys.stderr)
+    return 1 if autostart_failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

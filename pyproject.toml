@@ -1,0 +1,119 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wary-engine"
+version = "1.0.0a50"
+description = "One local memory shared across Claude Code, Codex, Antigravity, and MCP so fresh chats inherit your past decisions and corrections, backed by exact quotes from your own transcripts."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [
+  { name = "Matthew MacKenzie" },
+]
+keywords = ["memory", "knowledge-graph", "neo4j", "graphiti", "mcp", "provenance", "llm"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "graphiti-core>=0.31.2,<0.32",
+  "mcp>=2.0,<3.0",
+  "uvicorn>=0.31.1; sys_platform != 'emscripten'",
+  "jsonschema>=4.20",
+  "starlette>=0.40,<2.0",
+  "neo4j>=5.28,<6.0",
+  "openai>=2.0,<3.0",
+  "pydantic>=2.12,<3.0",
+  "httpx>=0.28,<1.0",
+  "PyYAML>=6.0",
+  "python-dotenv>=1.0",
+  "psutil>=7.0",
+  "zstandard>=0.23",
+  "tzdata>=2026.6; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+local = [
+  "onnxruntime>=1.20",
+  "tokenizers>=0.21",
+  "numpy>=2.0",
+]
+keychain = [
+  "keyring>=25.0",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://waryengine.com/"
+"Agent Install" = "https://waryengine.com/install.md"
+Repository = "https://github.com/wary-engine/wary-engine"
+Documentation = "https://github.com/wary-engine/wary-engine#readme"
+Security = "https://waryengine.com/security/"
+Issues = "https://github.com/wary-engine/wary-engine/issues"
+
+[project.scripts]
+wary = "wary.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+packages = [
+  "wary",
+  "wary.config",
+  "wary._kit",
+  "wary._kit.config",
+  "wary._kit.example",
+  "wary._kit.skills",
+  "wary._kit.docs",
+  "wary._kit.screen",
+  "wary._kit.tools",
+  "wary.intake",
+  "wary.extract",
+  "wary.graph",
+  "wary.recall",
+  "wary.librarian",
+  "wary.hooks",
+  "wary.setup",
+]
+
+[tool.setuptools.package-dir]
+"wary.config" = "config"
+"wary._kit.config" = "config"
+"wary._kit.example" = "example"
+"wary._kit.skills" = "skills"
+"wary._kit.docs" = "docs"
+"wary._kit.screen" = "screen"
+"wary._kit.tools" = "tools"
+
+[tool.setuptools.package-data]
+"wary.extract" = ["benchmark_cases.json"]
+"wary.config" = ["wary.yaml.example"]
+"wary._kit" = ["README.md", "AGENTS.md", "Wary-Quick-Reference.pdf", "Wary-Security-Guide.pdf", "SECURITY.md", "LICENSE", "NOTICE"]
+"wary._kit.config" = ["wary.yaml.example"]
+"wary._kit.example" = ["*.md", "*.html", "*.json", "*.py"]
+"wary._kit.skills" = ["wary-*/SKILL.md"]
+"wary._kit.docs" = ["*.md"]
+"wary._kit.screen" = ["rules.txt"]
+"wary._kit.tools" = [
+  "chat-export/*.py",
+  "chat-export/*.js",
+  "chat-export/*.md",
+  "chat-export/extension/*.json",
+  "chat-export/extension/*.js",
+  "chat-export/extension/*.html",
+  "chat-export/extension/exporters/*.js",
+  "chat-export/extension/icons/*.png",
+  "chat-export/extension/icons/*.svg",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,12 @@
+# Confidential screening rules applied before reading or ingesting personal transcripts.
+# Edit this file locally or run `wary setup --screen` in your own terminal.
+# Never paste confidential client names into an AI chat to populate this file.
+#
+# Syntax: one rule per line (`name: <literal>` or `pattern: <regex>`).
+# Examples (uncomment and replace with your own confidential terms or code formats):
+#   name: Acme Corp
+#   pattern: (?i)MATTER-[0-9]{4}
+#
+# Wary fails closed until at least one rule is active OR you explicitly confirm
+# no confidential screening rules are needed for this installation (by running
+# `wary setup --screen` in your local terminal or adding `policy: no-confidential-rules`).

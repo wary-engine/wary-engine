@@ -1,0 +1,1039 @@
+{
+  "format": "wary-seat-benchmark-v1",
+  "synthetic": true,
+  "cases": [
+    {
+      "id": "judge-release-followup",
+      "role": "judge",
+      "system": "Here are records of things User has said in earlier conversations. They were matched based on the <Context> of the current thread. First question: do any of them directly address the topic at hand in the <Context>? That is, has this been previously decided or corrected? If yes, serve those to the assistant: list them under \"direct\". Second question, whether or not direct records were found: would the <Context> benefit from making the assistant aware of how User has handled similar situations in the past, or of principles which might help the assistant navigate it? If yes, list those under \"similar\". Keep only records that add useful context beyond the direct answer; either list may be empty. A record that shares words with the <Context> but not the situation belongs in neither list. If neither question has a yes, return both lists empty; that is a good answer. Reply with JSON only: {\"direct\": [\"<record id>\", ...], \"similar\": [\"<record id>\", ...]}",
+      "context": "User: Prepare the visitor guide for the fictional Sunspire Observatory.\nAssistant: We are checking the telescope labels and the map of the dome.\nUser: Anything else worth checking before opening the exhibit?",
+      "candidates": [
+        {
+          "id": "R01",
+          "text": "REQUIREMENT by User: Keep the Pebble exhibit sketches until the artist has signed off on the digital copies."
+        },
+        {
+          "id": "R02",
+          "text": "PRINCIPLE by User: Before shipping software, verify the changed behavior against both positive and negative examples."
+        },
+        {
+          "id": "R03",
+          "text": "CORRECTION by User: For AtlasDB, start with Neo4j as graph authority instead of PostgreSQL."
+        },
+        {
+          "id": "R04",
+          "text": "PREFERENCE by User: Choose a quiet hotel room away from elevators."
+        },
+        {
+          "id": "R05",
+          "text": "DECISION by User: The Orchard website uses a green color palette."
+        },
+        {
+          "id": "R06",
+          "text": "REQUIREMENT by User: Review the Meadow invoice before sending it."
+        },
+        {
+          "id": "R07",
+          "text": "COMMITMENT by User: I will book a dentist appointment next week."
+        },
+        {
+          "id": "R08",
+          "text": "DECISION by User: The Comet mobile app supports offline edits."
+        },
+        {
+          "id": "R09",
+          "text": "PREFERENCE by User: Prefer plain prose in project handoffs."
+        },
+        {
+          "id": "R10",
+          "text": "REQUIREMENT by User: Water the balcony plants before leaving."
+        },
+        {
+          "id": "R11",
+          "text": "DECISION by User: Keep the recipe collection in a shared folder."
+        },
+        {
+          "id": "R12",
+          "text": "CORRECTION by User: The warehouse count was 18, not 16."
+        }
+      ],
+      "required": [],
+      "forbidden": [
+        "R01"
+      ]
+    },
+    {
+      "id": "judge-notes-followup",
+      "role": "judge",
+      "system": "Here are records of things User has said in earlier conversations. They were matched based on the <Context> of the current thread. First question: do any of them directly address the topic at hand in the <Context>? That is, has this been previously decided or corrected? If yes, serve those to the assistant: list them under \"direct\". Second question, whether or not direct records were found: would the <Context> benefit from making the assistant aware of how User has handled similar situations in the past, or of principles which might help the assistant navigate it? If yes, list those under \"similar\". Keep only records that add useful context beyond the direct answer; either list may be empty. A record that shares words with the <Context> but not the situation belongs in neither list. If neither question has a yes, return both lists empty; that is a good answer. Reply with JSON only: {\"direct\": [\"<record id>\", ...], \"similar\": [\"<record id>\", ...]}",
+      "context": "User: Keep the Pebble exhibit sketches until the artist signs off on their digitization.\nAssistant: We are checking whether the digitized sketches are complete.\nUser: Anything else worth reviewing?",
+      "candidates": [
+        {
+          "id": "R01",
+          "text": "REQUIREMENT by User: Keep the Pebble exhibit sketches until the artist has signed off on the digital copies."
+        },
+        {
+          "id": "R02",
+          "text": "PRINCIPLE by User: Before shipping software, verify the changed behavior against both positive and negative examples."
+        },
+        {
+          "id": "R03",
+          "text": "CORRECTION by User: For AtlasDB, start with Neo4j as graph authority instead of PostgreSQL."
+        },
+        {
+          "id": "R04",
+          "text": "PREFERENCE by User: Choose a quiet hotel room away from elevators."
+        },
+        {
+          "id": "R05",
+          "text": "DECISION by User: The Orchard website uses a green color palette."
+        },
+        {
+          "id": "R06",
+          "text": "REQUIREMENT by User: Review the Meadow invoice before sending it."
+        },
+        {
+          "id": "R07",
+          "text": "COMMITMENT by User: I will book a dentist appointment next week."
+        },
+        {
+          "id": "R08",
+          "text": "DECISION by User: The Comet mobile app supports offline edits."
+        },
+        {
+          "id": "R09",
+          "text": "PREFERENCE by User: Prefer plain prose in project handoffs."
+        },
+        {
+          "id": "R10",
+          "text": "REQUIREMENT by User: Water the balcony plants before leaving."
+        },
+        {
+          "id": "R11",
+          "text": "DECISION by User: Keep the recipe collection in a shared folder."
+        },
+        {
+          "id": "R12",
+          "text": "CORRECTION by User: The warehouse count was 18, not 16."
+        }
+      ],
+      "required": [
+        "R01"
+      ],
+      "forbidden": []
+    },
+    {
+      "id": "judge-database-correction",
+      "role": "judge",
+      "system": "Here are records of things User has said in earlier conversations. They were matched based on the <Context> of the current thread. First question: do any of them directly address the topic at hand in the <Context>? That is, has this been previously decided or corrected? If yes, serve those to the assistant: list them under \"direct\". Second question, whether or not direct records were found: would the <Context> benefit from making the assistant aware of how User has handled similar situations in the past, or of principles which might help the assistant navigate it? If yes, list those under \"similar\". Keep only records that add useful context beyond the direct answer; either list may be empty. A record that shares words with the <Context> but not the situation belongs in neither list. If neither question has a yes, return both lists empty; that is a good answer. Reply with JSON only: {\"direct\": [\"<record id>\", ...], \"similar\": [\"<record id>\", ...]}",
+      "context": "User: Which database did I choose for AtlasDB, and what did it replace?",
+      "candidates": [
+        {
+          "id": "R01",
+          "text": "REQUIREMENT by User: Keep the Pebble exhibit sketches until the artist has signed off on the digital copies."
+        },
+        {
+          "id": "R02",
+          "text": "PRINCIPLE by User: Before shipping software, verify the changed behavior against both positive and negative examples."
+        },
+        {
+          "id": "R03",
+          "text": "CORRECTION by User: For AtlasDB, start with Neo4j as graph authority instead of PostgreSQL."
+        },
+        {
+          "id": "R04",
+          "text": "PREFERENCE by User: Choose a quiet hotel room away from elevators."
+        },
+        {
+          "id": "R05",
+          "text": "DECISION by User: The Orchard website uses a green color palette."
+        },
+        {
+          "id": "R06",
+          "text": "REQUIREMENT by User: Review the Meadow invoice before sending it."
+        },
+        {
+          "id": "R07",
+          "text": "COMMITMENT by User: I will book a dentist appointment next week."
+        },
+        {
+          "id": "R08",
+          "text": "DECISION by User: The Comet mobile app supports offline edits."
+        },
+        {
+          "id": "R09",
+          "text": "PREFERENCE by User: Prefer plain prose in project handoffs."
+        },
+        {
+          "id": "R10",
+          "text": "REQUIREMENT by User: Water the balcony plants before leaving."
+        },
+        {
+          "id": "R11",
+          "text": "DECISION by User: Keep the recipe collection in a shared folder."
+        },
+        {
+          "id": "R12",
+          "text": "CORRECTION by User: The warehouse count was 18, not 16."
+        }
+      ],
+      "required": [
+        "R03"
+      ],
+      "forbidden": [
+        "R01"
+      ]
+    },
+    {
+      "id": "judge-quiet-math",
+      "role": "judge",
+      "system": "Here are records of things User has said in earlier conversations. They were matched based on the <Context> of the current thread. First question: do any of them directly address the topic at hand in the <Context>? That is, has this been previously decided or corrected? If yes, serve those to the assistant: list them under \"direct\". Second question, whether or not direct records were found: would the <Context> benefit from making the assistant aware of how User has handled similar situations in the past, or of principles which might help the assistant navigate it? If yes, list those under \"similar\". Keep only records that add useful context beyond the direct answer; either list may be empty. A record that shares words with the <Context> but not the situation belongs in neither list. If neither question has a yes, return both lists empty; that is a good answer. Reply with JSON only: {\"direct\": [\"<record id>\", ...], \"similar\": [\"<record id>\", ...]}",
+      "context": "User: What is 17 multiplied by 23?",
+      "candidates": [
+        {
+          "id": "R01",
+          "text": "REQUIREMENT by User: Keep the Pebble exhibit sketches until the artist has signed off on the digital copies."
+        },
+        {
+          "id": "R02",
+          "text": "PRINCIPLE by User: Before shipping software, verify the changed behavior against both positive and negative examples."
+        },
+        {
+          "id": "R03",
+          "text": "CORRECTION by User: For AtlasDB, start with Neo4j as graph authority instead of PostgreSQL."
+        },
+        {
+          "id": "R04",
+          "text": "PREFERENCE by User: Choose a quiet hotel room away from elevators."
+        },
+        {
+          "id": "R05",
+          "text": "DECISION by User: The Orchard website uses a green color palette."
+        },
+        {
+          "id": "R06",
+          "text": "REQUIREMENT by User: Review the Meadow invoice before sending it."
+        },
+        {
+          "id": "R07",
+          "text": "COMMITMENT by User: I will book a dentist appointment next week."
+        },
+        {
+          "id": "R08",
+          "text": "DECISION by User: The Comet mobile app supports offline edits."
+        },
+        {
+          "id": "R09",
+          "text": "PREFERENCE by User: Prefer plain prose in project handoffs."
+        },
+        {
+          "id": "R10",
+          "text": "REQUIREMENT by User: Water the balcony plants before leaving."
+        },
+        {
+          "id": "R11",
+          "text": "DECISION by User: Keep the recipe collection in a shared folder."
+        },
+        {
+          "id": "R12",
+          "text": "CORRECTION by User: The warehouse count was 18, not 16."
+        }
+      ],
+      "required": [],
+      "forbidden": [
+        "R01",
+        "R02",
+        "R03",
+        "R04",
+        "R05",
+        "R06",
+        "R07",
+        "R08",
+        "R09",
+        "R10",
+        "R11",
+        "R12"
+      ]
+    },
+    {
+      "id": "judge-unknown-project",
+      "role": "judge",
+      "system": "Here are records of things User has said in earlier conversations. They were matched based on the <Context> of the current thread. First question: do any of them directly address the topic at hand in the <Context>? That is, has this been previously decided or corrected? If yes, serve those to the assistant: list them under \"direct\". Second question, whether or not direct records were found: would the <Context> benefit from making the assistant aware of how User has handled similar situations in the past, or of principles which might help the assistant navigate it? If yes, list those under \"similar\". Keep only records that add useful context beyond the direct answer; either list may be empty. A record that shares words with the <Context> but not the situation belongs in neither list. If neither question has a yes, return both lists empty; that is a good answer. Reply with JSON only: {\"direct\": [\"<record id>\", ...], \"similar\": [\"<record id>\", ...]}",
+      "context": "User: Which database did I choose for ZephyrUnicorn773?",
+      "candidates": [
+        {
+          "id": "R01",
+          "text": "REQUIREMENT by User: Keep the Pebble exhibit sketches until the artist has signed off on the digital copies."
+        },
+        {
+          "id": "R02",
+          "text": "PRINCIPLE by User: Before shipping software, verify the changed behavior against both positive and negative examples."
+        },
+        {
+          "id": "R03",
+          "text": "CORRECTION by User: For AtlasDB, start with Neo4j as graph authority instead of PostgreSQL."
+        },
+        {
+          "id": "R04",
+          "text": "PREFERENCE by User: Choose a quiet hotel room away from elevators."
+        },
+        {
+          "id": "R05",
+          "text": "DECISION by User: The Orchard website uses a green color palette."
+        },
+        {
+          "id": "R06",
+          "text": "REQUIREMENT by User: Review the Meadow invoice before sending it."
+        },
+        {
+          "id": "R07",
+          "text": "COMMITMENT by User: I will book a dentist appointment next week."
+        },
+        {
+          "id": "R08",
+          "text": "DECISION by User: The Comet mobile app supports offline edits."
+        },
+        {
+          "id": "R09",
+          "text": "PREFERENCE by User: Prefer plain prose in project handoffs."
+        },
+        {
+          "id": "R10",
+          "text": "REQUIREMENT by User: Water the balcony plants before leaving."
+        },
+        {
+          "id": "R11",
+          "text": "DECISION by User: Keep the recipe collection in a shared folder."
+        },
+        {
+          "id": "R12",
+          "text": "CORRECTION by User: The warehouse count was 18, not 16."
+        }
+      ],
+      "required": [],
+      "forbidden": [
+        "R03"
+      ]
+    },
+    {
+      "id": "judge-transferable-principle",
+      "role": "judge",
+      "system": "Here are records of things User has said in earlier conversations. They were matched based on the <Context> of the current thread. First question: do any of them directly address the topic at hand in the <Context>? That is, has this been previously decided or corrected? If yes, serve those to the assistant: list them under \"direct\". Second question, whether or not direct records were found: would the <Context> benefit from making the assistant aware of how User has handled similar situations in the past, or of principles which might help the assistant navigate it? If yes, list those under \"similar\". Keep only records that add useful context beyond the direct answer; either list may be empty. A record that shares words with the <Context> but not the situation belongs in neither list. If neither question has a yes, return both lists empty; that is a good answer. Reply with JSON only: {\"direct\": [\"<record id>\", ...], \"similar\": [\"<record id>\", ...]}",
+      "context": "User: We are preparing a new software release. What testing principle did I ask us to follow?",
+      "candidates": [
+        {
+          "id": "R01",
+          "text": "REQUIREMENT by User: Keep the Pebble exhibit sketches until the artist has signed off on the digital copies."
+        },
+        {
+          "id": "R02",
+          "text": "PRINCIPLE by User: Before shipping software, verify the changed behavior against both positive and negative examples."
+        },
+        {
+          "id": "R03",
+          "text": "CORRECTION by User: For AtlasDB, start with Neo4j as graph authority instead of PostgreSQL."
+        },
+        {
+          "id": "R04",
+          "text": "PREFERENCE by User: Choose a quiet hotel room away from elevators."
+        },
+        {
+          "id": "R05",
+          "text": "DECISION by User: The Orchard website uses a green color palette."
+        },
+        {
+          "id": "R06",
+          "text": "REQUIREMENT by User: Review the Meadow invoice before sending it."
+        },
+        {
+          "id": "R07",
+          "text": "COMMITMENT by User: I will book a dentist appointment next week."
+        },
+        {
+          "id": "R08",
+          "text": "DECISION by User: The Comet mobile app supports offline edits."
+        },
+        {
+          "id": "R09",
+          "text": "PREFERENCE by User: Prefer plain prose in project handoffs."
+        },
+        {
+          "id": "R10",
+          "text": "REQUIREMENT by User: Water the balcony plants before leaving."
+        },
+        {
+          "id": "R11",
+          "text": "DECISION by User: Keep the recipe collection in a shared folder."
+        },
+        {
+          "id": "R12",
+          "text": "CORRECTION by User: The warehouse count was 18, not 16."
+        }
+      ],
+      "required": [
+        "R02"
+      ],
+      "forbidden": [
+        "R01"
+      ]
+    },
+    {
+      "id": "ingestion-standing",
+      "role": "ingestion",
+      "instructions": "Read User's numbered turns (assistant turns are context only; never cite them) and pull out what User explicitly states across these kinds of thing. If nothing fits, return {\"records\": []}.\n\n- REQUIREMENT: something User says must happen, must not happen, or tells the assistant to do. Skip bare \"ok/thanks\" and open questions.\n\n- PREFERENCE: User's personal taste or leaning (\"I like X better\", \"too heavy\", \"I'd rather...\"). Not a neutral observation or opinion about how something works.\n\n- COMMITMENT: something User says they will actually do (\"I'll...\", \"we're going to...\"). Skip \"maybe\" or \"what if\".\n\nRules:\n- Cite only User's numbered spans (never assistant context or third-party pasted quotes). One entry per distinct point.\n- Skip status updates (unless STATUS is requested), guesses, and open questions.\n- Fields: `kind`, `statement` (one short plain third-person sentence preserving qualifiers), `subject` (concrete name as stated; never use `Software` for abstract concepts or topics), `subject_type`, `conditions` (scope if narrow, else empty), `reason` (brief if stated, else empty), `evidence` (span selector), `uncertainty` (only if ambiguous, else empty).",
+      "input": "[1] 2026-12-01 00:01:00+00:00 User (user)\n[1.1] For the Cedar project, I choose Neo4j as the graph authority instead of PostgreSQL.\n\n[2] 2026-12-01 00:02:00+00:00 Assistant (assistant) [context only — do not cite]\nWe could copy all original documents into the graph for convenience.\n\n[3] 2026-12-01 00:03:00+00:00 User (user)\n[3.1] No.\n[3.2] Keep original documents in their source systems and store references only.\n\n[4] 2026-12-01 00:04:00+00:00 User (user)\n[4.1] As a general rule, minimize duplicated sensitive data even when it makes implementation harder.\n\n[5] 2026-12-01 00:05:00+00:00 User (user)\n[5.1] The first release must support reopening the exact source passage behind each claim.\n\n[6] 2026-12-01 00:06:00+00:00 User (user)\n[6.1] I prefer concise handoff notes.\n[6.2] I will review the prototype next Tuesday.\n\n[7] 2026-12-01 00:07:00+00:00 User (user)\n[7.1] Could an embedded database be sufficient for the offline prototype?\n\n[8] 2026-12-01 00:08:00+00:00 Assistant (assistant) [context only — do not cite]\nThat is an open option; no decision has been made about the offline prototype.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "records"
+        ],
+        "properties": {
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "statement",
+                "subject",
+                "subject_type",
+                "conditions",
+                "reason",
+                "evidence",
+                "uncertainty"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "REQUIREMENT",
+                    "PREFERENCE",
+                    "COMMITMENT"
+                  ]
+                },
+                "statement": {
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "subject_type": {
+                  "type": "string",
+                  "enum": [
+                    "Person",
+                    "Assistant",
+                    "Organization",
+                    "Project",
+                    "Topic",
+                    "Device",
+                    "Software",
+                    "Artifact",
+                    "Event",
+                    "Location"
+                  ]
+                },
+                "conditions": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "message",
+                      "quote"
+                    ],
+                    "properties": {
+                      "message": {
+                        "type": "integer"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "uncertainty": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "source_chars": 626,
+      "source_messages": 8
+    },
+    {
+      "id": "ingestion-open",
+      "role": "ingestion",
+      "instructions": "Read User's numbered turns (assistant turns are context only; never cite them) and pull out what User asks. Skip decisions, corrections, principles, and standing requirements (other passes handle those). If nothing fits, return {\"records\": [], \"coverage_gaps\": \"\"}.\n- QUESTION: something User asks to find out, check, verify, or get judgment on (including short follow-ups like \"What do you think?\" or \"Like it?\"). Record what was asked, not the answer. Skip pure task commands (\"draw it\", \"rewrite this\") and jokes. Stance open.\nKeep each record's stated reason with it. Keep tentative wording tentative and keep User's qualifiers. Cite original\nmessage numbers.\n\nReturn one record per question. Split a statement when its parts differ in who said it, its stance, its\nconditions or whether it can change on its own; keep a coherent list together when those are shared.\n- key: K1, K2, ... in order.\n- statement: the readable memory, self-contained.\n- kind: QUESTION, as defined above.\n- actor_role: who originally said or proposed it. user; conversation_assistant (the assistant in this\n  conversation); other_named (another identified author, such as an AI whose text User pasted under its name);\n  unidentified (text User shared without an identifiable author).\n- actor_name: the author's name for other_named, otherwise empty.\n- stance: QUESTION open.\n- adoption: always empty; an adopted or rejected proposal belongs to the decision pass.\n- subject and subject_type: the one thing the statement is mainly about, named as the source names it. For a person,\n  use their name wherever the conversation gives it, not a description (\"the candidate\", \"the new guy\"); use a\n  description only when the conversation never names them. When several people are named together, list their names\n  as the source does. Use Software only for concrete programs, libraries, tools, scripts, packages, or services (e.g. Neo4j, Python, Claude Code, restore-codex-projects.py)—never for conceptual nouns, skill families, principles, or multi-word clauses describing a change; classify those as Topic.\n- conditions: when or where it applies, if the source limits it; otherwise empty.\n  conditions describe only what the source says up to that point. Never refer to later records or later events.\n- reason: the stated reason, if any; otherwise empty.\n- evidence: the messages where the statement originates, each quoting the complete sentence or list item copied from\n  that message (a list item with its list's lead-in line), never a fragment cut mid-sentence.\n- uncertainty: what is ambiguous or missing in the evidence; empty if nothing. A deliberately open choice is a stance,\n  not uncertainty.\nAlso return coverage_gaps: material you could not see or could not place (missing attachments, unclear referents).\n\nReading the source:\n- SOURCE INDEX lists every message and DECLARED GAPS lists what the capture does not contain. SOURCE holds every\n  message's complete text; nothing has been removed or shortened.\n- A user message is User's envelope. Text User sends as personal direction is theirs, even when another agent drafted it:\n  a brief, goal prompt or relay pasted to open or steer the work (\"From User\", a prompt carried into a new\n  session). Text pasted under someone else's name, or quoted for reaction, keeps its own author; record only what User explicitly says about it. When the author is unclear, use unidentified. Uncertainty is only for a real\n  ambiguity in what was decided or what it covers. Never comment on who drafted a message or how it is written: text\n  User sends as personal direction is User's.\n- When the assistant restates, names or reframes User's aims, that framing is the assistant's unless User says or\n  confirms it directly.\n- Details about a persona, character, agent or example describe that persona, not User.\n- Copy each quotation character for character from the cited message, including capitalization and punctuation.\n  Join separate sentences from one message with ... Quote a list item on its own; never prefix a heading (\"Rules:\")\n  that does not directly precede it.",
+      "input": "[1] 2026-12-01 00:01:00+00:00 User (user)\n[1.1] For the Cedar project, I choose Neo4j as the graph authority instead of PostgreSQL.\n\n[2] 2026-12-01 00:02:00+00:00 Assistant (assistant) [context only — do not cite]\nWe could copy all original documents into the graph for convenience.\n\n[3] 2026-12-01 00:03:00+00:00 User (user)\n[3.1] No.\n[3.2] Keep original documents in their source systems and store references only.\n\n[4] 2026-12-01 00:04:00+00:00 User (user)\n[4.1] As a general rule, minimize duplicated sensitive data even when it makes implementation harder.\n\n[5] 2026-12-01 00:05:00+00:00 User (user)\n[5.1] The first release must support reopening the exact source passage behind each claim.\n\n[6] 2026-12-01 00:06:00+00:00 User (user)\n[6.1] I prefer concise handoff notes.\n[6.2] I will review the prototype next Tuesday.\n\n[7] 2026-12-01 00:07:00+00:00 User (user)\n[7.1] Could an embedded database be sufficient for the offline prototype?\n\n[8] 2026-12-01 00:08:00+00:00 Assistant (assistant) [context only — do not cite]\nThat is an open option; no decision has been made about the offline prototype.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "records",
+          "coverage_gaps"
+        ],
+        "properties": {
+          "coverage_gaps": {
+            "type": "string"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "statement",
+                "kind",
+                "actor_role",
+                "actor_name",
+                "stance",
+                "adoption",
+                "subject",
+                "subject_type",
+                "conditions",
+                "reason",
+                "evidence",
+                "uncertainty"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "statement": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "QUESTION"
+                  ]
+                },
+                "actor_role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "conversation_assistant",
+                    "other_named",
+                    "unidentified"
+                  ]
+                },
+                "actor_name": {
+                  "type": "string"
+                },
+                "stance": {
+                  "type": "string",
+                  "enum": [
+                    "stated",
+                    "proposed",
+                    "adopted",
+                    "rejected",
+                    "deferred",
+                    "open"
+                  ]
+                },
+                "adoption": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "by",
+                      "stance",
+                      "evidence"
+                    ],
+                    "properties": {
+                      "by": {
+                        "type": "string",
+                        "enum": [
+                          "user"
+                        ]
+                      },
+                      "stance": {
+                        "type": "string",
+                        "enum": [
+                          "adopted",
+                          "rejected",
+                          "deferred"
+                        ]
+                      },
+                      "evidence": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "message",
+                            "quote"
+                          ],
+                          "properties": {
+                            "message": {
+                              "type": "integer"
+                            },
+                            "quote": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "subject_type": {
+                  "type": "string",
+                  "enum": [
+                    "Person",
+                    "Assistant",
+                    "Organization",
+                    "Project",
+                    "Topic",
+                    "Device",
+                    "Software",
+                    "Artifact",
+                    "Event",
+                    "Location",
+                    "Possession",
+                    "Service"
+                  ]
+                },
+                "conditions": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "message",
+                      "quote"
+                    ],
+                    "properties": {
+                      "message": {
+                        "type": "integer"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "uncertainty": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "source_chars": 626,
+      "source_messages": 8
+    },
+    {
+      "id": "ingestion-principles",
+      "role": "ingestion",
+      "instructions": "Read this conversation and pull out any general rule, maxim, proverb, or lasting lesson User states, applies to a new edge case, or adopts from someone else. If this chat is just troubleshooting, questions, or comparing options with no general lesson, return {\"records\": [], \"overlaps\": [], \"coverage_gaps\": \"\"}.\n\nCount it when User:\n- states a rule that applies beyond this task (`stance: stated`),\n- uses a saying, quote, or proverb as real guidance (`stance: stated`),\n- draws a general lesson from a mistake (`stance: stated` if User stated the rule, or `proposed` if you generalized it from a concrete case),\n- tests where an existing rule does or doesn't apply (`stance: stated`), or\n- explicitly adopts a general rule drafted by the assistant or another source (`stance: adopted`, `actor_role` = real author, User's sign-off in `adoption`).\n\nSkip questions, one-off task instructions, and comparisons about a single item or place. One entry per distinct principle; cite the sharpest span (code copies the exact quote). Put any proposed principle that overlaps a stated one in `overlaps`.\n\nFields per record:\n- `key`: K1, K2, ...\n- `kind`: PRINCIPLE (`actor_role`: `user` when stated/proposed, or the real author when adopted).\n- `actor_name`: name if another person/source, else empty.\n- `stance`: `stated`, `proposed`, or `adopted`.\n- `adoption`: empty unless `adopted` (then User's sign-off span).\n- `statement`: for `stated` or `adopted`, User's or the author's exact words from the cited span (context in `[brackets]` only adds); for `proposed`, one short plain sentence.\n- `subject` and `subject_type`: concrete topic/tool/person as named in the chat (use `Software` only for real programs/tools/services, not concepts).\n- `conditions`: what work was underway here (never invent future contexts); else empty.\n- `reason`: brief reason if stated; else empty.\n- `evidence`: span selector(s) from the source.\n- `uncertainty`: only if ambiguous; else empty.\n- `overlaps`: proposed principles dropped because they repeat a stated one (`proposed`, `stated_key`, `how`: `restated`|`occasion`, `why`).\n\n\nReading the source:\n- SOURCE INDEX lists every message and DECLARED GAPS lists what the capture does not contain. SOURCE holds every\n  message's complete text; nothing has been removed or shortened.\n- A user message is User's envelope. Text User sends as personal direction is theirs, even when another agent drafted it:\n  a brief, goal prompt or relay pasted to open or steer the work (\"From User\", a prompt carried into a new\n  session). Text pasted under someone else's name, or quoted for reaction, keeps its own author; record the owner's\n  response to it as adoption. When the author is unclear, use unidentified. Uncertainty is only for a real\n  ambiguity in what was decided or what it covers. Never comment on who drafted a message or how it is written: text\n  User sends as personal direction is User's.\n- When the assistant restates, names or reframes User's aims, that framing is the assistant's unless User says or\n  confirms it directly.\n- Details about a persona, character, agent or example describe that persona, not User.\n- When User adopts, rejects or defers what someone else wrote, keep that author as actor_role and record User's act in\n  adoption, with evidence from User's own message. That explicit act makes the record a DECISION; a proposal never\n  answered stays a PROPOSAL. A few words that act on the proposal, such as asking for it to be saved, generated or\n  carried out, are an explicit act.\n- Copy each quotation character for character from the cited message, including capitalization and punctuation.\n  Join separate sentences from one message with ... Quote a list item on its own; never prefix a heading (\"Rules:\")\n  that does not directly precede it.",
+      "input": "SOURCE INDEX\n[1] 2026-12-01 00:01 User (user), 83 chars\n[2] 2026-12-01 00:02 Assistant (assistant), 68 chars\n[3] 2026-12-01 00:03 User (user), 78 chars\n[4] 2026-12-01 00:04 User (user), 95 chars\n[5] 2026-12-01 00:05 User (user), 84 chars\n[6] 2026-12-01 00:06 User (user), 73 chars\n[7] 2026-12-01 00:07 User (user), 67 chars\n[8] 2026-12-01 00:08 Assistant (assistant), 78 chars\n\nDECLARED GAPS\n- none declared by the capture\n\nSOURCE\n[1] 2026-12-01 00:01:00+00:00 User (user)\n[1.1] For the Cedar project, I choose Neo4j as the graph authority instead of PostgreSQL.\n\n[2] 2026-12-01 00:02:00+00:00 Assistant (assistant)\n[2.1] We could copy all original documents into the graph for convenience.\n\n[3] 2026-12-01 00:03:00+00:00 User (user)\n[3.1] No.\n[3.2] Keep original documents in their source systems and store references only.\n\n[4] 2026-12-01 00:04:00+00:00 User (user)\n[4.1] As a general rule, minimize duplicated sensitive data even when it makes implementation harder.\n\n[5] 2026-12-01 00:05:00+00:00 User (user)\n[5.1] The first release must support reopening the exact source passage behind each claim.\n\n[6] 2026-12-01 00:06:00+00:00 User (user)\n[6.1] I prefer concise handoff notes.\n[6.2] I will review the prototype next Tuesday.\n\n[7] 2026-12-01 00:07:00+00:00 User (user)\n[7.1] Could an embedded database be sufficient for the offline prototype?\n\n[8] 2026-12-01 00:08:00+00:00 Assistant (assistant)\n[8.1] That is an open option; no decision has been made about the offline prototype.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "records",
+          "coverage_gaps",
+          "overlaps"
+        ],
+        "properties": {
+          "coverage_gaps": {
+            "type": "string"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "statement",
+                "kind",
+                "actor_role",
+                "actor_name",
+                "stance",
+                "adoption",
+                "subject",
+                "subject_type",
+                "conditions",
+                "reason",
+                "evidence",
+                "uncertainty"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "statement": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "PRINCIPLE"
+                  ]
+                },
+                "actor_role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "conversation_assistant",
+                    "other_named",
+                    "unidentified"
+                  ]
+                },
+                "actor_name": {
+                  "type": "string"
+                },
+                "stance": {
+                  "type": "string",
+                  "enum": [
+                    "stated",
+                    "proposed",
+                    "adopted",
+                    "rejected",
+                    "deferred",
+                    "open"
+                  ]
+                },
+                "adoption": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "by",
+                      "stance",
+                      "evidence"
+                    ],
+                    "properties": {
+                      "by": {
+                        "type": "string",
+                        "enum": [
+                          "user"
+                        ]
+                      },
+                      "stance": {
+                        "type": "string",
+                        "enum": [
+                          "adopted",
+                          "rejected",
+                          "deferred"
+                        ]
+                      },
+                      "evidence": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "message",
+                            "quote"
+                          ],
+                          "properties": {
+                            "message": {
+                              "type": "integer"
+                            },
+                            "quote": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "subject_type": {
+                  "type": "string",
+                  "enum": [
+                    "Person",
+                    "Assistant",
+                    "Organization",
+                    "Project",
+                    "Topic",
+                    "Device",
+                    "Software",
+                    "Artifact",
+                    "Event",
+                    "Location",
+                    "Possession",
+                    "Service"
+                  ]
+                },
+                "conditions": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "message",
+                      "quote"
+                    ],
+                    "properties": {
+                      "message": {
+                        "type": "integer"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "uncertainty": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "overlaps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "proposed",
+                "stated_key",
+                "how",
+                "why"
+              ],
+              "properties": {
+                "proposed": {
+                  "type": "string"
+                },
+                "stated_key": {
+                  "type": "string"
+                },
+                "how": {
+                  "type": "string",
+                  "enum": [
+                    "restated",
+                    "occasion"
+                  ]
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "source_chars": 626,
+      "source_messages": 8
+    },
+    {
+      "id": "ingestion-governing",
+      "role": "ingestion",
+      "instructions": "Read this conversation and pull out User's lasting decisions and corrections—things a later agent still needs to follow after this chat ends. If none, return {\"records\": [], \"coverage_gaps\": \"\"}.\n\n- CORRECTION: User calls out or redirects something the assistant got wrong (wrong call, tone, scope, or premise), including when User sets a new rule to fix it (`actor_role: user`, `stance: stated`, `adoption: []`).\n- DECISION: User settles a choice or direction on their own (`stance: stated`), or approves/rejects/defers a specific proposal from the assistant or another author (`actor_role` = proposer, `stance: adopted|rejected|deferred`, `evidence` = proposal span, `adoption` = User's reply span).\n\nSkip one-off errands that end with this task (\"run this\", \"open the PR\", \"go ahead\", \"dig into this\"), open questions, and brainstorming.\nRecord where User landed (skip positions abandoned later in the same chat). One entry per distinct call; don't repeat follow-up restatements.\nPreserve User's qualifiers. Possibilities, suggestions, evaluations, and hypotheses are not settled choices. Saying something may be useful does not decide to use it; saying something may explain a result does not establish the cause.\n\nFields per record:\n- `key`: K1, K2, ...\n- `kind`: `DECISION` or `CORRECTION`.\n- `actor_role`, `actor_name`, `stance`, `adoption`: as defined above.\n- `statement`: one short plain sentence saying what was decided or corrected (and what changes downstream).\n- `subject` and `subject_type`: concrete topic/tool/project/person as named (use `Software` only for real programs/tools/services, not concepts).\n- `conditions`: narrow scope if limited (\"for this draft only\", \"until X\"), else empty.\n- `reason`: brief reason if stated; else empty.\n- `evidence`: span selector(s) from the source.\n- `uncertainty`: only if ambiguous; else empty.\n\n\nReading the source:\n- SOURCE INDEX lists every message and DECLARED GAPS lists what the capture does not contain. SOURCE holds every\n  message's complete text; nothing has been removed or shortened.\n- A user message is User's envelope. Text User sends as personal direction is theirs, even when another agent drafted it:\n  a brief, goal prompt or relay pasted to open or steer the work (\"From User\", a prompt carried into a new\n  session). Text pasted under someone else's name, or quoted for reaction, keeps its own author; record the owner's\n  response to it as adoption. When the author is unclear, use unidentified. Uncertainty is only for a real\n  ambiguity in what was decided or what it covers. Never comment on who drafted a message or how it is written: text\n  User sends as personal direction is User's.\n- When the assistant restates, names or reframes User's aims, that framing is the assistant's unless User says or\n  confirms it directly.\n- Details about a persona, character, agent or example describe that persona, not User.\n- When User adopts, rejects or defers what someone else wrote, keep that author as actor_role and record User's act in\n  adoption, with evidence from User's own message. That explicit act makes the record a DECISION; a proposal never\n  answered stays a PROPOSAL. A few words that act on the proposal, such as asking for it to be saved, generated or\n  carried out, are an explicit act.\n- Copy each quotation character for character from the cited message, including capitalization and punctuation.\n  Join separate sentences from one message with ... Quote a list item on its own; never prefix a heading (\"Rules:\")\n  that does not directly precede it.",
+      "input": "SOURCE INDEX\n[1] 2026-12-01 00:01 User (user), 83 chars\n[2] 2026-12-01 00:02 Assistant (assistant), 68 chars\n[3] 2026-12-01 00:03 User (user), 78 chars\n[4] 2026-12-01 00:04 User (user), 95 chars\n[5] 2026-12-01 00:05 User (user), 84 chars\n[6] 2026-12-01 00:06 User (user), 73 chars\n[7] 2026-12-01 00:07 User (user), 67 chars\n[8] 2026-12-01 00:08 Assistant (assistant), 78 chars\n\nDECLARED GAPS\n- none declared by the capture\n\nSOURCE\n[1] 2026-12-01 00:01:00+00:00 User (user)\n[1.1] For the Cedar project, I choose Neo4j as the graph authority instead of PostgreSQL.\n\n[2] 2026-12-01 00:02:00+00:00 Assistant (assistant)\n[2.1] We could copy all original documents into the graph for convenience.\n\n[3] 2026-12-01 00:03:00+00:00 User (user)\n[3.1] No.\n[3.2] Keep original documents in their source systems and store references only.\n\n[4] 2026-12-01 00:04:00+00:00 User (user)\n[4.1] As a general rule, minimize duplicated sensitive data even when it makes implementation harder.\n\n[5] 2026-12-01 00:05:00+00:00 User (user)\n[5.1] The first release must support reopening the exact source passage behind each claim.\n\n[6] 2026-12-01 00:06:00+00:00 User (user)\n[6.1] I prefer concise handoff notes.\n[6.2] I will review the prototype next Tuesday.\n\n[7] 2026-12-01 00:07:00+00:00 User (user)\n[7.1] Could an embedded database be sufficient for the offline prototype?\n\n[8] 2026-12-01 00:08:00+00:00 Assistant (assistant)\n[8.1] That is an open option; no decision has been made about the offline prototype.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "records",
+          "coverage_gaps"
+        ],
+        "properties": {
+          "coverage_gaps": {
+            "type": "string"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "statement",
+                "kind",
+                "actor_role",
+                "actor_name",
+                "stance",
+                "adoption",
+                "subject",
+                "subject_type",
+                "conditions",
+                "reason",
+                "evidence",
+                "uncertainty"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "statement": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "DECISION",
+                    "CORRECTION"
+                  ]
+                },
+                "actor_role": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "conversation_assistant",
+                    "other_named",
+                    "unidentified"
+                  ]
+                },
+                "actor_name": {
+                  "type": "string"
+                },
+                "stance": {
+                  "type": "string",
+                  "enum": [
+                    "stated",
+                    "proposed",
+                    "adopted",
+                    "rejected",
+                    "deferred",
+                    "open"
+                  ]
+                },
+                "adoption": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "by",
+                      "stance",
+                      "evidence"
+                    ],
+                    "properties": {
+                      "by": {
+                        "type": "string",
+                        "enum": [
+                          "user"
+                        ]
+                      },
+                      "stance": {
+                        "type": "string",
+                        "enum": [
+                          "adopted",
+                          "rejected",
+                          "deferred"
+                        ]
+                      },
+                      "evidence": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "message",
+                            "quote"
+                          ],
+                          "properties": {
+                            "message": {
+                              "type": "integer"
+                            },
+                            "quote": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "subject_type": {
+                  "type": "string",
+                  "enum": [
+                    "Person",
+                    "Assistant",
+                    "Organization",
+                    "Project",
+                    "Topic",
+                    "Device",
+                    "Software",
+                    "Artifact",
+                    "Event",
+                    "Location",
+                    "Possession",
+                    "Service"
+                  ]
+                },
+                "conditions": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "message",
+                      "quote"
+                    ],
+                    "properties": {
+                      "message": {
+                        "type": "integer"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "uncertainty": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "source_chars": 626,
+      "source_messages": 8
+    }
+  ]
+}

@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000" role="img" aria-label="Wary Engine — Lamp-Only Collegiate Seal">
+  <!--
+    Wary Engine Lamp Seal Mark
+    Palette (Disciplined Heritage Heraldry):
+      - Deep Oxford Navy   #132238  (outer ring, Herodian oil lamp)
+      - Warm Ivory         #F7F4EC  (medallion ground, ceramic negative-space highlights)
+      - Antique-Brass Gold #C59536  (outer enamel trim, unbroken inner ring, outer flame, 5 radiance ticks)
+      - Heraldic Gules     #9E1B32  (9 & 3 o'clock seal diamonds, solid inner flame core)
+    Strictly NO table/stand inside the circle. Transparent exterior for clean taskbar/favicon/avatar placement.
+  -->
+
+  <!-- Enamel Medallion Ground & Outer Trim -->
+  <g id="seal-medallion">
+    <!-- Crisp antique-brass outer enamel rim so the dark navy ring separates cleanly on dark & light taskbars -->
+    <circle cx="500" cy="500" r="478" fill="#C59536"/>
+    <!-- Thick Deep Oxford Navy outer seal ring -->
+    <circle cx="500" cy="500" r="464" fill="#132238"/>
+    <!-- Warm Ivory medallion face -->
+    <circle cx="500" cy="500" r="420" fill="#F7F4EC"/>
+    <!-- Unbroken thin Antique-Brass Gold inner seal ring -->
+    <circle cx="500" cy="500" r="342" fill="none" stroke="#C59536" stroke-width="14"/>
+    <!-- Solid Heraldic Gules diamonds centered at 9 o'clock and 3 o'clock in the ring channel (r=381) -->
+    <polygon points="119,474 145,500 119,526 93,500" fill="#9E1B32"/>
+    <polygon points="881,474 907,500 881,526 855,500" fill="#9E1B32"/>
+  </g>
+
+  <!-- Optically centered Lamp + Flame inside the inner gold ring (shifted slightly left/down for generous tick clearance) -->
+  <g id="lamp-and-flame" transform="translate(-26, 12)">
+    <!-- Canonical 1st-Century Judean Late-Herodian Clay Oil Lamp (modest rear loop handle, NO table) -->
+    <g id="herodian-lamp">
+      <!-- Modest rear clay loop handle -->
+      <path fill="none" stroke="#132238" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" d="
+        M 340,492
+        C 332,442 296,422 268,432
+        C 238,443 234,484 252,516
+        C 268,544 300,556 334,562
+      "/>
+
+      <!-- Shallow wheel-made rounded bowl + pinched neck + flared bow-shaped spatulate nozzle -->
+      <path fill="#132238" d="
+        M 378,618
+        C 340,596 318,560 318,522
+        C 318,494 342,474 374,462
+        C 394,442 436,432 480,432
+        C 524,432 560,444 578,464
+        C 608,482 634,492 664,488
+        C 688,485 712,480 732,484
+        C 748,487 756,496 753,507
+        C 749,522 730,536 704,547
+        C 672,561 638,568 614,586
+        C 596,600 580,614 558,622
+        C 528,632 496,635 466,635
+        C 430,635 400,630 378,618
+        Z
+      "/>
+
+      <!-- Low flat ceramic resting ring-foot base (subtle grounding foot, never a tall pedestal) -->
+      <path fill="#132238" d="
+        M 382,625
+        C 406,642 440,648 474,648
+        C 510,648 544,642 566,626
+        L 572,646
+        C 548,666 512,674 474,674
+        C 436,674 400,666 374,646
+        Z
+      "/>
+
+      <!-- Crisp ceramic negative-space linework (Warm Ivory #F7F4EC) -->
+      <path d="M 382,621 Q 474,646 565,622" fill="none" stroke="#F7F4EC" stroke-width="9" stroke-linecap="round"/>
+      <!-- Open circular central filling hole (3/4 oval rim) -->
+      <ellipse cx="474" cy="466" rx="64" ry="20" fill="none" stroke="#F7F4EC" stroke-width="9"/>
+      <!-- Raised ceramic collar rim crescent hugging the filling hole -->
+      <path d="M 388,474 C 402,502 438,512 474,512 C 510,512 546,502 560,474" fill="none" stroke="#F7F4EC" stroke-width="8.5" stroke-linecap="round"/>
+      <!-- Sweeping 3/4 ceramic shoulder/belly contour extending to nozzle bridge -->
+      <path d="M 332,522 C 362,554 422,567 482,566 C 546,565 598,546 654,522" fill="none" stroke="#F7F4EC" stroke-width="9" stroke-linecap="round"/>
+      <!-- Open wick-hole lip highlight on top of flared spatulate nozzle -->
+      <path d="M 678,496 C 696,508 724,508 742,498" fill="none" stroke="#F7F4EC" stroke-width="8" stroke-linecap="round"/>
+    </g>
+
+    <!-- Canonical Two-Tone Flame (Antique-Brass Gold + Solid Heraldic Gules Core) + 5 Gold Radiance Ticks -->
+    <g id="flame" transform="translate(0, -4)">
+      <!-- Outer Antique-Brass Gold teardrop flame -->
+      <path fill="#C59536" d="
+        M 708,342
+        C 708,342 752,394 752,432
+        C 752,462 732,482 708,492
+        C 684,482 664,462 664,432
+        C 664,394 708,342 708,342
+        Z
+      "/>
+      <!-- Solid Heraldic Gules (#9E1B32) inner teardrop core (NEVER empty white) -->
+      <path fill="#9E1B32" d="
+        M 708,392
+        C 708,392 730,422 730,446
+        C 730,464 719,478 708,492
+        C 697,478 686,464 686,446
+        C 686,422 708,392 708,392
+        Z
+      "/>
+      <!-- Five minimalist Antique-Brass Gold radiance ticks -->
+      <g stroke="#C59536" stroke-width="13" stroke-linecap="round">
+        <line x1="708" y1="316" x2="708" y2="288"/>
+        <line x1="664" y1="352" x2="646" y2="334"/>
+        <line x1="752" y1="352" x2="770" y2="334"/>
+        <line x1="646" y1="416" x2="620" y2="416"/>
+        <line x1="770" y1="416" x2="796" y2="416"/>
+      </g>
+    </g>
+  </g>
+</svg>

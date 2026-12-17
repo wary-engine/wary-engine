@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Wary Chat Export Bridge</title>
+  <style>
+    :root {
+      --wary-navy: #132238;
+      --wary-gules: #9E1B32;
+      --wary-gold: #C59536;
+      --wary-ivory: #F7F4EC;
+      --wary-parchment: #EFEAE0;
+      --wary-ink-muted: #465366;
+      --wary-border: #D6CEBE;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      width: 340px;
+      margin: 0;
+      background: var(--wary-ivory);
+      color: var(--wary-navy);
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      background: var(--wary-navy);
+      color: var(--wary-ivory);
+      padding: 12px 14px;
+      border-bottom: 2px solid var(--wary-gules);
+    }
+    .seal {
+      width: 38px;
+      height: 38px;
+      flex: 0 0 38px;
+      display: block;
+    }
+    .brand-title {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      margin: 0;
+      line-height: 1.2;
+      color: var(--wary-ivory);
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--wary-gold);
+      margin-top: 2px;
+      letter-spacing: 0.03em;
+    }
+    .body {
+      padding: 12px 14px 14px;
+    }
+    .row {
+      margin: 0 0 10px 0;
+    }
+    .row:last-child {
+      margin-bottom: 0;
+    }
+    .label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--wary-ink-muted);
+    }
+    .status-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      background: var(--wary-parchment);
+      border: 1px solid var(--wary-border);
+      border-radius: 6px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11.5px;
+      letter-spacing: 0.02em;
+    }
+    .ok {
+      background: #E2F1E7;
+      color: #165B33;
+      border: 1px solid #B6D9C2;
+    }
+    .err {
+      background: #F8E3E7;
+      color: var(--wary-gules);
+      border: 1px solid #E2B3BC;
+    }
+    code {
+      display: block;
+      background: #FFFFFF;
+      border: 1px solid var(--wary-border);
+      border-left: 3px solid var(--wary-gold);
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      color: var(--wary-navy);
+      word-break: break-all;
+      margin-top: 4px;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    button {
+      flex: 1;
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    #copyBtn {
+      border: 1px solid var(--wary-border);
+      background: #FFFFFF;
+      color: var(--wary-navy);
+    }
+    #copyBtn:hover {
+      background: var(--wary-parchment);
+    }
+    #reconnectBtn {
+      border: 1px solid var(--wary-navy);
+      background: var(--wary-navy);
+      color: var(--wary-ivory);
+    }
+    #reconnectBtn:hover {
+      background: #1C3150;
+    }
+    .error-box {
+      padding: 6px 8px;
+      background: #F8E3E7;
+      border-left: 3px solid var(--wary-gules);
+      border-radius: 4px;
+      color: var(--wary-gules);
+      font-size: 11px;
+    }
+    .footer {
+      border-top: 1px solid var(--wary-border);
+      padding-top: 8px;
+      color: var(--wary-ink-muted);
+      font-size: 11px;
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <img class="seal" src="icons/wary-lamp-seal.svg" alt="Wary Engine Seal" />
+    <div>
+      <h1 class="brand-title">Wary Engine</h1>
+      <div class="brand-sub">Chat Export Bridge</div>
+    </div>
+  </header>
+  <main class="body">
+    <div class="row status-line">
+      <span class="label">Native Host</span>
+      <span id="status" class="badge err">Checking...</span>
+    </div>
+    <div id="errorRow" class="row error-box" style="display:none"></div>
+    <div class="row">
+      <div class="label">Extension ID</div>
+      <code id="extId">-</code>
+      <div class="actions">
+        <button id="copyBtn" type="button">Copy ID</button>
+        <button id="reconnectBtn" type="button">Reconnect</button>
+      </div>
+    </div>
+    <div class="row footer">
+      Scoped strictly to chatgpt.com, claude.ai, gemini.google.com, and muse.ai. Local Native Messaging only; tokens stay in-tab.
+    </div>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

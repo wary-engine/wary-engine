@@ -1,0 +1,169 @@
+# Wary Engine configuration template.
+# Recommended realistic default: Local GPU / loopback inference + local Nomic
+# embeddings (not a hard requirement, but strongly recommended — see docs/BENCHMARKS.md).
+# Cloud-Only (OpenAI) and BYOM (OpenRouter, LiteLLM, Ollama, vLLM, LM Studio)
+# are configured directly below with zero code changes.
+#
+# Load order: WARY_CONFIG -> config/wary.yaml ->
+# %APPDATA%\wary\config.yaml (Windows) / ~/.config/wary/config.yaml (POSIX).
+#
+# Secrets (NEO4J_PASSWORD, OPENAI_API_KEY, etc.) belong in process environment
+# variables or your OS keychain; an adjacent .env file is strictly an optional
+# local development fallback.
+
+# Optional owner identity overrides (defaults shown; WARY_OWNER_* env vars override).
+# Choose owner.slug before initial ingestion and keep it stable across re-extractions:
+# changing owner.slug later shifts deterministic entity UUIDs derived for owner nodes.
+# owner:
+#   name: User
+#   role: user
+#   slug: user
+#   aliases: []
+#   assistant_aliases: {}
+
+server:
+  transport: http
+  host: 127.0.0.1
+  port: 18090
+  # tool_profile: core  # core (default, 11 typed read tools) | full (+5 legacy Graphiti read tools); override via WARY_MCP_TOOL_PROFILE or --tool-profile
+llm:
+  # Recommended default: local loopback inference (zero API spend, zero data
+  # egress). Select openai for both llm.provider and embedder.provider for Cloud-Only, or add a BYOM
+  # provider below; WARY_PROVIDER overrides this setting.
+  provider: local
+  # Each accepted-claim search can classify at most this many hybrid candidates.
+  # Setting 0 disables API reranking for direct MCP search_claims only (query
+  # embeddings still use the API); default floor-selector hook recall requires
+  # scoring (rerank_max_passages > 0) or judge: true in hook settings.
+  rerank_max_passages: 3
+  # Selector defaults to 256 completion tokens, or 2048 for reasoning models
+  # to include their reasoning tokens. Override the total limit here (1–2048).
+  # selector_max_tokens: 256
+  # timeout: 120  # optional request timeout in seconds
+  max_tokens: 8192
+  structured_output_mode: json_schema
+  # Optional per-role model overrides. Omitted roles use the active provider's model.
+  # roles:
+  #   extract: model-id
+  #   standing: model-id
+  #   open: model-id
+  #   currency: model-id
+  #   identity: model-id
+  #   selector: model-id
+  #   librarian: model-id
+  #   scrub: model-id
+  # Guided setup records each role it qualified under role_routes. Each list
+  # accepts only models authorized for that role. Prefer qualified local
+  # models, then signed-in Codex (codex-seat) or Claude Code (claude-seat), then an API-key provider. For example:
+  # role_routes:
+  #   selector:
+  #     - {provider: claude-seat, model: haiku, qualified: true, authorized: true}
+  #   extraction:
+  #     - {provider: codex-seat, model: gpt-5.4-mini, qualified: true, authorized: true}
+  # Standard USD per million tokens. Add rates for each billable cloud model you choose.
+  # WARY_MODEL_RATES_JSON overrides these entries. WARY_DEFAULT_INPUT_RATE and
+  # WARY_DEFAULT_OUTPUT_RATE supply fallback rates for unlisted models.
+  rates:
+    gpt-4.1:
+      input: 2.00
+      cached: 0.50
+      write: 2.00
+      output: 8.00
+    gpt-4.1-mini:
+      input: 0.40
+      cached: 0.10
+      write: 0.40
+      output: 1.60
+  providers:
+    local:
+      local: true
+      api_url: http://127.0.0.1:18082/v1
+      protocol: chat_completions
+      model: local-model
+      context_window: 32768
+      preflight: auto  # try the runtime tokenizer, fall back to an estimate
+      # reasoning_effort: low  # optional, when supported by the local model
+      # Optional hardware admission policy (defaults to exclusive on loopback, none on remote/cloud):
+      #   mode: exclusive | lanes | gateway | none
+      #   pool: default (use distinct names like gpu0 / gpu1 on multi-GPU hosts)
+      #   lane: hook | batch | extract (used with mode: lanes on unified-memory or shared cards)
+      #   gateway_url: http://127.0.0.1:19090 (used with mode: gateway)
+      # admission:
+      #   mode: none          # recommended for Ollama, vLLM, LM Studio, or LAN servers that queue internally
+      #   pool: gpu0
+    # Example multi-GPU or co-resident split (separate pools never block each other):
+    # local_hook:
+    #   local: true
+    #   api_url: http://127.0.0.1:18084/v1
+    #   protocol: chat_completions
+    #   model: fast-selector-model
+    #   admission:
+    #     mode: exclusive
+    #     pool: gpu1
+    # Cloud-Only / No GPU option: set llm.provider: openai (or WARY_PROVIDER=openai)
+    # and supply OPENAI_API_KEY. Non-Flex models such as gpt-4.1 use standard tier;
+    # set service_tier: flex (or WARY_SERVICE_TIER=flex) only on Flex-capable models.
+    openai:
+      api_url: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+      model: ${MODEL_NAME:gpt-4.1}
+      small_model: gpt-4.1-mini
+      service_tier: standard
+      # protocol: responses  # defaults to Responses on the official endpoint
+    # Example hosted BYOM gateway. Set llm.provider: openrouter and provide OPENROUTER_API_KEY.
+    # openrouter:
+    #   api_url: https://openrouter.ai/api/v1
+    #   api_key_env: OPENROUTER_API_KEY
+    #   protocol: chat_completions
+    #   model: your/gateway-model-id
+    #   small_model: your/gateway-model-id
+    #   rates:
+    #     your/gateway-model-id:
+    #       input: YOUR_INPUT_RATE
+    #       output: YOUR_OUTPUT_RATE
+embedder:
+  # Recommended default: local Nomic embeddings (768 dims). Use a separate empty
+  # Neo4j database if you switch between local (768), ONNX (768), and API (1536) embeddings.
+  provider: local
+  local:
+    # backend: http  # http (default: local GPU / llama-server on :18081) | onnx (in-process CPU fallback when no suitable GPU is present)
+    api_url: http://127.0.0.1:18081/v1
+    model: nomic-local
+    dimensions: 768
+    window: 2048
+    reranker_window: 512
+  # For cloud-only YAML, set both llm.provider and embedder.provider to openai.
+  providers:
+    openai:
+      api_url: https://api.openai.com/v1
+      api_key_env: OPENAI_API_KEY
+      model: text-embedding-3-small
+      dimensions: 1536
+      input_rate: 0.02
+database:
+  # Both graph profiles accept loopback bolt:// or neo4j:// targets.
+  # Configure a remote language-model endpoint separately under llm.providers
+  # using HTTPS and an endpoint-specific credential.
+  provider: neo4j
+  providers:
+    neo4j:
+      uri: ${NEO4J_URI}
+      username: ${NEO4J_USER:neo4j}
+      password: ${NEO4J_PASSWORD}
+      database: ${NEO4J_DATABASE}
+graphiti:
+  group_id: ${GRAPHITI_GROUP_ID}
+  user_id: ${USER_ID:local_user}
+
+# Optional foreground hook contention policy (when sharing one local GPU pool with batch work):
+# hook:
+#   contention:
+#     on_busy: quiet           # quiet (default: shed after batch_wait_seconds) | wait (wait up to hook timeout)
+#     batch_wait_seconds: 2.0  # override with WARY_HOOK_BATCH_WAIT; WARY_HOOK_ON_BUSY overrides on_busy
+
+# Optional operational execution windows (checked by `python -m wary.intake.holds check <scope>`):
+# schedule:
+#   nightly:
+#     window: "00:00-07:00"    # or "always" (default when unset); supports overnight wrap like "23:00-07:00"
+#   churn:
+#     yield_for_nightly: auto  # auto | always | never

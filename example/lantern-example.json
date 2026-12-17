@@ -1,0 +1,49 @@
+{
+  "scenario": "Lantern Seed Library",
+  "synthetic": true,
+  "prompt": "Where did we leave the seed packet labels?",
+  "records": [
+    {
+      "record_id": "lantern:packet-label-order",
+      "kind": "CORRECTION",
+      "stance": "stated",
+      "actor": "Mira",
+      "actor_role": "user",
+      "statement": "Print the common plant name above the botanical name on each seed packet.",
+      "evidence": [
+        {
+          "quote": "Put the common name first on each seed packet. The botanical name goes underneath.",
+          "episode_uuid": "c47061e2-ab38-4eb7-b469-6dd9b909717c",
+          "conversation_id": "lantern-packet-workshop",
+          "message_id": "lantern-label-correction",
+          "source_ref": "lantern:packet-workshop",
+          "actor_role": "user",
+          "source_client": "Claude",
+          "quoted": false,
+          "verbatim": true
+        }
+      ]
+    },
+    {
+      "record_id": "lantern:calendar-location",
+      "kind": "DECISION",
+      "stance": "stated",
+      "actor": "Mira",
+      "actor_role": "user",
+      "statement": "Display the seed-swap calendar beside the returns basket.",
+      "evidence": [
+        {
+          "quote": "Pin the seed-swap calendar beside the returns basket so borrowers see it on their way out.",
+          "episode_uuid": "209fc2ef-ce11-4570-b120-580425263578",
+          "conversation_id": "lantern-swap-notice",
+          "message_id": "lantern-calendar-decision",
+          "source_ref": "lantern:swap-notice",
+          "actor_role": "user",
+          "source_client": "ChatGPT",
+          "quoted": false,
+          "verbatim": true
+        }
+      ]
+    }
+  ]
+}

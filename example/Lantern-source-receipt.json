@@ -1,0 +1,28 @@
+{
+  "scenario": "Lantern Seed Library",
+  "synthetic": true,
+  "sources": [
+    {
+      "record_id": "lantern:packet-label-order",
+      "source_ref": "lantern:packet-workshop",
+      "conversation_id": "lantern-packet-workshop",
+      "message_id": "lantern-label-correction",
+      "episode_uuid": "c47061e2-ab38-4eb7-b469-6dd9b909717c",
+      "source_client": "Claude",
+      "speaker": "Mira",
+      "role": "user",
+      "text": "Put the common name first on each seed packet. The botanical name goes underneath."
+    },
+    {
+      "record_id": "lantern:calendar-location",
+      "source_ref": "lantern:swap-notice",
+      "conversation_id": "lantern-swap-notice",
+      "message_id": "lantern-calendar-decision",
+      "episode_uuid": "209fc2ef-ce11-4570-b120-580425263578",
+      "source_client": "ChatGPT",
+      "speaker": "Mira",
+      "role": "user",
+      "text": "Pin the seed-swap calendar beside the returns basket so borrowers see it on their way out."
+    }
+  ]
+}
