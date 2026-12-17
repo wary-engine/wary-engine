@@ -8,7 +8,7 @@ Reasoning models and coding tools turn over every few months; your decisions, co
 
 Wary can use local GPU models, a signed-in Claude Code (`claude-seat`) or Codex (`codex-seat`) account, or a configured hosted provider. Extraction and recall judging are configured per role based on your device and installed harnesses, with explicit call and API-dollar limits. [Model qualification and reference measurements](docs/BENCHMARKS.md)
 
-**One cross-platform release (`v1.0.0-alpha.50` / `1.0.0a50`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0a50`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and alpha releases](docs/VERSIONING.md)
+**One cross-platform release (`v1.0.0-alpha.51` / `1.0.0a51`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0a51`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and alpha releases](docs/VERSIONING.md)
 
 ---
 
@@ -94,13 +94,15 @@ Install the prebuilt wheel from PyPI (or from `dist/` inside the extracted relea
 ```sh
 python -m venv "<WARY_ROOT>/.venv"
 # Upgrading from alpha.47 or earlier? Uninstall the old `wary` distribution first (`"<WARY_VENV_PYTHON>" -m pip uninstall -y wary`).
-# Install from PyPI (recommended) OR from an extracted release ZIP (`dist/wary_engine-1.0.0a50-py3-none-any.whl[local]`):
-"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a50"
+# Install from PyPI (recommended) OR from an extracted release ZIP (`dist/wary_engine-1.0.0a51-py3-none-any.whl[local]`):
+"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a51"
 "<WARY_VENV_BIN>/wary" setup --init --install-skills           # add --client all when both Claude Code and Codex are installed
 "<WARY_VENV_BIN>/wary" setup --screen                          # add confidential rules locally (or confirm no confidential rules; never in AI chat)
 "<WARY_VENV_BIN>/wary" database start --home "PATH_TO_NEO4J"   # starts loopback Neo4j on Bolt :19187
-# Keep the read-only MCP reader running in its own terminal (or run `wary database autostart`):
-"<WARY_VENV_BIN>/wary" serve --config "<WARY_ROOT>/config/wary.yaml" --transport http --host 127.0.0.1 --port 18090 --group-id wary-dev-walkthrough
+"<WARY_VENV_BIN>/wary" setup --download-cpu-onnx               # or configure a local :18081 embedding server
+"<WARY_VENV_BIN>/wary" database init-embeddings                # establishes the 768-dim embedding space on a verified-empty DB
+# Register sign-in autostart for managed Neo4j + read-only MCP reader (also start `wary serve --config "<WARY_ROOT>/config/wary.yaml" --transport http --host 127.0.0.1 --port 18090` in this session so `wary connect` verifies `reader=reachable` immediately):
+"<WARY_VENV_BIN>/wary" database autostart
 # In a second terminal (once `wary` is on PATH in a new shell, or using `<WARY_VENV_BIN>/wary`):
 wary connect --register-hook                                   # pass --client all on Claude+Codex machines; enables recall across all chats
 ```

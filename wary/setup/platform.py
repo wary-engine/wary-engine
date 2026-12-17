@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -17,7 +18,18 @@ import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_loopback(req: Request, *, timeout: float):
+    """Open a loopback HTTP request with proxies and redirects disabled so credentials never leave the configured origin."""
+    opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 SUPPORTED_CLIENTS = ("codex", "claude", "antigravity", "copilot")
 
@@ -643,13 +655,17 @@ def detect_gpu() -> dict[str, Any]:
 
 
 def _probe_local_llm_http(url: str, *, timeout: float = 0.25, api_key: str | None = None) -> bool:
-    """Verify a loopback LLM API responds HTTP 200 with at least one loaded/available model."""
+    """Verify a loopback LLM API responds HTTP 200 with at least one loaded/available model (no redirects or proxies)."""
     try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+            return False
         headers = {"Accept": "application/json", "User-Agent": "WaryEngine-Setup/1.0"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         req = Request(url, headers=headers)
-        with urlopen(req, timeout=timeout) as resp:
+        with _open_loopback(req, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return False
             payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
@@ -699,6 +715,87 @@ def detect_local_llm_runtime(*, timeout: float = 0.25) -> dict[str, Any]:
     }
 
 
+def _probe_local_embedding_http(
+    url: str,
+    *,
+    timeout: float = 0.35,
+    api_key: str | None = None,
+    model: str = "nomic-local",
+) -> bool:
+    """Verify a loopback OpenAI-compatible /v1/embeddings endpoint returns a finite numeric vector (no redirects or proxies)."""
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "WaryEngine-Setup/1.0",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        body = json.dumps({"model": model, "input": "ping"}).encode("utf-8")
+        req = Request(url, data=body, headers=headers, method="POST")
+        with _open_loopback(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            payload = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
+            if not isinstance(payload, dict):
+                return False
+            data = payload.get("data")
+            if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+                return False
+            vec = data[0].get("embedding")
+            if not isinstance(vec, list) or not vec:
+                return False
+            return all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                for x in vec
+            )
+    except Exception:
+        return False
+
+
+def detect_local_embedding_runtime(*, timeout: float = 0.35) -> dict[str, Any]:
+    """Probe whether the effective loopback embedding endpoint returns a finite numeric vector."""
+    raw_configured = (os.environ.get("WARY_LOCAL_EMBEDDING_URL") or "").strip() or None
+    configured_key = (os.environ.get("WARY_LOCAL_EMBEDDING_API_KEY") or "").strip() or "local-loopback"
+    model = (os.environ.get("WARY_LOCAL_EMBEDDING_MODEL") or "").strip() or "nomic-local"
+    targets: list[tuple[str, str, tuple[str, ...], str]] = []
+    valid_configured_url: str | None = None
+    if raw_configured:
+        parsed = urlsplit(raw_configured)
+        host = (parsed.hostname or "").strip().lower()
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            port = None
+        if parsed.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1") and port and 1 <= port <= 65535:
+            valid_configured_url = raw_configured
+            base = raw_configured.rstrip("/")
+            if base.endswith("/embeddings"):
+                probe_urls = (base,)
+            elif base.endswith("/v1"):
+                probe_urls = (f"{base}/embeddings",)
+            else:
+                probe_urls = (f"{base}/v1/embeddings",)
+            targets.append((base, raw_configured, probe_urls, configured_key))
+    else:
+        default_base = "http://127.0.0.1:18081"
+        targets.append((default_base, f"{default_base}/v1", (f"{default_base}/v1/embeddings",), "local-loopback"))
+    endpoints: list[str] = []
+    for _base, label, probe_urls, target_key in targets:
+        if any(_probe_local_embedding_http(u, timeout=timeout, api_key=target_key, model=model) for u in probe_urls):
+            endpoints.append(label)
+    return {
+        "ready": bool(endpoints),
+        "endpoints": endpoints,
+        "configured_url": valid_configured_url,
+        "probed": True,
+    }
+
+
 def _seat_route_for_clients(
     has_codex: bool,
     has_claude: bool,
@@ -706,29 +803,38 @@ def _seat_route_for_clients(
     codex_signed_in: Any,
     claude_signed_in: Any,
 ) -> dict[str, Any] | None:
+    codex_auth = codex_signed_in is not False
+    claude_auth = claude_signed_in is not False
+
+    def _entry(provider: str, model: str, authorized: bool) -> dict[str, Any]:
+        return {"provider": provider, "model": model, "qualified": True, "authorized": authorized}
+
     if has_codex and has_claude:
+        both_signed_out = (codex_signed_in is False) and (claude_signed_in is False)
         # Prefer the signed-in seat as primary if sign-in status distinguishes the two.
         if claude_signed_in is True and codex_signed_in is False:
             return {
                 "profile": "no_gpu_codex_and_claude",
                 "llm_provider": "claude-seat",
                 "embedder_backend": "onnx",
+                "ready": True,
+                "sign_in_required": False,
                 "extraction": {"provider": "claude-seat", "model": "sonnet"},
                 "selector": {"provider": "claude-seat", "model": "haiku"},
                 "role_routes": {
                     "extraction": [
-                        {"provider": "claude-seat", "model": "sonnet", "qualified": True, "authorized": True},
-                        {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
+                        _entry("claude-seat", "sonnet", True),
+                        _entry("codex-seat", "gpt-5.4-mini", False),
                     ],
                     "selector": [
-                        {"provider": "claude-seat", "model": "haiku", "qualified": True, "authorized": True},
-                        {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
+                        _entry("claude-seat", "haiku", True),
+                        _entry("codex-seat", "gpt-5.4-mini", False),
                     ],
                 },
                 "note": (
                     "No suitable GPU detected; Claude Code is signed in while Codex is signed out. "
                     "Defaulting extraction and judging to signed-in claude-seat with CPU ONNX embeddings "
-                    "(codex-seat remains configured as fallback once signed in)."
+                    "(codex-seat stays unauthorized until you run `codex login`)."
                 ),
             }
         if codex_signed_in is True and claude_signed_in is False:
@@ -736,83 +842,95 @@ def _seat_route_for_clients(
                 "profile": "no_gpu_codex_and_claude",
                 "llm_provider": "codex-seat",
                 "embedder_backend": "onnx",
+                "ready": True,
+                "sign_in_required": False,
                 "extraction": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
                 "selector": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
                 "role_routes": {
                     "extraction": [
-                        {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
-                        {"provider": "claude-seat", "model": "sonnet", "qualified": True, "authorized": True},
+                        _entry("codex-seat", "gpt-5.4-mini", True),
+                        _entry("claude-seat", "sonnet", False),
                     ],
                     "selector": [
-                        {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
-                        {"provider": "claude-seat", "model": "haiku", "qualified": True, "authorized": True},
+                        _entry("codex-seat", "gpt-5.4-mini", True),
+                        _entry("claude-seat", "haiku", False),
                     ],
                 },
                 "note": (
                     "No suitable GPU detected; Codex is signed in while Claude Code is signed out. "
                     "Defaulting extraction and judging to signed-in codex-seat with CPU ONNX embeddings "
-                    "(claude-seat remains configured as fallback once signed in)."
+                    "(claude-seat stays unauthorized until you sign into Claude Code)."
                 ),
             }
         return {
             "profile": "no_gpu_codex_and_claude",
             "llm_provider": "codex-seat",
             "embedder_backend": "onnx",
+            "ready": not both_signed_out,
+            "sign_in_required": both_signed_out,
             "extraction": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
             "selector": {"provider": "claude-seat", "model": "haiku"},
             "role_routes": {
                 "extraction": [
-                    {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
-                    {"provider": "claude-seat", "model": "sonnet", "qualified": True, "authorized": True},
+                    _entry("codex-seat", "gpt-5.4-mini", codex_auth),
+                    _entry("claude-seat", "sonnet", claude_auth),
                 ],
                 "selector": [
-                    {"provider": "claude-seat", "model": "haiku", "qualified": True, "authorized": True},
-                    {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
+                    _entry("claude-seat", "haiku", claude_auth),
+                    _entry("codex-seat", "gpt-5.4-mini", codex_auth),
                 ],
             },
             "note": (
-                "No suitable GPU detected; both Codex and Claude Code are installed. "
+                "No suitable GPU detected; both Codex and Claude Code are installed, but neither is signed in yet. "
+                "Sign in (`codex login` or `claude`) and set `authorized: true` in config/wary.yaml "
+                "before running seat-backed extraction or hook judging."
+                if both_signed_out
+                else "No suitable GPU detected; both Codex and Claude Code are installed. "
                 "Defaulting nightly extraction to signed-in Codex (codex-seat) and turn-time hook judging to fast Claude Haiku (claude-seat), "
                 "with CPU ONNX embeddings and both clients wired."
             ),
         }
     if has_codex:
+        signed_out = codex_signed_in is False
         return {
             "profile": "no_gpu_codex_only",
             "llm_provider": "codex-seat",
             "embedder_backend": "onnx",
+            "ready": not signed_out,
+            "sign_in_required": signed_out,
             "extraction": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
             "selector": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
             "role_routes": {
-                "extraction": [
-                    {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
-                ],
-                "selector": [
-                    {"provider": "codex-seat", "model": "gpt-5.4-mini", "qualified": True, "authorized": True},
-                ],
+                "extraction": [_entry("codex-seat", "gpt-5.4-mini", codex_auth)],
+                "selector": [_entry("codex-seat", "gpt-5.4-mini", codex_auth)],
             },
             "note": (
-                "No suitable GPU detected; Codex is installed. "
+                "No suitable GPU detected; Codex is installed but signed out. "
+                "Routes are recorded as `authorized: false` until you run `codex login` and set `authorized: true` in config/wary.yaml."
+                if signed_out
+                else "No suitable GPU detected; Codex is installed. "
                 "Defaulting nightly extraction and turn-time hook judging to signed-in Codex (codex-seat) with CPU ONNX embeddings."
             ),
         }
     if has_claude:
+        signed_out = claude_signed_in is False
         return {
             "profile": "no_gpu_claude_only",
             "llm_provider": "claude-seat",
             "embedder_backend": "onnx",
+            "ready": not signed_out,
+            "sign_in_required": signed_out,
             "extraction": {"provider": "claude-seat", "model": "sonnet"},
             "selector": {"provider": "claude-seat", "model": "haiku"},
             "role_routes": {
-                "extraction": [
-                    {"provider": "claude-seat", "model": "sonnet", "qualified": True, "authorized": True},
-                ],
-                "selector": [
-                    {"provider": "claude-seat", "model": "haiku", "qualified": True, "authorized": True},
-                ],
+                "extraction": [_entry("claude-seat", "sonnet", claude_auth)],
+                "selector": [_entry("claude-seat", "haiku", claude_auth)],
             },
             "note": (
-                "No suitable GPU detected; Claude Code is installed. "
+                "No suitable GPU detected; Claude Code is installed but signed out. "
+                "Routes are recorded as `authorized: false` until you sign into Claude Code and set `authorized: true` in config/wary.yaml."
+                if signed_out
+                else "No suitable GPU detected; Claude Code is installed. "
                 "Defaulting nightly extraction to Claude Sonnet and turn-time hook judging to Claude Haiku (claude-seat, zero extra API key) "
                 "with CPU ONNX embeddings."
             ),
@@ -826,6 +944,7 @@ def recommend_routes(
     *,
     seat_auth: dict[str, Any] | None = None,
     local_runtime_ready: bool | None = None,
+    local_embedding_ready: bool = False,
 ) -> dict[str, Any]:
     """Recommend default extraction, hook-judge, and embedder routes from host GPU, local runtime availability, detected harnesses, and seat sign-in."""
     clients = [c.lower() for c in (detected_clients or [])]
@@ -861,17 +980,23 @@ def recommend_routes(
                     "to enable in-process CPU ONNX embeddings); start llama-server, Ollama, or LM Studio anytime to switch to 100% local GPU inference."
                 ),
             }
+        embedder_backend = "http" if local_embedding_ready else "onnx"
+        gpu_note = (
+            "Suitable GPU detected: local GPU inference and verified loopback embeddings are recommended first; "
+            "configure your local model IDs or BYOM endpoint."
+            if local_embedding_ready
+            else "Suitable GPU detected: local GPU chat inference is recommended, paired with in-process ONNX embeddings "
+            "(run `wary setup --download-cpu-onnx`) because no loopback embedding server responded on :18081 or WARY_LOCAL_EMBEDDING_URL."
+        )
         return {
             "profile": "gpu_local",
             "llm_provider": "local",
-            "embedder_backend": "http",
+            "embedder_backend": embedder_backend,
+            "local_embedding_ready": bool(local_embedding_ready),
             "extraction": {"provider": "local", "model": "local-model"},
             "selector": {"provider": "local", "model": "local-model"},
             "role_routes": {},
-            "note": (
-                "Suitable GPU detected: local GPU inference and loopback embeddings are recommended first; "
-                "configure your local model IDs or BYOM endpoint."
-            ),
+            "note": gpu_note,
         }
     if seat_route is not None:
         return seat_route

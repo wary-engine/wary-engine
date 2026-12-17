@@ -505,6 +505,109 @@ async def open_local_readonly_driver():
     return _ReadOnlyDatabaseDriver(driver, database)
 
 
+async def initialize_empty_local_embedding_registry(
+    *,
+    config_path: Path | None = None,
+    neo4j_password: str | None = None,
+) -> dict:
+    """Safely initialize Graphiti indexes and local embedding-profile.json on a verified-empty Neo4j database.
+
+    Preserves the read-only guarantee of `wary serve` while letting onboarding establish the
+    local embedding space before first ingest. Refuses any populated unregistered database,
+    any database registered for a different embedding space, or any incompatible vector index.
+    """
+    from neo4j import AsyncGraphDatabase
+    from graphiti_core.driver.neo4j_driver import Neo4jDriver
+
+    if config_path is not None:
+        os.environ['CONFIG_PATH'] = str(config_path)
+        os.environ['WARY_CONFIG'] = str(config_path)
+        owner._CONFIG_CACHE = None
+    configure('local')
+    cfg = GraphitiConfig(str(config_path) if config_path is not None else None)
+    if cfg.database.provider.lower() != 'neo4j':
+        raise ValueError('The local profile requires the inspected Neo4j path')
+    existing = database_driver_config(cfg.database)
+    if neo4j_password and not existing.get('password'):
+        existing = {**existing, 'password': neo4j_password}
+    existing_database = getattr(cfg.database.providers.neo4j, 'database', 'neo4j')
+    existing_databases = dict.fromkeys((existing_database, 'neo4j'))
+    uri, database = canonical_target(*target())
+    embedding_id = local_embedding_id()
+    embedding_dim = int(local_embedding_settings()['dimensions'])
+    if embedding_dim < 1:
+        raise ValueError('Positive embedding dimension is required')
+    registry_path = record_directory(uri, database) / 'embedding-profile.json'
+
+    with embedding_init_lock(uri, database, read_only=False):
+        registry = _registered_target(uri, database)
+        async with AsyncGraphDatabase.driver(uri, auth=(existing['user'], existing['password'])) as checker:
+            await _verify_local_database(
+                checker,
+                uri,
+                database,
+                existing,
+                existing_databases,
+                embedding_dim,
+                registry,
+                read_only=False,
+                opt_in=True,
+            )
+        if registry is not None:
+            return {
+                'status': 'already_initialized',
+                'uri': uri,
+                'database': database,
+                'embedding': embedding_id,
+                'dimensions': embedding_dim,
+                'registry_path': str(registry_path),
+            }
+        driver = Neo4jDriver(uri, existing['user'], existing['password'], database=database)
+        try:
+            init_task = getattr(driver, '_init_task', None)
+            if init_task is not None:
+                await init_task
+            else:
+                await driver.build_indices_and_constraints()
+        finally:
+            await driver.close()
+        # Wait briefly for newly created Neo4j indexes to reach ONLINE before recording the registry.
+        import asyncio
+        import time as _time
+        deadline = _time.monotonic() + 15.0
+        async with AsyncGraphDatabase.driver(uri, auth=(existing['user'], existing['password'])) as wait_checker:
+            while True:
+                rows, _, _ = await wait_checker.execute_query(
+                    'SHOW INDEXES YIELD state RETURN state',
+                    database_=database,
+                    routing_='r',
+                )
+                if all(r['state'] == 'ONLINE' for r in rows):
+                    break
+                if _time.monotonic() >= deadline:
+                    raise ValueError('Newly created Neo4j indexes did not reach ONLINE state in time')
+                await asyncio.sleep(0.25)
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        payload_text = json.dumps(dict(uri=uri, database=database, embedding=embedding_id))
+        tmp_path = registry_path.with_name(f'.{registry_path.name}.{os.getpid()}.tmp')
+        try:
+            tmp_path.write_text(payload_text, encoding='utf-8')
+            if registry_path.exists():
+                raise FileExistsError(f'Embedding registry already exists: {registry_path}')
+            tmp_path.replace(registry_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return {
+            'status': 'initialized',
+            'uri': uri,
+            'database': database,
+            'embedding': embedding_id,
+            'dimensions': embedding_dim,
+            'registry_path': str(registry_path),
+        }
+
+
 async def _initialize_local(service, *, read_only=False, allow_empty_rebuild=False, require_reranker=True):
     """Bypass vendor initialize, which can silently construct remote defaults.
 

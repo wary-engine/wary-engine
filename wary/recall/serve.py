@@ -1443,7 +1443,23 @@ async def _run_server() -> None:
     _register_health_route(self_module)
 
     graphiti_service = GraphitiService(config, runtime_profile.SEMAPHORE_LIMIT)
-    await graphiti_service.initialize()
+    try:
+        await graphiti_service.initialize()
+    except runtime_profile.EmbeddingRegistryMissingError as exc:
+        if runtime_profile.local():
+            hint = (
+                "The read-only MCP reader never writes to Neo4j. On a fresh empty local database, establish "
+                "the local embedding space first with `wary database init-embeddings` (or run your first "
+                "`wary ingest --profile local` with `WARY_LOCAL_ALLOW_EMPTY_REBUILD=1`), then start `wary serve` again."
+            )
+        else:
+            hint = (
+                "The read-only MCP reader never writes to Neo4j. On a fresh API-profile database, run your first "
+                "`wary ingest --profile api ...` to establish the API embedding registry (do not run local-only "
+                "`wary database init-embeddings` on an API-profile database), then start `wary serve` again."
+            )
+        print(f"wary serve error: {exc}\n  {hint}", file=sys.stderr)
+        raise SystemExit(1) from None
     if config.server.transport == "stdio":
         # Direct MCP callers retain immediate access to lexical and traversal tools.
         asyncio.create_task(_warm_entity_catalog(await graphiti_service.get_client(), config.graphiti.group_id))

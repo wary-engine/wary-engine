@@ -652,6 +652,65 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
     return out
 
 
+def init_local_embeddings(state_root: Path, *, config_path: Path | None = None) -> dict[str, Any]:
+    """Initialize Graphiti indexes and embedding-profile.json on a verified-empty local Neo4j database."""
+    import asyncio
+    from wary.extract import runtime_profile
+
+    resolved_state = state_root.expanduser().resolve()
+    assert_not_dev_runtime(resolved_state)
+    if config_path is not None:
+        cfg_path = config_path.expanduser().resolve()
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {cfg_path}")
+    else:
+        default_cfg = resolved_state / "config/wary.yaml"
+        cfg_path = default_cfg if default_cfg.is_file() else None
+
+    prev_root = owner.ROOT
+    prev_rp_root = runtime_profile.ROOT
+    prev_env = dict(os.environ)
+    env_file_override = (prev_env.get("WARY_ENV_FILE") or "").strip()
+    no_dotenv = owner._no_dotenv()
+    try:
+        owner.ROOT = resolved_state
+        runtime_profile.ROOT = resolved_state
+        os.environ["WARY_STATE_ROOT"] = str(resolved_state)
+        if not no_dotenv:
+            from dotenv import dotenv_values
+
+            target_env = Path(env_file_override).expanduser() if env_file_override else (resolved_state / ".env")
+            if resolved_state != prev_root.resolve() and not env_file_override:
+                prev_env_path = prev_root.resolve() / ".env"
+                prev_loaded = dotenv_values(prev_env_path) if prev_env_path.is_file() else {}
+                for key, prev_val in prev_loaded.items():
+                    if key and prev_val is not None and os.environ.get(key) == prev_val:
+                        os.environ.pop(key, None)
+            if target_env.is_file():
+                os.environ["WARY_ENV_FILE"] = str(target_env)
+                for k, v in dotenv_values(target_env).items():
+                    if k and v is not None:
+                        os.environ.setdefault(k, v)
+        password = _resolve_neo4j_password(resolved_state)
+        owner._CONFIG_CACHE = None
+        return asyncio.run(
+            runtime_profile.initialize_empty_local_embedding_registry(
+                config_path=cfg_path,
+                neo4j_password=password,
+            )
+        )
+    finally:
+        owner.ROOT = prev_root
+        runtime_profile.ROOT = prev_rp_root
+        for key in list(os.environ):
+            if key not in prev_env:
+                os.environ.pop(key, None)
+        for key, val in prev_env.items():
+            if os.environ.get(key) != val:
+                os.environ[key] = val
+        owner._CONFIG_CACHE = None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="wary database",
@@ -685,6 +744,14 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--state-root", type=Path, default=None)
     p_auto.add_argument("--json", action="store_true")
 
+    p_emb = sub.add_parser(
+        "init-embeddings",
+        help="Safely initialize Graphiti indexes and local embedding registry on a verified-empty Neo4j database",
+    )
+    p_emb.add_argument("--config", type=Path, default=None, help="Path to config/wary.yaml")
+    p_emb.add_argument("--state-root", type=Path, default=None)
+    p_emb.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     state_root = (args.state_root or default_state_root()).expanduser().resolve()
     try:
@@ -696,6 +763,8 @@ def main(argv: list[str] | None = None) -> int:
             result = start_database(state_root, neo4j_home=args.home, port=args.port, wait_seconds=args.wait)
         elif args.action == "stop":
             result = stop_database(state_root)
+        elif args.action == "init-embeddings":
+            result = init_local_embeddings(state_root, config_path=args.config)
         else:
             result = configure_autostart(state_root, disable=args.disable)
     except (ValueError, RuntimeError, OSError) as exc:

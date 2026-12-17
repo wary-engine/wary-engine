@@ -15,6 +15,17 @@ import tempfile
 import tomllib
 from typing import Any
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_loopback(req: Request, *, timeout: float):
+    opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 from wary.setup.platform import (
     RETIRED_MANAGED_SKILLS,
@@ -186,6 +197,12 @@ def validate_loopback_mcp_url(url: str) -> str:
             raise ValueError("Wary MCP URL must target loopback.")
     except ValueError as exc:
         raise ValueError("Wary MCP URL must target loopback.") from exc
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Wary MCP URL has an invalid port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Wary MCP URL port must be between 1 and 65535.")
     return url.strip()
 
 
@@ -795,6 +812,92 @@ def connect_claude_desktop(
     }
 
 
+def _probe_reader_health(url: str, *, timeout: float = 0.5) -> dict[str, Any]:
+    """Probe the loopback MCP reader's /health endpoint so `wary connect` never falsely reports a down or foreign service as Connected."""
+    clean_url = validate_loopback_mcp_url(url)
+    parsed = urlsplit(clean_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    host_fmt = f"[{host}]" if ":" in host else host
+    health_url = f"{parsed.scheme}://{host_fmt}:{port}/health"
+    if (os.environ.get("WARY_NO_HEALTH_PROBE") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return {"url": health_url, "checked": False, "reachable": False, "recall_readiness": None, "group": None}
+    try:
+        req = Request(health_url, headers={"Accept": "application/json", "User-Agent": "WaryEngine-Connect/1.0"})
+        with _open_loopback(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read(32768).decode("utf-8", errors="replace")
+            payload = json.loads(body) if body.strip() else None
+            if not isinstance(payload, dict):
+                return {
+                    "url": health_url,
+                    "checked": True,
+                    "reachable": False,
+                    "http_status": status,
+                    "recall_readiness": None,
+                    "group": None,
+                    "error": "invalid_health_payload",
+                }
+            is_wary = payload.get("service") == "wary-mcp"
+            is_healthy = payload.get("status") == "healthy"
+            return {
+                "url": health_url,
+                "checked": True,
+                "reachable": bool(status == 200 and is_wary and is_healthy),
+                "http_status": status,
+                "service": payload.get("service"),
+                "status": payload.get("status"),
+                "recall_readiness": payload.get("recall_readiness"),
+                "group": payload.get("group"),
+            }
+    except Exception as exc:
+        return {
+            "url": health_url,
+            "checked": True,
+            "reachable": False,
+            "http_status": None,
+            "recall_readiness": None,
+            "group": None,
+            "error": type(exc).__name__,
+        }
+
+
+def _format_connect_line(outcome: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    hook_note = ""
+    if outcome.get("hook_registered"):
+        hook_note = (
+            ", hook_enabled=True"
+            if outcome.get("hook_enabled")
+            else ", hook_enabled=False (run `wary hook on` or `wary hook arm 1` to activate)"
+        )
+    health = outcome.get("reader_health") if isinstance(outcome.get("reader_health"), dict) else {}
+    reachable = bool(outcome.get("reader_reachable"))
+    if reachable:
+        readiness = health.get("recall_readiness")
+        readiness_val = readiness.get("status") if isinstance(readiness, dict) else readiness
+        readiness_note = f", recall_readiness={readiness_val}" if readiness_val else ""
+        lines.append(
+            f"Connected {outcome['client']} to {outcome['url']} "
+            f"(reader=reachable{readiness_note}, mcp_trusted={outcome['mcp_trusted']}, "
+            f"hook={outcome['hook_registered']}{hook_note})."
+        )
+    else:
+        state_word = "unchecked" if health.get("checked") is False else "unreachable"
+        lines.append(
+            f"Configured {outcome['client']} for {outcome['url']} "
+            f"(reader={state_word}, mcp_trusted={outcome['mcp_trusted']}, "
+            f"hook={outcome['hook_registered']}{hook_note})."
+        )
+        if health.get("checked", True):
+            health_url = health.get("url") or outcome["url"]
+            lines.append(
+                f"  reader: not reachable at {health_url}; start Neo4j and `wary serve` "
+                "(or `wary database autostart`) before expecting live recall."
+            )
+    return lines
+
+
 def connect_client(
     client: str,
     *,
@@ -809,7 +912,7 @@ def connect_client(
 ) -> dict[str, Any]:
     clean_url = validate_loopback_mcp_url(url)
     if client == "claude":
-        return connect_claude(
+        result = connect_claude(
             clean_url,
             home=home,
             state_root=state_root,
@@ -818,17 +921,17 @@ def connect_client(
             use_plugin=use_plugin,
             python_exe=python_exe,
         )
-    if client == "codex":
-        return connect_codex(
+    elif client == "codex":
+        result = connect_codex(
             clean_url, home=home, state_root=state_root, codex_home=codex_home,
             trust_mcp=trust_mcp, register_hook=register_hook, python_exe=python_exe,
         )
-    if client == "antigravity":
-        return connect_antigravity(clean_url, home=home, trust_mcp=trust_mcp)
-    if client == "claude-desktop":
-        return connect_claude_desktop(clean_url, home=home, trust_mcp=trust_mcp)
-    if client == "copilot":
-        return {
+    elif client == "antigravity":
+        result = connect_antigravity(clean_url, home=home, trust_mcp=trust_mcp)
+    elif client == "claude-desktop":
+        result = connect_claude_desktop(clean_url, home=home, trust_mcp=trust_mcp)
+    elif client == "copilot":
+        result = {
             "client": "copilot",
             "url": clean_url,
             "mcp_registered": False,
@@ -837,7 +940,12 @@ def connect_client(
             "files_modified": [],
             "note": f"In VS Code, run 'MCP: Add Server' (HTTP) with URL {clean_url}.",
         }
-    raise ValueError(f"Unsupported client {client!r}. Choose from: {', '.join(ALL_CONNECT_CLIENTS)}.")
+    else:
+        raise ValueError(f"Unsupported client {client!r}. Choose from: {', '.join(ALL_CONNECT_CLIENTS)}.")
+    health = _probe_reader_health(clean_url)
+    result["reader_reachable"] = bool(health.get("reachable"))
+    result["reader_health"] = health
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -874,17 +982,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"clients": targets, "connect_by_client": outcomes}, indent=2, ensure_ascii=False))
         else:
             for outcome in outcomes.values():
-                hook_note = ""
-                if outcome.get("hook_registered"):
-                    hook_note = (
-                        ", hook_enabled=True"
-                        if outcome.get("hook_enabled")
-                        else ", hook_enabled=False (run `wary hook on` or `wary hook arm 1` to activate)"
-                    )
                 if outcome.get("plugin_update_failed"):
                     print(f"Failed to refresh {outcome['client']} plugin for {outcome['url']}.", file=sys.stderr)
                 else:
-                    print(f"Connected {outcome['client']} to {outcome['url']} (mcp_trusted={outcome['mcp_trusted']}, hook={outcome['hook_registered']}{hook_note}).")
+                    for line in _format_connect_line(outcome):
+                        print(line)
                 for path in outcome["files_modified"]:
                     print(f"  updated: {path}")
                 if outcome.get("preserved_wary_hooks"):
@@ -912,17 +1014,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(outcome, indent=2, ensure_ascii=False))
     else:
-        hook_note = ""
-        if outcome.get("hook_registered"):
-            hook_note = (
-                ", hook_enabled=True"
-                if outcome.get("hook_enabled")
-                else ", hook_enabled=False (run `wary hook on` or `wary hook arm 1` to activate)"
-            )
         if outcome.get("plugin_update_failed"):
             print(f"Failed to refresh {outcome['client']} plugin for {outcome['url']}.", file=sys.stderr)
         else:
-            print(f"Connected {outcome['client']} to {outcome['url']} (mcp_trusted={outcome['mcp_trusted']}, hook={outcome['hook_registered']}{hook_note}).")
+            for line in _format_connect_line(outcome):
+                print(line)
         for path in outcome["files_modified"]:
             print(f"  updated: {path}")
         if outcome.get("preserved_wary_hooks"):

@@ -20,6 +20,7 @@ from wary.setup.platform import (
     default_state_root,
     detect_clients,
     detect_gpu,
+    detect_local_embedding_runtime,
     detect_local_llm_runtime,
     discover_neo4j,
     download_cpu_onnx_models,
@@ -80,7 +81,10 @@ def _apply_recommended_routes_to_yaml(raw: str, routes: dict[str, Any]) -> str:
     """
     import yaml
 
-    text = raw.replace("group_id: ${GRAPHITI_GROUP_ID}", "group_id: wary-dev-walkthrough")
+    text = raw.replace("group_id: ${GRAPHITI_GROUP_ID}", "group_id: wary-dev-local")
+    if str(routes.get("embedder_backend") or "").strip().lower() == "onnx":
+        if "backend: onnx" not in text and "# backend: http" in text:
+            text = text.replace("# backend: http", "backend: onnx", 1)
     provider = str(routes.get("llm_provider") or "local").strip()
     role_routes = routes.get("role_routes") or {}
     if not owner.is_seat_provider(provider):
@@ -142,7 +146,17 @@ def _init_state_root(
                     if gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
                     else False
                 )
-                routes = recommend_routes(gpu, detect_clients(), local_runtime_ready=local_ready)
+                embed_ready = (
+                    detect_local_embedding_runtime()["ready"]
+                    if gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
+                    else False
+                )
+                routes = recommend_routes(
+                    gpu,
+                    detect_clients(),
+                    local_runtime_ready=local_ready,
+                    local_embedding_ready=embed_ready,
+                )
             config_dst.write_text(
                 _apply_recommended_routes_to_yaml(raw, routes),
                 encoding="utf-8",
@@ -398,12 +412,18 @@ def collect_status(*, state_root: Path | None = None, kit_root: Path | None = No
         if gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
         else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
     )
+    local_embedding_runtime = (
+        detect_local_embedding_runtime()
+        if gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
+        else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
+    )
     seat_auth = _probe_seat_auth(detected_clients)
     recommended_routes = recommend_routes(
         gpu,
         detected_clients,
         seat_auth=seat_auth,
         local_runtime_ready=local_llm_runtime["ready"],
+        local_embedding_ready=local_embedding_runtime["ready"],
     )
     neo4j = discover_neo4j(state_root=root)
     dev_runtime_present = is_dev_runtime_root(root)
@@ -437,6 +457,7 @@ def collect_status(*, state_root: Path | None = None, kit_root: Path | None = No
         "auto_selected_client": detected_clients[0] if len(detected_clients) == 1 else None,
         "gpu": gpu,
         "local_llm_runtime": local_llm_runtime,
+        "local_embedding_runtime": local_embedding_runtime,
         "recommended_routes": recommended_routes,
         "neo4j": neo4j,
         "config_exists": (root / "config/wary.yaml").is_file(),
@@ -529,11 +550,17 @@ def main(argv: list[str] | None = None) -> int:
             if gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
             else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
         )
+        local_embedding_runtime = (
+            detect_local_embedding_runtime()
+            if gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
+            else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
+        )
         rec_routes = recommend_routes(
             gpu,
             detected,
             seat_auth=seat_auth,
             local_runtime_ready=local_llm_runtime["ready"],
+            local_embedding_ready=local_embedding_runtime["ready"],
         )
         summary["recommended_routes"] = rec_routes
         summary["initialized_files"] = _init_state_root(state_root, kit_root, recommended_routes=rec_routes)
@@ -605,8 +632,8 @@ def main(argv: list[str] | None = None) -> int:
         gpu = detect_gpu()
         if gpu["has_suitable_gpu"] and not args.json:
             print(
-                f"Note: suitable GPU detected ({', '.join(gpu['gpus'])}). "
-                "Local GPU runtime / BYOM is recommended when available; proceeding with explicit --download-cpu-onnx.",
+                f"Note: suitable GPU detected ({', '.join(gpu['gpus'])}); "
+                "configuring in-process ONNX embeddings (used whenever no dedicated loopback embedding server is running).",
                 flush=True,
             )
         downloaded = download_cpu_onnx_models(state_root / "models", allow_download=True)
@@ -670,10 +697,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  skills:   {len(summary['skills_installed'])} installed for {summary.get('client')}")
         if summary.get("connect_by_client"):
             for conn in summary["connect_by_client"].values():
-                print(f"  connect:  {conn['client']} -> {conn['url']} (mcp_trusted={conn['mcp_trusted']}, hook={conn['hook_registered']})")
+                rstate = "reachable" if conn.get("reader_reachable") else "unreachable"
+                print(f"  connect:  {conn['client']} -> {conn['url']} (reader={rstate}, mcp_trusted={conn['mcp_trusted']}, hook={conn['hook_registered']})")
         elif summary.get("connect"):
             conn = summary["connect"]
-            print(f"  connect:  {conn['client']} -> {conn['url']} (mcp_trusted={conn['mcp_trusted']}, hook={conn['hook_registered']})")
+            rstate = "reachable" if conn.get("reader_reachable") else "unreachable"
+            print(f"  connect:  {conn['client']} -> {conn['url']} (reader={rstate}, mcp_trusted={conn['mcp_trusted']}, hook={conn['hook_registered']})")
+        rec_init = summary.get("recommended_routes")
+        if isinstance(rec_init, dict) and rec_init.get("sign_in_required"):
+            print(f"  routes:   sign-in required ({rec_init.get('note')})")
 
     if path_error:
         detail = path_reg.get("action_required") or f"Failed to register {path_reg.get('bin_dir')} on user PATH ({path_error})."
