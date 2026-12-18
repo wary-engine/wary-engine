@@ -1018,6 +1018,12 @@ def recommend_routes(
     }
 
 
+def shared_agents_skill_root(*, home: Path | None = None) -> Path:
+    """Return the cross-client shared `~/.agents/skills` standard directory."""
+    user_home = (home or Path.home()).expanduser()
+    return (user_home / ".agents/skills").resolve()
+
+
 def client_skill_root(client: str, *, home: Path | None = None, codex_home: Path | None = None) -> Path:
     user_home = (home or Path.home()).expanduser()
     roots = {
@@ -1388,6 +1394,18 @@ def remove_managed_client_skills(
     if durable_skills_root.is_dir():
         names |= {p.name for p in durable_skills_root.iterdir() if p.is_dir()}
     root = client_skill_root(client, home=home, codex_home=codex_home)
+    shared_root = shared_agents_skill_root(home=home)
+    try:
+        same_as_shared = root.resolve() == shared_root.resolve()
+    except OSError:
+        same_as_shared = root == shared_root
+    if same_as_shared:
+        print(
+            f"Skipped removing standalone skills from {root} because it resolves to shared {shared_root}.",
+            file=out,
+            flush=True,
+        )
+        return []
     removed: list[str] = []
     for name in sorted(names):
         entry = root / name
@@ -1436,6 +1454,57 @@ def sync_durable_kit(kit_root: Path, state_root: Path) -> Path:
     return durable_kit
 
 
+_SHARED_AGENTS_NATIVE_CLIENTS: frozenset[str] = frozenset({"copilot", "cursor", "gemini-cli"})
+
+
+def _sync_skill_entry(
+    dest: Path,
+    durable_skill_dir: Path,
+    *,
+    name: str,
+    known_hashes: set[str],
+    upgraded_durable: bool,
+    out,
+) -> Path:
+    """Install, upgrade, repair, or preserve a single skill link/directory at `dest`."""
+    if _is_broken_link(dest):
+        missing = _remove_broken_link(dest)
+        print(f"Replaced broken {name} link at {dest} (missing target: {missing}).", file=out, flush=True)
+
+    link_target: Path | None = durable_skill_dir
+    if os.path.lexists(dest):
+        if not (dest / "SKILL.md").is_file():
+            raise ValueError(f"Inspect {dest} before retrying. Existing {name} directory has no SKILL.md file.")
+        existing_sha = _sha256_bytes((dest / "SKILL.md").read_bytes())
+        existing_resolved = dest.resolve()
+        if existing_resolved == durable_skill_dir.resolve():
+            if upgraded_durable:
+                print(f"Upgraded {name} at {dest}.", file=out, flush=True)
+            else:
+                print(f"{name} is already installed at {dest}.", file=out, flush=True)
+            link_target = None
+        elif _is_prior_wary_kit_target(dest) or (existing_sha in known_hashes and _dir_has_only_managed_skill_files(dest)):
+            _remove_existing_entry(dest)
+            print(f"Upgraded {name} at {dest} to durable store.", file=out, flush=True)
+            link_target = durable_skill_dir
+        else:
+            print(f"Kept your customized {name} at {dest}.", file=out, flush=True)
+            link_target = None
+
+    if link_target is not None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".wary-install-", dir=dest.parent) as stage:
+            staged = Path(stage) / name
+            _create_dir_link(link_target, staged)
+            try:
+                staged.rename(dest)
+            except FileExistsError:
+                print(f"{name} already exists at {dest}.", file=out, flush=True)
+            else:
+                print(f"Installed {name} at {dest}.", file=out, flush=True)
+    return dest / "SKILL.md"
+
+
 def install_skills(
     skills_source: Path,
     client: str,
@@ -1446,7 +1515,7 @@ def install_skills(
     codex_home: Path | None = None,
     stream=None,
 ) -> dict[str, Path]:
-    """Copy skills into durable `<state_root>/kit/skills/`, track Wary hashes, and link into `client`."""
+    """Copy skills into durable `<state_root>/kit/skills/`, sync shared `~/.agents/skills/`, and link `client`."""
     source_root = skills_source.expanduser().resolve()
     if not source_root.is_dir():
         raise FileNotFoundError(f"Bundled skills directory not found: {source_root}")
@@ -1457,7 +1526,6 @@ def install_skills(
     if not skill_dirs:
         raise ValueError(f"No valid skill directories with SKILL.md found under {source_root}.")
 
-    user_home = (home or Path.home()).expanduser()
     resolved_state = (state_root or default_state_root(home=home)).expanduser().resolve()
     assert_not_dev_runtime(resolved_state)
 
@@ -1473,22 +1541,48 @@ def install_skills(
     ledger_path = durable_kit / MANAGED_SKILLS_LEDGER
     managed = _load_managed_skill_hashes(ledger_path)
 
-    root = client_skill_root(client, home=home, codex_home=codex_home)
-    alternatives = [root]
-    if client in {"codex", "copilot", "cursor", "gemini-cli", "windsurf"}:
-        alternatives.append((user_home / ".agents/skills").resolve())
-    if client == "copilot":
-        alternatives.append((user_home / ".claude/skills").resolve())
-
     out = sys.stdout if stream is None else stream
+    user_home = (home or Path.home()).expanduser()
+    raw_shared_root = user_home / ".agents/skills"
+    if _is_broken_link(raw_shared_root):
+        missing = _remove_broken_link(raw_shared_root)
+        print(f"Replaced broken shared skills root at {raw_shared_root} (missing target: {missing}).", file=out, flush=True)
+    shared_root = shared_agents_skill_root(home=home)
+    shared_root.mkdir(parents=True, exist_ok=True)
+
+    root = client_skill_root(client, home=home, codex_home=codex_home)
+    try:
+        root_same_as_shared = root.resolve() == shared_root
+    except OSError:
+        root_same_as_shared = root == shared_root
+    native_shared_only = client in _SHARED_AGENTS_NATIVE_CLIENTS
+
     via_plugin = client == "claude" and claude_plugin_delivers_skills(home=home)
     plugin_root = resolved_state / "claude-plugin/wary"
     plugin_skills = plugin_root / "skills"
     if via_plugin:
-        print(f"Delivering {len(skill_dirs)} Wary skills for claude through the {CLAUDE_PLUGIN_ID} plugin (stable store: {durable_skills_root}).", file=out, flush=True)
+        print(
+            f"Delivering {len(skill_dirs)} Wary skills for claude through the {CLAUDE_PLUGIN_ID} plugin "
+            f"(shared root: {shared_root}; stable store: {durable_skills_root}).",
+            file=out,
+            flush=True,
+        )
+    elif native_shared_only or root_same_as_shared:
+        print(
+            f"Installing {len(skill_dirs)} Wary skills for {client} into {shared_root} "
+            f"(stable store: {durable_skills_root}).",
+            file=out,
+            flush=True,
+        )
     else:
-        print(f"Installing {len(skill_dirs)} Wary skills for {client} into {root} (stable store: {durable_skills_root}).", file=out, flush=True)
+        print(
+            f"Installing {len(skill_dirs)} Wary skills for {client} into {root} and {shared_root} "
+            f"(stable store: {durable_skills_root}).",
+            file=out,
+            flush=True,
+        )
         root.mkdir(parents=True, exist_ok=True)
+
     installed: dict[str, Path] = {}
     for src in skill_dirs:
         name = src.name
@@ -1514,59 +1608,60 @@ def install_skills(
                     print(f"Kept your customized durable {name} at {durable_skill_dir}.", file=out, flush=True)
         known_hashes.add(new_sha)
         managed[name] = sorted(known_hashes)
+
+        shared_skill_md = _sync_skill_entry(
+            shared_root / name,
+            durable_skill_dir,
+            name=name,
+            known_hashes=known_hashes,
+            upgraded_durable=upgraded_durable,
+            out=out,
+        )
+
         if via_plugin:
             installed[name] = (plugin_skills / name / "SKILL.md") if plugin_root.is_dir() else durable_skill_md
             continue
 
+        if root_same_as_shared:
+            installed[name] = shared_skill_md
+            continue
+
         dest = root / name
-        if _is_broken_link(dest):
-            missing = _remove_broken_link(dest)
-            print(f"Replaced broken {name} link at {dest} (missing target: {missing}).", file=out, flush=True)
-        existing = next(
-            (base / name for base in alternatives if os.path.lexists(base / name) and not _is_broken_link(base / name)),
-            None,
-        )
-        install_dest = dest
-        link_target: Path | None = durable_skill_dir
-        if existing is not None:
-            if not (existing / "SKILL.md").is_file():
-                raise ValueError(f"Inspect {existing} before retrying. Existing {name} directory has no SKILL.md file.")
-            existing_sha = _sha256_bytes((existing / "SKILL.md").read_bytes())
-            existing_resolved = existing.resolve()
-            install_dest = existing
-            if existing_resolved == durable_skill_dir.resolve():
-                if upgraded_durable:
-                    print(f"Upgraded {name} at {existing}.", file=out, flush=True)
-                else:
-                    print(f"{name} is already installed at {existing}.", file=out, flush=True)
-                link_target = None
-            elif _is_prior_wary_kit_target(existing) or (existing_sha in known_hashes and _dir_has_only_managed_skill_files(existing)):
-                _remove_existing_entry(existing)
-                print(f"Upgraded {name} at {existing} to durable store.", file=out, flush=True)
-                link_target = durable_skill_dir
+        if native_shared_only:
+            if _is_broken_link(dest):
+                missing = _remove_broken_link(dest)
+                print(f"Removed broken {name} link at {dest} (missing target: {missing}).", file=out, flush=True)
+            if os.path.lexists(dest):
+                installed[name] = _sync_skill_entry(
+                    dest,
+                    durable_skill_dir,
+                    name=name,
+                    known_hashes=known_hashes,
+                    upgraded_durable=upgraded_durable,
+                    out=out,
+                )
             else:
-                print(f"Kept your customized {name} at {existing}.", file=out, flush=True)
-                link_target = None
+                installed[name] = shared_skill_md
+            continue
 
-        if link_target is not None:
-            install_dest.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(prefix=".wary-install-", dir=install_dest.parent) as stage:
-                staged = Path(stage) / name
-                _create_dir_link(link_target, staged)
-                try:
-                    staged.rename(install_dest)
-                except FileExistsError:
-                    print(f"{name} already exists at {install_dest}.", file=out, flush=True)
-                else:
-                    print(f"Installed {name} at {install_dest}.", file=out, flush=True)
-        installed[name] = install_dest / "SKILL.md"
+        installed[name] = _sync_skill_entry(
+            dest,
+            durable_skill_dir,
+            name=name,
+            known_hashes=known_hashes,
+            upgraded_durable=upgraded_durable,
+            out=out,
+        )
 
+    cleanup_bases = [shared_root]
+    if not root_same_as_shared:
+        cleanup_bases.append(root)
     active_names = {src.name for src in skill_dirs}
     for old_name in RETIRED_MANAGED_SKILLS:
         if old_name in active_names:
             continue
         old_known = set(managed.get(old_name, ()))
-        for base in alternatives:
+        for base in cleanup_bases:
             old_link = base / old_name
             if not os.path.lexists(old_link):
                 continue

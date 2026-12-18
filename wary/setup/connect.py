@@ -870,7 +870,7 @@ def connect_cursor(
         "files_modified": [str(cfg_path)],
         "note": (
             "Cursor's beforeSubmitPrompt hook currently supports allow/block only (no per-turn additional_context "
-            "injection); Cursor uses Wary MCP tools and global skills (~/.cursor/skills)."
+            "injection); Cursor uses Wary MCP tools and global skills (~/.agents/skills)."
         ),
     }
 

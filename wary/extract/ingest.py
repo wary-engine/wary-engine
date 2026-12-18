@@ -939,8 +939,34 @@ def _extract_and_project(ref, d, args, env, projected, n, out, plan, dirs, early
         if getattr(args, 'no_screen_rules', False):
             post_cmd.append('--no-screen-rules')
         run(post_cmd, env)
+    identity_context = getattr(args, 'identity_context', 'legacy') or 'legacy'
+    source_manifest_path = None
+    if identity_context != 'legacy':
+        source_manifest_path = d / 'messages' / f'{n}.identity-source-manifest.json'
+        pin_doc = combined_art.get('source_pin')
+        if not isinstance(pin_doc, dict):
+            pin_path = prepared.with_suffix('.source-pin.json')
+            pin_doc = json.loads(pin_path.read_text(encoding='utf-8')) if pin_path.is_file() else {}
+        manifest_doc = dict(
+            ref=ref,
+            source_sha256=pin_doc.get('source_sha256'),
+            source_pin=pin_doc,
+            source_selection=_env_get(env, 'LOCAL_SOURCES') or getattr(args, 'selection', None),
+        )
+        env_snap = (_env_get(env, 'SOURCE_SNAPSHOT') or '').strip()
+        if env_snap and Path(env_snap).is_file():
+            manifest_doc['source_snapshot_path'] = str(Path(env_snap).resolve())
+        source_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_manifest = source_manifest_path.with_name(source_manifest_path.name + '.tmp')
+        with temp_manifest.open('w', encoding='utf-8', newline='\n') as stream:
+            stream.write(json.dumps(manifest_doc, indent=2, ensure_ascii=False) + '\n')
+        temp_manifest.replace(source_manifest_path)
+    identity_context_args = (
+        ['--identity-context', identity_context, '--source-manifest', source_manifest_path]
+        if identity_context != 'legacy' else []
+    )
     for _ in range(4):  # resolve_pending judges what is pending now; a judged pair can open the next candidate
-        said = run([sys.executable, '-I', '-B', IDENTITY, combined], env)
+        said = run([sys.executable, '-I', '-B', IDENTITY, combined, *identity_context_args], env)
         if 'pending pairs 0' in said:
             break
     else:
@@ -959,7 +985,7 @@ def _extract_and_project(ref, d, args, env, projected, n, out, plan, dirs, early
                 run([STAGE_PYTHON, PEOPLE, 'decide', ref, messages, '--run', d], env)
         with WRITER:
             said = run([GRAPHITI, PROJECTOR, '--profile', _env_get(env, 'PROFILE', 'local'), '--allow-load', '--ref', ref, '--records',
-                        combined], env, SUBPROCESS_CWD)
+                        combined, *identity_context_args], env, SUBPROCESS_CWD)
         rows = json_rows(said)
         if len(rows) < 2:
             raise StageFailure('project: projector printed no result rows')
@@ -1919,6 +1945,8 @@ def main(argv=None) -> int:
     ap.add_argument('--refs-file', type=Path, help='JSON array of native source refs, avoiding OS command-line length limits')
     ap.add_argument('--registry', type=Path, help=owner.schema_text('identity registry; required unless the group is wary-dev-* (omitted, '
                                                   'the default is the development registry, data/state/record-identity)'))
+    ap.add_argument('--identity-context', choices=['legacy', 'complete-conversation'], default='legacy',
+                    help='identity judgment context mode forwarded to resolve_pending and projector (default: legacy)')
     ap.add_argument('--dollars', type=float, default=20.0, help="cap for this run's ledger in USD")
     ap.add_argument('--calls', type=int, help='positive call cap for this run ledger (default: 500)')
     ap.add_argument('--max-sources', type=int, help='positive cap on source attempts per invocation after unchanged skips '
@@ -2184,6 +2212,8 @@ def main(argv=None) -> int:
     if assignment:
         routes['qualified_extraction'] = assignment
         pins['qualified_extraction'] = assignment
+    if args.identity_context != 'legacy':
+        routes['identity_context'] = args.identity_context
     if args.split_routing:
         split_map = tier_routes_for(args)
         if any(owner.is_seat_provider(p) for p in split_map.values()):
@@ -2242,8 +2272,9 @@ def main(argv=None) -> int:
                 prior_routes = prior.get('inference_routes') or {}
                 prior_mode = prior_routes.get('routing_mode', 'single')
                 current_mode = routes.get('routing_mode', 'single')
-                if prior_mode != current_mode or any(
-                        prior_routes.get(k) != v for k, v in routes.items() if k not in DYNAMIC_ROUTE_KEYS):
+                if (prior_mode != current_mode
+                        or prior_routes.get('identity_context', 'legacy') != routes.get('identity_context', 'legacy')
+                        or any(prior_routes.get(k) != v for k, v in routes.items() if k not in DYNAMIC_ROUTE_KEYS)):
                     raise SystemExit('Run directory has different inference routes; use a new run directory')
             destination = dict(neo4j_defaults, uri=args.neo4j_uri, database=args.neo4j_database)
             checkpoint = records.record_path(args.group)

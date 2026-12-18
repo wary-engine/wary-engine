@@ -46,6 +46,101 @@ ROOT = owner.ROOT
 # wary ingest requires --registry for any group that is not wary-dev-.
 REGISTRY = Path(owner.env('IDENTITY_REGISTRY') or ROOT / 'data/state/record-identity')
 VERDICTS = ('same', 'supersedes', 'different', 'unsure')
+LEGACY_CONTEXT = 'legacy'
+COMPLETE_CONVERSATION_CONTEXT = 'complete-conversation'
+CONTEXT_MODES = (LEGACY_CONTEXT, COMPLETE_CONVERSATION_CONTEXT)
+CAPSULE_MATERIAL_FIELDS = (
+    'mode',
+    'source_ref',
+    'accepted_sha256',
+    'source_sha256',
+    'source_context_sha256',
+    'pair_identity_sha256',
+    'route',
+    'effective_request_object_sha256',
+)
+CAPSULE_FIELDS = (*CAPSULE_MATERIAL_FIELDS, 'input_fingerprint')
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+class IdentityJudgmentConflict(RuntimeError):
+    """Malformed contextual binding or conflicting verified contextual verdicts for one pair/fingerprint."""
+
+
+def validate_context_mode(mode: str | None) -> str:
+    if mode is None:
+        return LEGACY_CONTEXT
+    if mode not in CONTEXT_MODES:
+        raise ValueError(f'Unknown identity context mode: {mode!r}')
+    return mode
+
+
+def canonical_json(value: object) -> str:
+    """Canonical UTF-8 JSON representation C(x): sorted keys, no extra whitespace, unescaped Unicode."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def canonical_sha256(value: object) -> str:
+    return hashlib.sha256(canonical_json(value).encode('utf-8')).hexdigest()
+
+
+_canonical_json = canonical_json
+_canonical_sha256 = canonical_sha256
+
+
+def pair_core(pair: dict) -> dict:
+    """Canonical pair identity payload excluding machine-dependent run path and _judge_input metadata."""
+    missing = [k for k in ('ref', 'key', 'old', 'old_claim', 'new') if k not in pair]
+    if missing:
+        raise ValueError(f'Identity pair missing required field(s): {", ".join(missing)}')
+    return {k: pair[k] for k in ('ref', 'key', 'old', 'old_claim', 'new')}
+
+
+def pair_identity_sha256_from_pair(pair: dict) -> str:
+    return canonical_sha256(pair_core(pair))
+
+
+def pair_identity_sha256(ref: str, key: str, old: str, old_claim: dict, new: dict) -> str:
+    """Canonical pair identity covering ref, key, old logical ID, and full anchored claims."""
+    return pair_identity_sha256_from_pair(dict(ref=ref, key=key, old=old, old_claim=old_claim, new=new))
+
+
+def validate_judge_input(value: object, *, row_ref: str | None = None) -> dict:
+    """Validate an optional contextual judge_input capsule; malformed bindings hold instead of falling back."""
+    if not isinstance(value, dict) or set(value) != set(CAPSULE_FIELDS):
+        raise IdentityJudgmentConflict('Malformed judge_input capsule fields')
+    mode = value.get('mode')
+    if mode not in CONTEXT_MODES:
+        raise IdentityJudgmentConflict(f'Unknown judge_input mode: {mode!r}')
+    source_ref = value.get('source_ref')
+    route = value.get('route')
+    if not isinstance(source_ref, str) or not source_ref.strip():
+        raise IdentityJudgmentConflict('Malformed judge_input source_ref')
+    if row_ref is not None and source_ref != row_ref:
+        raise IdentityJudgmentConflict(f'judge_input source_ref {source_ref!r} disagrees with row ref {row_ref!r}')
+    if not isinstance(route, str) or not route.strip():
+        raise IdentityJudgmentConflict('Malformed judge_input route')
+    for field in ('accepted_sha256', 'pair_identity_sha256', 'effective_request_object_sha256', 'input_fingerprint'):
+        raw = value.get(field)
+        if not isinstance(raw, str) or not _HEX64_RE.fullmatch(raw):
+            raise IdentityJudgmentConflict(f'Malformed judge_input {field}')
+    source_sha = value.get('source_sha256')
+    if mode == 'complete-conversation':
+        if not isinstance(source_sha, str) or not _HEX64_RE.fullmatch(source_sha):
+            raise IdentityJudgmentConflict('Malformed judge_input source_sha256')
+        ctx_sha = value.get('source_context_sha256')
+        if not isinstance(ctx_sha, str) or not _HEX64_RE.fullmatch(ctx_sha):
+            raise IdentityJudgmentConflict('Malformed judge_input source_context_sha256')
+    else:
+        if source_sha is not None and (not isinstance(source_sha, str) or not _HEX64_RE.fullmatch(source_sha)):
+            raise IdentityJudgmentConflict('Malformed judge_input source_sha256')
+        if value.get('source_context_sha256') is not None:
+            raise IdentityJudgmentConflict('Legacy judge_input must carry source_context_sha256=null')
+    material = {field: value[field] for field in CAPSULE_MATERIAL_FIELDS}
+    expected_fp = _canonical_sha256(material)
+    if value['input_fingerprint'] != expected_fp:
+        raise IdentityJudgmentConflict('judge_input input_fingerprint disagrees with capsule material')
+    return value
 
 
 def digest(text: str) -> str:
@@ -174,9 +269,11 @@ def rows(ref: str) -> list[dict]:
 
 
 def append(ref: str, **row) -> None:
+    if row.get('type') == 'judgment' and 'judge_input' in row:
+        validate_judge_input(row['judge_input'], row_ref=ref)
     p = path(ref)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open('a', encoding='utf-8') as stream:
+    with p.open('a', encoding='utf-8', newline='\n') as stream:
         stream.write(json.dumps(dict(at=datetime.now(timezone.utc).isoformat(timespec='seconds'), ref=ref, **row),
                                 ensure_ascii=False) + '\n')
 
@@ -213,23 +310,111 @@ def aliases(registry: list[dict]) -> dict:
     return found
 
 
-def judgments(registry: list[dict]) -> dict:
-    """(old logical id, new signature) -> latest verdict row."""
+def _normalize_expected_pairs(expected_pairs: dict) -> dict[tuple[str, str], dict]:
+    if not isinstance(expected_pairs, dict):
+        raise IdentityJudgmentConflict('expected_pairs must be a mapping keyed by (new_key, old_logical)')
+    normalized: dict[tuple[str, str], dict] = {}
+    for pair_key, entry in expected_pairs.items():
+        if (not isinstance(pair_key, tuple) or len(pair_key) != 2
+                or not isinstance(pair_key[0], str) or not isinstance(pair_key[1], str)):
+            raise IdentityJudgmentConflict(f'Invalid expected_pairs key: {pair_key!r}')
+        raw_capsule = entry['capsule'] if isinstance(entry, dict) and 'capsule' in entry else entry
+        capsule = validate_judge_input(raw_capsule)
+        if capsule['mode'] != 'complete-conversation':
+            raise IdentityJudgmentConflict(f"expected_pairs capsule must use complete-conversation mode, got {capsule['mode']!r}")
+        pair_id = capsule['pair_identity_sha256']
+        fp = capsule['input_fingerprint']
+        new_sig = None
+        if isinstance(entry, dict):
+            if 'pair_identity_sha256' in entry and entry['pair_identity_sha256'] != pair_id:
+                raise IdentityJudgmentConflict(f'expected_pairs pair_identity_sha256 mismatch for {pair_key}')
+            if 'input_fingerprint' in entry and entry['input_fingerprint'] != fp:
+                raise IdentityJudgmentConflict(f'expected_pairs input_fingerprint mismatch for {pair_key}')
+            new_sig = entry.get('new_signature')
+            if 'pair' in entry:
+                pair = entry['pair']
+                if (not isinstance(pair, dict)
+                        or pair.get('key') != pair_key[0]
+                        or pair.get('old') != pair_key[1]
+                        or pair.get('ref') != capsule['source_ref']
+                        or pair_identity_sha256(pair['ref'], pair['key'], pair['old'], pair['old_claim'], pair['new']) != pair_id):
+                    raise IdentityJudgmentConflict(f'expected_pairs pair identity mismatch for {pair_key}')
+                computed_sig = signature(pair['new'])
+                if new_sig is not None and new_sig != computed_sig:
+                    raise IdentityJudgmentConflict(f'expected_pairs new_signature mismatch for {pair_key}')
+                new_sig = computed_sig
+        normalized[pair_key] = dict(
+            capsule=capsule,
+            pair_identity_sha256=pair_id,
+            input_fingerprint=fp,
+            new_signature=new_sig,
+        )
+    return normalized
+
+
+def judgments(registry: list[dict], *, expected_pairs: dict | None = None) -> dict:
+    """Return eligible verdict rows.
+
+    Legacy mode (expected_pairs is None): (old logical id, new signature) -> latest unbound verdict row,
+    ignoring valid contextual rows and holding on malformed judge_input bindings.
+    Contextual mode (expected_pairs supplied, even empty): (new_key, old logical id) -> verified verdict row
+    matching exact pair_identity_sha256 and judge_input.input_fingerprint; conflicts hold instead of last-wins.
+    """
+    if expected_pairs is None:
+        found = {}
+        for row in registry:
+            if row.get('type') != 'judgment':
+                continue
+            if 'judge_input' in row:
+                validate_judge_input(row['judge_input'], row_ref=row.get('ref'))
+                continue
+            found[(row['old'], row['new_signature'])] = row
+        return found
+    expected = _normalize_expected_pairs(expected_pairs)
     found = {}
     for row in registry:
-        if row['type'] == 'judgment':
-            found[(row['old'], row['new_signature'])] = row
+        if row.get('type') != 'judgment':
+            continue
+        if 'judge_input' not in row:
+            continue
+        ji = validate_judge_input(row['judge_input'], row_ref=row.get('ref'))
+        if row.get('verdict') not in VERDICTS:
+            raise IdentityJudgmentConflict(f"Contextual judgment row has invalid verdict: {row.get('verdict')!r}")
+        if ji['mode'] != 'complete-conversation':
+            continue
+        pair_key = (row.get('new_key'), row.get('old'))
+        spec = expected.get(pair_key)
+        if spec is None:
+            continue
+        if (ji['source_ref'] != spec['capsule']['source_ref']
+                or ji['pair_identity_sha256'] != spec['pair_identity_sha256']
+                or ji['input_fingerprint'] != spec['input_fingerprint']):
+            continue
+        if ji != spec['capsule']:
+            raise IdentityJudgmentConflict(f'Contextual judgment capsule disagrees with expected capsule for {pair_key}')
+        if spec['new_signature'] is not None and row.get('new_signature') != spec['new_signature']:
+            raise IdentityJudgmentConflict(f'Contextual judgment signature disagrees with expected pair for {pair_key}')
+        existing = found.get(pair_key)
+        if existing is not None:
+            if existing['verdict'] != row['verdict']:
+                raise IdentityJudgmentConflict(
+                    f"Conflicting verified contextual verdicts for {pair_key}: "
+                    f"{existing['verdict']!r} vs {row['verdict']!r}"
+                )
+            continue
+        found[pair_key] = row
     return found
 
 
-def assign(ref: str, new: dict, registry: list[dict]) -> dict:
+def assign(ref: str, new: dict, registry: list[dict], *, expected_pairs: dict | None = None) -> dict:
     """Logical ids for one revision's records. Returns dict(ids, how, lineage, pending, flagged, merged, standing).
 
     pending lists (key, old logical) pairs that need a same-claim judgment; the caller must not project while
     any remain. Deterministic for a given registry.
     """
     prior = known(registry)
-    verdicts = judgments(registry)
+    normalized_expected = _normalize_expected_pairs(expected_pairs) if expected_pairs is not None else None
+    verdicts = judgments(registry) if expected_pairs is None else judgments(registry, expected_pairs=expected_pairs)
     ids, how, lineage, pending, flagged, merged = {}, {}, {}, [], [], {}
     taken = set()
     exact = {}
@@ -257,6 +442,21 @@ def assign(ref: str, new: dict, registry: list[dict]) -> dict:
                 ids[key], how[key] = logical, 'lens_rename'
                 taken.add(logical)
                 break
+
+    def _lookup_verdict(key: str, logical: str, f: dict) -> dict | None:
+        if normalized_expected is None:
+            return verdicts.get((logical, signature(f)))
+        spec = normalized_expected.get((key, logical))
+        if spec is None:
+            return None
+        actual_pair_id = pair_identity_sha256(ref, key, logical, prior[logical], f)
+        if spec['pair_identity_sha256'] != actual_pair_id or spec['capsule']['source_ref'] != ref:
+            return None
+        row = verdicts.get((key, logical))
+        if row is None or row['judge_input']['pair_identity_sha256'] != actual_pair_id:
+            return None
+        return row
+
     for key in order:
         if key in ids:
             continue
@@ -274,7 +474,7 @@ def assign(ref: str, new: dict, registry: list[dict]) -> dict:
         decided = None
         waiting = False
         for logical in candidates:
-            row = verdicts.get((logical, signature(f)))
+            row = _lookup_verdict(key, logical, f)
             if row is None:
                 pending.append((key, logical))
                 waiting = True
@@ -289,7 +489,7 @@ def assign(ref: str, new: dict, registry: list[dict]) -> dict:
             # One record restating two earlier ones (a verbatim quote spanning two paraphrased points): the others
             # become aliases of the carried id, so what hangs off them follows instead of being stranded.
             for logical in candidates[candidates.index(decided[0]) + 1:]:
-                row = verdicts.get((logical, signature(f)))
+                row = _lookup_verdict(key, logical, f)
                 if row is None:
                     pending.append((key, logical))
                 elif row['verdict'] == 'same' and logical not in taken:

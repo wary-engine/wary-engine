@@ -2088,10 +2088,11 @@ def refresh_graphability(path, messages, *, group=None):
 
 
 def plan(group: str, item: dict, artifact: dict, parts: list[dict], blocks: list[dict],
-         registry: list[dict] | None = None) -> dict:
+         registry: list[dict] | None = None, *, expected_pairs: dict | None = None) -> dict:
     """Everything the writer will create, with deterministic ids. Pure: no graph or model calls.
 
     registry: the source's identity rows (identity.rows); logical ids are assigned from it (wary/graph/identity.py).
+    expected_pairs: optional immutable contextual qualification map pre-validated outside plan(); None keeps legacy mode.
     """
     ref = item['ref']
     _check_graphability_group(artifact, group)
@@ -2109,9 +2110,14 @@ def plan(group: str, item: dict, artifact: dict, parts: list[dict], blocks: list
                          lineage={x['key']: x['lineage'] for x in done['records'] if x.get('lineage')},
                          pending=[], flagged=done.get('flagged', []), merged=done.get('merged', {}),
                          standing=done.get('standing', []))
-                    if done else identity.assign(ref, identity.facts(artifact, messages), registry or []))
+                    if done else (identity.assign(ref, identity.facts(artifact, messages), registry or [])
+                                  if expected_pairs is None else
+                                  identity.assign(ref, identity.facts(artifact, messages), registry or [],
+                                                  expected_pairs=expected_pairs)))
     except KeyError as exc:
         raise ProjectionRefused(f'record cites unknown message {exc}') from None
+    except identity.IdentityJudgmentConflict as exc:
+        raise ProjectionRefused(str(exc)) from None
     if assigned['pending']:
         raise ProjectionRefused(f"identity judgment pending: {assigned['pending']}")
     # A Scrub note carries no dialogue blocks and no records; nothing then needs the assistant's name.
@@ -2675,7 +2681,8 @@ async def existing(driver, group, labels_uuids):
 
 
 async def project(service, group: str, item: dict, artifact: dict, parts: list[dict], blocks: list[dict],
-                  episode_metadata, persist_episode_metadata, source_type, source_hash: str) -> dict:
+                  episode_metadata, persist_episode_metadata, source_type, source_hash: str, *,
+                  expected_pairs: dict | None = None) -> dict:
     """Write one accepted artifact. Returns counts; raises ProjectionRefused on any mismatch."""
     from graphiti_core.nodes import EpisodicNode
     from wary.graph import graph_write, projection_target
@@ -2688,7 +2695,9 @@ async def project(service, group: str, item: dict, artifact: dict, parts: list[d
     if blocks or artifact['records'] or not parts or not all(p['metadata'].get(owner.prop('screen_status')) == 'sanitized_note' for p in parts):
         pin = verify_source_pin(item, artifact, blocks)
     registry_before = identity.rows(item['ref'])
-    p = plan(group, item, artifact, parts, blocks, registry_before)
+    p = (plan(group, item, artifact, parts, blocks, registry_before)
+         if expected_pairs is None else
+         plan(group, item, artifact, parts, blocks, registry_before, expected_pairs=expected_pairs))
     previous = last_entry(group, p['ref'], p['revision'])
     if previous and previous['source_hash'] != source_hash:
         raise ProjectionRefused('source changed since this artifact was planned')

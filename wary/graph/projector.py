@@ -670,11 +670,104 @@ def finish_parts(item, parts, description, clean):
         part['metadata'] = episode_metadata(item, part, clean)
 
 
-async def publish_records(service, item, result, artifact, source_type, *, screen_list=None):
-    """Records mode: write verified episodes (or one sanitized_note on scrubbed sources) + accepted records."""
-    from wary.graph import records
+def prepare_expected_pairs(
+    item: dict,
+    artifact: dict,
+    blocks: list[dict],
+    *,
+    identity_context: str = "legacy",
+    identity_model: str | None = None,
+    source_manifest=None,
+    registry: list[dict] | None = None,
+    settings: dict | None = None,
+    accepted_sha256: str | None = None,
+) -> dict | None:
+    """Validate source/manifest/artifact pins outside records.plan and build immutable expected_pairs."""
     from wary.extract import prepare as _prepare
+    from wary.graph import identity, judge_identity, records, resolve_pending
+
+    mode = judge_identity.validate_context_mode(identity_context)
+    if mode == judge_identity.LEGACY_CONTEXT:
+        return None
+    ref = item["ref"]
+    try:
+        pin = records.verify_source_pin(item, artifact, blocks)
+        if source_manifest is not None:
+            manifests = resolve_pending.load_source_manifests(source_manifest)
+            if manifests and ref not in manifests:
+                raise records.ProjectionRefused(f"{ref}: missing from supplied --source-manifest descriptor")
+            resolve_pending.verify_owning_manifest(ref, artifact, pin, manifests.get(ref))
+        reg = identity.rows(ref) if registry is None else registry
+        revision = records.digest(json.dumps(artifact, sort_keys=True))
+        done = next((row for row in identity.assignments(reg) if row["revision"] == revision), None)
+        if done is not None:
+            return {}
+        if accepted_sha256 is None:
+            art_path = getattr(artifact, "path", None)
+            if art_path is None or not Path(art_path).is_file():
+                raise records.ProjectionRefused(
+                    "complete-conversation projection requires loaded accepted artifact file bytes"
+                )
+            accepted_sha256 = hashlib.sha256(Path(art_path).read_bytes()).hexdigest()
+        full_messages = _prepare.parse(item)
+        if not full_messages or [m["n"] for m in full_messages] != list(range(1, len(full_messages) + 1)):
+            raise records.ProjectionRefused(f"{ref}: complete-conversation parse failed ordinal verification")
+        full_dialogue_sha = _prepare.dialogue_sha256(full_messages)
+        if pin.get("dialogue_sha256") and full_dialogue_sha != pin["dialogue_sha256"]:
+            raise records.ProjectionRefused(f"{ref}: complete-conversation dialogue digest differs from source_pin")
+        native_session_id = (
+            (item.get("source_admission") or {}).get("native_session_id")
+            or item.get("native_conversation_id")
+            or pin.get("native_session_id")
+            or ref
+        )
+        source_context = judge_identity.build_source_context(
+            ref,
+            native_session_id=native_session_id,
+            source_sha256=item["source_sha256"],
+            dialogue_sha256=full_dialogue_sha,
+            messages=full_messages,
+        )
+        model = identity_model or resolve_pending.selected_model()
+        frozen = settings if settings is not None else judge_identity.freeze_request_settings(model)
+        messages_by_n = {n: dict(b, n=n) for n, b in enumerate(blocks, 1)}
+        new_facts = identity.facts(artifact, messages_by_n)
+        return resolve_pending.build_expected_pairs(
+            ref,
+            new_facts,
+            reg,
+            accepted_sha256=accepted_sha256,
+            source_context=source_context,
+            model=model,
+            settings=frozen,
+        )
+    except records.ProjectionRefused:
+        raise
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        raise records.ProjectionRefused(str(exc)) from exc
+
+
+async def publish_records(
+    service,
+    item,
+    result,
+    artifact,
+    source_type,
+    *,
+    screen_list=None,
+    identity_context: str = "legacy",
+    identity_model: str | None = None,
+    source_manifest=None,
+    expected_pairs: dict | None = None,
+):
+    """Records mode: write verified episodes (or one sanitized_note on scrubbed sources) + accepted records."""
+    from wary.graph import judge_identity, records
+    from wary.extract import prepare as _prepare
+    mode = judge_identity.validate_context_mode(identity_context)
     if result.status == "summarized":
+        active_expected = expected_pairs if expected_pairs is not None else (
+            {} if mode == judge_identity.COMPLETE_CONVERSATION_CONTEXT else None
+        )
         if artifact.get("scrubbed"):
             active_screen = screen_list if screen_list is not None else scrub.ScreenList.load()
             active_screen.require_active_rules()
@@ -721,8 +814,9 @@ async def publish_records(service, item, result, artifact, source_type, *, scree
                 False,
             )
             source_hash = item.get("source_hash") or digest(item["raw"] + "\n" + item["context"])
+            proj_kw = {"expected_pairs": active_expected} if active_expected is not None else {}
             return await records.project(service, GROUP, item, artifact, parts, blocks, episode_metadata,
-                                         persist_episode_metadata, source_type, source_hash)
+                                         persist_episode_metadata, source_type, source_hash, **proj_kw)
         # Note-only legacy/strict Scrub fallback: carries zero records.
         if artifact["records"]:
             raise ReconciliationRequired("scrub_note_cannot_carry_records")
@@ -730,19 +824,29 @@ async def publish_records(service, item, result, artifact, source_type, *, scree
         parts = [dict(position=0, body=result.text, at=None, messages=[])]
         finish_parts(item, parts, f"Scrub-approved note about a {item['kind']}, written by a model; "
                                   f"not a transcript and not {owner.owner_name()}'s words", False)
+        proj_kw = {"expected_pairs": active_expected} if active_expected is not None else {}
         return await records.project(service, GROUP, item, artifact, parts, blocks, episode_metadata,
                                      persist_episode_metadata, source_type,
-                                     digest(item["raw"] + "\n" + item["context"]))
+                                     digest(item["raw"] + "\n" + item["context"]), **proj_kw)
     if result.status != "clean":
         raise ReconciliationRequired("records_need_clean_source")
     blocks = item["dialogue"](item["raw"])
     if render(blocks) != result.text:
         raise ReconciliationRequired("projection_mismatch")
+    active_expected = expected_pairs if expected_pairs is not None else prepare_expected_pairs(
+        item,
+        artifact,
+        blocks,
+        identity_context=mode,
+        identity_model=identity_model,
+        source_manifest=source_manifest,
+    )
     parts = episode_parts(blocks, 0)
     finish_parts(item, parts, f"{item['kind']}: dialogue between {owner.owner_name()} and the assistant, verbatim after cleanup", True)
+    proj_kw = {"expected_pairs": active_expected} if active_expected is not None else {}
     return await records.project(service, GROUP, item, artifact, parts, blocks, episode_metadata,
                                  persist_episode_metadata, source_type,
-                                 digest(item["raw"] + "\n" + item["context"]))
+                                 digest(item["raw"] + "\n" + item["context"]), **proj_kw)
 
 
 def _parse_iso_dt(value):
@@ -1173,6 +1277,12 @@ async def main(argv: list[str]) -> int:
     ap.add_argument("--ref", action="append", help="exact approved source identity; repeat for a fixed batch")
     ap.add_argument("--records", action="append", type=Path,
                     help=owner.schema_text("accepted records artifact (contract wary-record); writes them instead of native extraction"))
+    ap.add_argument("--identity-context", choices=("legacy", "complete-conversation"), default="legacy",
+                    help="identity judgment context mode for --records projection (default: legacy)")
+    ap.add_argument("--identity-model", default=None,
+                    help="explicit identity model used to verify complete-conversation judgment bindings during --records projection")
+    ap.add_argument("--source-manifest", action="append", type=Path, default=None,
+                    help="owning source manifest/descriptor JSON path(s) for complete-conversation --records projection")
     ap.add_argument("--scrubbed-source", action="append", type=Path,
                     help="sanitized masked block metadata for scrubbed self-capture projection (carries zero raw confidential text)")
     ap.add_argument('--ledger', type=Path, help='durable reservation ledger for a standalone API record projection')
@@ -1190,6 +1300,8 @@ async def main(argv: list[str]) -> int:
     if not (args.records or args.relations or args.native):
         ap.error("say what to write: --records (accepted records), --relations (reviewed relations), or --native "
                  "(Graphiti's own extraction, only on purpose)")
+    if (args.identity_context != "legacy" or args.source_manifest or args.identity_model) and not args.records:
+        ap.error("--identity-context, --identity-model, and --source-manifest require --records")
     if not args.dry_run and not args.allow_load:
         ap.error("real ingestion requires --allow-load after retention/admission review")
     runtime_profile.configure(args.profile)
@@ -1250,12 +1362,37 @@ async def main(argv: list[str]) -> int:
         sdoc = json.loads(Path(spath).read_text(encoding="utf-8"))
         if sdoc.get("ref"):
             scrubbed_sources[sdoc["ref"]] = Path(spath)
+    source_manifests = {}
+    if args.source_manifest:
+        from wary.graph import resolve_pending as _resolve_pending
+        source_manifests = _resolve_pending.load_source_manifests(args.source_manifest)
     counts = Counter()
     service = None
     attempted = 0
     seen_refs = set()
+
+    def _iter_items():
+        if artifacts and source_manifests:
+            from wary.graph import resolve_pending as _resolve_pending
+            for ref in args.ref:
+                entry = source_manifests.get(ref)
+                if entry is None:
+                    yield dict(ref=ref, kind="source manifest", source_error=f"{ref} missing from supplied --source-manifest")
+                    continue
+                pin = artifacts[ref].get("source_pin") or {}
+                try:
+                    snap_path, sel = _resolve_pending.verify_owning_manifest(ref, artifacts[ref], pin, entry)
+                except RuntimeError as exc:
+                    yield dict(ref=ref, kind="source manifest", source_error=str(exc))
+                    continue
+                with _resolve_pending._scoped_source_env(snapshot_path=snap_path, source_selection=sel):
+                    ref_items = list(sources([ref]))
+                yield from ref_items
+        else:
+            yield from sources(args.ref or None)
+
     try:
-        for item in sources(args.ref or None):
+        for item in _iter_items():
             if args.ref and item["ref"] not in args.ref:
                 continue
             if item.get('source_excluded'):
@@ -1341,7 +1478,22 @@ async def main(argv: list[str]) -> int:
                 if artifacts:
                     from wary.extract.ingest import group_lock
                     with group_lock(GROUP, inherited=os.environ.get('WARY_INGEST_LOCK_TOKEN')):
-                        written = await publish_records(service, item, result, artifacts[item["ref"]], EpisodeType.message)
+                        if args.identity_context == "legacy" and not args.identity_model and not source_manifests:
+                            written = await publish_records(
+                                service, item, result, artifacts[item["ref"]], EpisodeType.message
+                            )
+                        else:
+                            written = await publish_records(
+                                service,
+                                item,
+                                result,
+                                artifacts[item["ref"]],
+                                EpisodeType.message,
+                                screen_list=screen_list,
+                                identity_context=args.identity_context,
+                                identity_model=args.identity_model,
+                                source_manifest=source_manifests.get(item["ref"]),
+                            )
                     print(json.dumps({"status": "records_committed", **written}))
                 else:
                     await publish(service, item, result, previous,

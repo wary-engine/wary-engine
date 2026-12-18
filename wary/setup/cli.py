@@ -31,6 +31,7 @@ from wary.setup.platform import (
     recommend_routes,
     register_bin_on_user_path,
     resolve_client,
+    shared_agents_skill_root,
     sync_durable_kit,
 )
 
@@ -619,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             by_client[client_name] = {k: str(v) for k, v in installed.items()}
         summary["durable_skills_dir"] = str(state_root / "kit/skills")
+        summary["shared_skills_dir"] = str(shared_agents_skill_root())
         if len(targets) == 1:
             summary["skills_installed"] = by_client[targets[0]]
             summary["client"] = targets[0]

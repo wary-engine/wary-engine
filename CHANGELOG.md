@@ -4,6 +4,12 @@ All notable public changes to **Wary Engine** are recorded here. Wary Engine fol
 
 Full release artifacts and per-file SHA-256 manifests (`PACKAGE-SHA256.json`) are published on [GitHub Releases](https://github.com/wary-engine/wary-engine/releases).
 
+## [v1.0.0-alpha.53] (`1.0.0a53`) - 2026-12-18
+
+- Standardized global skill installation on `~/.agents/skills/`: `wary setup --install-skills` now always creates and populates `~/.agents/skills/` (repairing broken links and cleaning unmodified retired skills) so Copilot, Cursor, and Gemini CLI resolve straight to `~/.agents/skills/` while Codex, Windsurf, Antigravity, and non-plugin Claude link their native directories alongside it. Enabling Claude Code's `wary@wary` plugin removes standalone duplicates from `~/.claude/skills/` only and never orphans Copilot or wipes a shared `~/.agents/skills/` root.
+- Added `shared_skills_dir` to `wary setup --install-skills --json` output and kept plain `wary setup --init` (without `--install-skills`) from touching `~/.agents/`.
+- Added opt-in, default-off `--identity-context {legacy,complete-conversation}` source-context wiring across identity qualification and batch/live ingestion (`legacy` remains the default behavior while qualification runs complete).
+
 ## [v1.0.0-alpha.52] (`1.0.0a52`) - 2026-12-18
 
 - Added Wave 1 multi-client connect and skill wiring (`cursor`, `gemini-cli` with `BeforeAgent` hook + `trust = true`, `windsurf`, and automated dual-file `copilot`) plus xAI/Grok BYOM template and `grok-web:` parity across intake, extraction, records, case studies, and floor spans.

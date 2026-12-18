@@ -1365,10 +1365,13 @@ def _project_combined(
     snapshot_path: Path | None = None,
     scrubbed_source_path: Path | None = None,
     source_selection: str | None = None,
+    identity_context: str = 'legacy',
+    source_manifest_path: Path | None = None,
 ) -> dict:
     """Invoke wary.graph.projector --records cleanly (CPU Nomic under local profile; API under api profile)."""
-    from wary.graph import records
+    from wary.graph import judge_identity, records
 
+    mode = judge_identity.validate_context_mode(identity_context)
     records.dev_group(group)
     env = dict(os.environ)  # inherit the destination already checked by cmd_commit
     env['WARY_STATE_ROOT'] = str(_state_root())
@@ -1395,6 +1398,10 @@ def _project_combined(
         '--ref', ref,
         '--records', str(combined_path),
     ]
+    if mode != judge_identity.LEGACY_CONTEXT:
+        cmd += ['--identity-context', mode]
+        if source_manifest_path is not None and Path(source_manifest_path).is_file():
+            cmd += ['--source-manifest', str(source_manifest_path)]
     if scrubbed_source_path is not None and scrubbed_source_path.is_file():
         cmd += ['--scrubbed-source', str(scrubbed_source_path)]
     if profile != 'local' and env.get('WARY_CONCURRENT_BUDGET') != '1':
@@ -1647,6 +1654,11 @@ def _commit_prepared(args, run_dir, manifest, group, profile, target_id) -> int:
                 },
                 'retry_commit_command': (
                     f'wary ingest-live commit --run "{run_dir}" --group "{group}" --profile {profile}'
+                    + (
+                        f' --identity-context {args.identity_context}'
+                        if getattr(args, 'identity_context', 'legacy') != 'legacy'
+                        else ''
+                    )
                 ),
             }
             print(json.dumps(pending_out, ensure_ascii=False, indent=2))
@@ -1672,6 +1684,8 @@ def _commit_prepared(args, run_dir, manifest, group, profile, target_id) -> int:
             snapshot_path=snapshot_path,
             scrubbed_source_path=scrubbed_source_path,
             source_selection=manifest.get('source_selection'),
+            identity_context=getattr(args, 'identity_context', 'legacy'),
+            source_manifest_path=run_dir / 'live-manifest.json',
         )
 
     result = {
@@ -1932,6 +1946,8 @@ def build_parser() -> argparse.ArgumentParser:
     com_p.add_argument('--auto-scrub-review', action='store_true', help='Run Stage-4 post-check automatically using configured Scrub model endpoint')
     com_p.add_argument('--deterministic-scrub-only', action='store_true', help='Run deterministic Stage-4 post-check and generic note synthesis with no LLM call')
     com_p.add_argument('--send-cloud', action='store_true', help='Authorize configured cloud Scrub model for Stage-4 review under API profile')
+    com_p.add_argument('--identity-context', choices=('legacy', 'complete-conversation'), default='legacy',
+                       help='Identity judgment context mode forwarded to projector --records (default: legacy)')
 
     batch_p = sub.add_parser('verify-unchanged', help='Verify a batch of unchanged candidate refs in one process against Neo4j')
     batch_p.add_argument('--refs-file', required=True, help='UTF-8 file containing one source ref per line')
