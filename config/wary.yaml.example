@@ -1,7 +1,7 @@
 # Wary Engine configuration template.
 # Recommended realistic default: Local GPU / loopback inference + local Nomic
 # embeddings (not a hard requirement, but strongly recommended — see docs/BENCHMARKS.md).
-# Cloud-Only (OpenAI) and BYOM (OpenRouter, LiteLLM, Ollama, vLLM, LM Studio)
+# Cloud-Only (OpenAI) and BYOM (xAI/Grok, OpenRouter, LiteLLM, Ollama, vLLM, LM Studio)
 # are configured directly below with zero code changes.
 #
 # Load order: WARY_CONFIG -> config/wary.yaml ->
@@ -121,6 +121,24 @@ llm:
     #     your/gateway-model-id:
     #       input: YOUR_INPUT_RATE
     #       output: YOUR_OUTPUT_RATE
+    # Example xAI / Grok BYOM provider. Set llm.provider: xai and supply XAI_API_KEY.
+    # Model IDs and USD/1M token rates below are illustrative examples; verify current IDs and pricing at docs.x.ai / docs.grok.com.
+    # xai:
+    #   api_url: https://api.x.ai/v1
+    #   api_key_env: XAI_API_KEY
+    #   protocol: chat_completions
+    #   service_tier: standard
+    #   model: grok-4.7
+    #   small_model: grok-4.3
+    #   rates:
+    #     grok-4.7:
+    #       input: 2.00
+    #       cached: 0.50
+    #       output: 6.00
+    #     grok-4.3:
+    #       input: 1.25
+    #       cached: 0.20
+    #       output: 2.50
 embedder:
   # Recommended default: local Nomic embeddings (768 dims). Use a separate empty
   # Neo4j database if you switch between local (768), ONNX (768), and API (1536) embeddings.

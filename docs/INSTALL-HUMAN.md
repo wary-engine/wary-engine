@@ -1,6 +1,6 @@
 # Install Wary Engine
 
-This guide covers installing Wary Engine on Windows, macOS, or Linux from PyPI (`wary-engine[local]==1.0.0a51`) or the release ZIP (`dist/wary_engine-1.0.0a51-py3-none-any.whl`). Start with the offline example (`wary example` or `python example/run.py`), then set up one approved conversation, a disposable local graph, and a question the next chat should be able to answer. Use the same database, group and registry throughout. [Versions and prereleases](VERSIONING.md)
+This guide covers installing Wary Engine on Windows, macOS, or Linux from PyPI (`wary-engine[local]==1.0.0a52`) or the release ZIP (`dist/wary_engine-1.0.0a52-py3-none-any.whl`). Start with the offline example (`wary example` or `python example/run.py`), then set up one approved conversation, a disposable local graph, and a question the next chat should be able to answer. Use the same database, group and registry throughout. [Versions and prereleases](VERSIONING.md)
 
 ## 1. Requirements and choices
 
@@ -12,19 +12,19 @@ Install the prebuilt wheel from PyPI (or from `dist/` inside the extracted relea
 
 ```powershell
 py -3 -m venv "$env:LOCALAPPDATA\Wary\.venv"
-& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a51"
-# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a51-py3-none-any.whl[local]"
+& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a52"
+# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a52-py3-none-any.whl[local]"
 & "$env:LOCALAPPDATA\Wary\.venv\Scripts\wary.exe" setup --init --install-skills
 ```
 
 ```sh
 python3 -m venv "$HOME/.local/share/wary/.venv"   # macOS: "$HOME/Library/Application Support/Wary/.venv"
-"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a51"
-# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a51-py3-none-any.whl[local]"
+"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a52"
+# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a52-py3-none-any.whl[local]"
 "$HOME/.local/share/wary/.venv/bin/wary" setup --init --install-skills
 ```
 
-When `WARY_STATE_ROOT` is unset, an installed wheel automatically defaults its home to `<WARY_ROOT>` from any working directory, installs a `wary` CLI shim on your user `PATH` by default (`--no-path` to opt out), copies durable kit assets (`skills/`, `docs/`, `example/`, `tools/chat-export/`, `screen/`, `README.md`, `AGENTS.md`, `Wary-Quick-Reference.pdf`, `Wary-Security-Guide.pdf`, `LICENSE`, `NOTICE`, `config/wary.yaml.example`) into `<WARY_ROOT>/kit/`, and creates a comments-only `data/screen.txt` template (fail-closed until you add local rules or confirm no confidential rules via `wary setup --screen`). For Codex, Antigravity, Copilot, or Claude Code without the `wary@wary` plugin, `--install-skills` links the seven global skills to `<WARY_ROOT>/kit/skills/`. When Claude Code has the `wary@wary` plugin enabled (installed by `wary connect`), Claude Code loads the skills through the plugin instead and Wary removes managed standalone duplicates from `~/.claude/skills/` automatically. Omit `[local]` only if you do not want local ONNX embeddings or MiniLM reranking. Run `wary --version` and `wary preflight --status` to confirm a clean slate.
+When `WARY_STATE_ROOT` is unset, an installed wheel automatically defaults its home to `<WARY_ROOT>` from any working directory, installs a `wary` CLI shim on your user `PATH` by default (`--no-path` to opt out), copies durable kit assets (`skills/`, `docs/`, `example/`, `tools/chat-export/`, `screen/`, `README.md`, `AGENTS.md`, `Wary-Quick-Reference.pdf`, `Wary-Security-Guide.pdf`, `LICENSE`, `NOTICE`, `config/wary.yaml.example`) into `<WARY_ROOT>/kit/`, and creates a comments-only `data/screen.txt` template (fail-closed until you add local rules or confirm no confidential rules via `wary setup --screen`). For Codex, Antigravity, Copilot, Cursor, Gemini CLI, Windsurf, or Claude Code without the `wary@wary` plugin, `--install-skills` links the seven global skills to `<WARY_ROOT>/kit/skills/`. When Claude Code has the `wary@wary` plugin enabled (installed by `wary connect`), Claude Code loads the skills through the plugin instead and Wary removes managed standalone duplicates from `~/.claude/skills/` automatically. Omit `[local]` only if you do not want local ONNX embeddings or MiniLM reranking. Run `wary --version` and `wary preflight --status` to confirm a clean slate.
 
 **From a contributor Git checkout (without `dist/`):** during alpha, end users should install the prebuilt wheel from PyPI or the release ZIP (a bare GitHub source clone does not stage the 7 bundled root kit docs/PDFs under `wary/_kit/`). Contributors working in a full source checkout can run `python -m pip install -e ".[local]"` inside `.venv` and pass `--kit-root` or copy `config/wary.yaml.example` and `.env.example` manually if managing a custom state root via `WARY_STATE_ROOT`. Print the bundled template path anytime with:
 
@@ -79,7 +79,7 @@ For an affected Codex launch, retry with a temporary socket-directory override (
 - `codex`: Native Codex rollout JSONL (`--ref codex:<relative-log-path>` required if copied outside `~/.codex/sessions`)
 - `claude-code`: Native Claude Code transcript `<session-uuid>.jsonl`
 - `antigravity`: Native Antigravity `transcript_full.jsonl` (refuses subagents and headless extractors; pass `--ref antigravity:<uuid>` if no UUID appears in path)
-- `chat-export`: Normalized flat JSON produced by [tools/chat-export/README.md](../tools/chat-export/README.md) (`chatgpt-native:<id>`, `claude-web:<id>`, `gemini-web:<id>`, or `muse-web:<id>`)
+- `chat-export`: Normalized flat JSON (`chatgpt-native:<id>`, `claude-web:<id>`, `gemini-web:<id>`, `muse-web:<id>`, or `grok-web:<id>`). The bundled browser bridge in [tools/chat-export/README.md](../tools/chat-export/README.md) automates ChatGPT, Claude, Gemini, and Muse; `grok-web:<id>` is accepted for Grok flat JSON exports matching the shared schema.
 - `chatgpt-export`: Official OpenAI `Settings -> Data Controls` `conversations.json` (single conversation or multi-chat with `--conversation-id <id>`, ref `chatgpt-export:<id>`)
 - `claude-export`: Official Anthropic `Settings -> Export Data` `conversations.json` (single conversation or multi-chat with `--conversation-id <uuid>`, ref `claude-export:<uuid>`)
 - `gemini-cli`: Gemini CLI `~/.gemini/tmp/*/chats/session-*.json` (ref `gemini-cli:<session-id>`)
@@ -107,11 +107,11 @@ wary ingest --profile api --provider openai --run data/runs/walkthrough --group 
 
 Inspect the resolved destinations for extraction, identity, embedding and ranking. The dry-run estimate covers only part of the work. Paid recall has its own request path. To limit spending after ingest, configure the reader and hook budget before launching the client. [Budget settings](OPERATOR.md#share-an-api-budget-with-the-reader)
 
-For a custom hosted endpoint, configure its HTTPS URL, model names, dimensions, rates and endpoint-specific `api_key_env` in the provider blocks. Use a fresh database and registry when changing embedding spaces. [Configuration example](../config/wary.yaml.example)
+For a custom hosted endpoint (such as xAI / Grok at `https://api.x.ai/v1` with `XAI_API_KEY`, or OpenRouter / LiteLLM), configure its HTTPS URL, model names, dimensions, rates and endpoint-specific `api_key_env` in the provider blocks. Use a fresh database and registry when changing embedding spaces. [Configuration example](../config/wary.yaml.example)
 
 ### Configure local inference
 
-Install the local extra (`pip install "wary-engine[local]==1.0.0a51"` or `pip install "dist/wary_engine-1.0.0a51-py3-none-any.whl[local]"`) and keep the two provider choices at `local`.
+Install the local extra (`pip install "wary-engine[local]==1.0.0a52"` or `pip install "dist/wary_engine-1.0.0a52-py3-none-any.whl[local]"`) and keep the two provider choices at `local`.
 - **With a suitable GPU (recommended):** start a loopback OpenAI-compatible chat runtime (`llama-server`, Ollama, or LM Studio, for example on port `18082`) and set `WARY_LOCAL_LLM_URL`, `WARY_LOCAL_LLM_MODEL`, and (when your launcher sets `--api-key`) `WARY_LOCAL_LLM_API_KEY` (Wary sends `local-loopback` by default). Pair it either with a loopback `llama-server` Nomic embedding server on `18081` (`768` dims + `POST /tokenize`) plus MiniLM ONNX, or run `wary setup --download-cpu-onnx` to use in-process CPU ONNX Nomic embeddings alongside your GPU chat model without running a second embedding daemon.
 - **Without a suitable GPU (CPU ONNX fallback):** run `wary setup --download-cpu-onnx` to download `nomic-embed-text-v1.5` (`model_quantized.onnx` + `tokenizer.json`) and `ms-marco-MiniLM-L6-v2` into `<state>/models/` and enable `embedder.local.backend: onnx` (`WARY_LOCAL_EMBEDDING_BACKEND=onnx`, `WARY_EMBEDDER_DIR`), eliminating the need for `llama-server` on CPU laptops.
 - **Initialize a fresh empty local database before starting `wary serve`:** once your local embedding backend (`onnx` or `:18081`) is configured, run `wary database init-embeddings` on a verified-empty database to build Graphiti indexes and write `embedding-profile.json` (refuses populated unregistered or incompatible databases; do not run this on an `--profile api` OpenAI database).
@@ -216,8 +216,11 @@ For a direct A/B comparison, ask the same question in two fresh chats with the s
 ### Other clients
 
 - **Claude Code:** Run `wary connect --client claude --register-hook` in your local terminal (or approve that command by name when Claude Code's auto-mode classifier prompts because it updates `~/.claude/settings.json`). `wary connect` stages the native `wary@wary` plugin, adds both `mcp__wary__*` and `mcp__plugin_wary_wary__*` read-only trust rules by default (`--no-trust-mcp` to opt out), and enables turn-time recall on fresh installs.
-- **GitHub Copilot Chat in local VS Code:** Use [MCP: Add Server](https://code.visualstudio.com/docs/agent-customization/mcp-servers#add-a-server-by-url-or-command) to add the HTTP endpoint `http://127.0.0.1:18090/mcp/`. Take the explicit `get_status`, `search_claims`, and `get_source_episodes` path above. This release has no Copilot prompt-hook adapter.
-- **Antigravity:** Add `http://127.0.0.1:18090/mcp/` under `mcpServers.wary` in your Antigravity `mcp_config.json`, and register `SessionStart` and `PreInvocation` command hooks in `hooks.json` running `"<path-to-venv-python>" -m wary hook antigravity` (timeout `120`).
+- **Gemini CLI:** Run `wary connect --client gemini-cli --register-hook` to write `mcpServers.wary` (`httpUrl` + `trust: true` unless `--no-trust-mcp` is passed) and the `BeforeAgent` turn-time recall hook (`wary hook gemini-cli`) into `~/.gemini/settings.json`, and run `wary setup --install-skills --client gemini-cli` to link global skills into `~/.gemini/skills/`.
+- **Cursor:** Run `wary connect --client cursor` to register `mcpServers.wary` in `~/.cursor/mcp.json`, and `wary setup --install-skills --client cursor` to link global skills into `~/.cursor/skills/`. Cursor uses Wary MCP tools and skills (no Wary prompt-hook adapter).
+- **Windsurf:** Run `wary connect --client windsurf` to register `mcpServers.wary` (`serverUrl`) in `~/.codeium/windsurf/mcp_config.json`, and `wary setup --install-skills --client windsurf` to link global skills into `~/.codeium/windsurf/skills/`. Windsurf uses Wary MCP tools and skills (no Wary prompt-hook adapter).
+- **GitHub Copilot Chat in local VS Code:** Run `wary connect --client copilot` to write `servers.wary` into VS Code User `mcp.json` and `mcpServers.wary` into `~/.copilot/mcp-config.json`, then confirm server trust when VS Code prompts and use the `get_status`, `search_claims`, and `get_source_episodes` MCP tools plus global skills (`~/.copilot/skills/`). No Wary prompt-hook adapter is registered for Copilot.
+- **Antigravity:** Add `http://127.0.0.1:18090/mcp/` under `mcpServers.wary` in your Antigravity `mcp_config.json` (or run `wary connect --client antigravity`), and register `SessionStart` and `PreInvocation` command hooks in `hooks.json` running `"<path-to-venv-python>" -m wary hook antigravity` (timeout `120`).
 
 ## 8. Upgrading Wary in place
 
@@ -225,7 +228,7 @@ On Windows, stop any running `wary serve` process (including one launched by `wa
 
 1. Stop `wary serve` (and pause `Wary Services` autostart if enabled).
 2. **If upgrading from `alpha.47` or earlier (`wary` -> `wary-engine` migration):** uninstall the legacy `wary` distribution inside `<WARY_ROOT>/.venv` *before* installing `wary-engine` so only one distribution owns `wary/` (`python -m pip uninstall -y wary`). If both were accidentally installed, run `python -m pip uninstall -y wary wary-engine` first. Your private `<WARY_ROOT>/data/` state (including `data/screen.txt`) stays untouched.
-3. Install the new wheel inside your `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a51"` (or `"dist/wary_engine-1.0.0a51-py3-none-any.whl[local]"` from a release ZIP) and verify `wary --version` prints `wary 1.0.0a51`. If an earlier interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a51"`.
+3. Install the new wheel inside your `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a52"` (or `"dist/wary_engine-1.0.0a52-py3-none-any.whl[local]"` from a release ZIP) and verify `wary --version` prints `wary 1.0.0a52`. If an earlier interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a52"`.
 4. Run `wary setup --install-skills` and `wary connect --register-hook` to refresh global skills, clean up unmodified retired skill names, and update Claude Code's plugin cache.
 5. Restart `wary serve` (and re-enable `wary database autostart` if used).
 

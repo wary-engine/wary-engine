@@ -28,6 +28,7 @@ from wary.setup.platform import (
     default_state_root,
     discover_neo4j,
     install_cli_shim,
+    is_dev_runtime_root,
     is_real_console_stdin,
     register_darwin_launch_agent,
     register_windows_user_task,
@@ -101,7 +102,11 @@ def resolve_neo4j_home(state_root: Path, explicit: Path | None = None) -> Path |
     return Path(rec) if rec else None
 
 
-def _upsert_env_values(env_path: Path, updates: dict[str, str]) -> None:
+def _upsert_env_values(env_path: Path, updates: dict[str, str], *, state_root: Path | None = None) -> None:
+    if _env_file_is_dev_runtime(env_path, state_root=state_root):
+        raise ValueError(f"Refused: {env_path} belongs to a developer multi-plane installation or user-level roaming env.")
+    if state_root is not None and _env_file_belongs_to_other_state(env_path, state_root):
+        raise ValueError(f"Refused: {env_path} belongs to another Wary installation outside {state_root}.")
     existing = env_path.read_text(encoding="utf-8-sig") if env_path.is_file() else ""
     lines = existing.splitlines()
     remaining = dict(updates)
@@ -160,10 +165,124 @@ def _read_dotenv_value(env_path: Path, key: str) -> str | None:
     return found
 
 
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path.expanduser().resolve().relative_to(root.expanduser().resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_user_roaming_env(env_path: Path) -> bool:
+    """Return True when env_path targets a user-level roaming `wary.env` file."""
+    try:
+        resolved = env_path.expanduser().resolve()
+    except OSError:
+        resolved = env_path
+    for candidate in owner._user_env_paths():
+        try:
+            if resolved == candidate.expanduser().resolve():
+                return True
+        except OSError:
+            if resolved == candidate:
+                return True
+    if os.name == "nt":
+        try:
+            home_roaming = Path.home().joinpath("AppData", "Roaming", "wary", "wary.env").resolve()
+            if resolved == home_roaming:
+                return True
+        except (OSError, RuntimeError):
+            pass
+    return False
+
+
+def _env_path_inside_dev_runtime(env_path: Path) -> bool:
+    """Return True when env_path sits inside a developer multi-plane runtime directory tree."""
+    try:
+        return is_dev_runtime_root(env_path.expanduser().resolve().parent)
+    except OSError:
+        return False
+
+
+def _process_state_root_is_dev_runtime() -> bool:
+    raw = owner.env("STATE_ROOT")
+    if not raw:
+        return False
+    try:
+        return is_dev_runtime_root(Path(raw))
+    except OSError:
+        return False
+
+
+def _declared_state_root(env_path: Path) -> Path | None:
+    declared = _read_dotenv_value(env_path, "WARY_STATE_ROOT")
+    if not declared:
+        return None
+    try:
+        return Path(declared).expanduser().resolve()
+    except OSError:
+        return None
+
+
+def _env_file_is_dev_runtime(env_path: Path, *, state_root: Path | None = None) -> bool:
+    """Return True when env_path is a user-level roaming wary.env, sits in or targets a dev runtime,
+    or is written without matching non-dev state ownership while process WARY_STATE_ROOT points to a dev runtime."""
+    if _is_user_roaming_env(env_path) or _env_path_inside_dev_runtime(env_path):
+        return True
+    try:
+        exists = env_path.is_file()
+    except OSError:
+        return state_root is None or not _path_is_within(env_path, state_root)
+    declared = _declared_state_root(env_path) if exists else None
+    if declared is not None and is_dev_runtime_root(declared):
+        return True
+    if _process_state_root_is_dev_runtime():
+        if state_root is not None:
+            resolved_state = state_root.expanduser().resolve()
+            if is_dev_runtime_root(resolved_state):
+                return True
+            if _path_is_within(env_path, resolved_state):
+                return False
+            if declared is not None and declared == resolved_state:
+                return False
+            return True
+        if declared is None:
+            return True
+        explicit_env = owner.env("ENV_FILE")
+        if explicit_env:
+            try:
+                if env_path.expanduser().resolve() == Path(explicit_env).expanduser().resolve():
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _env_file_belongs_to_other_state(env_path: Path, state_root: Path) -> bool:
+    """Return True unless env_path lives inside state_root or explicitly declares WARY_STATE_ROOT resolving to it."""
+    resolved_state = state_root.expanduser().resolve()
+    if _is_user_roaming_env(env_path) or _env_path_inside_dev_runtime(env_path):
+        return True
+    in_state = _path_is_within(env_path, resolved_state)
+    try:
+        exists = env_path.is_file()
+    except OSError:
+        # An unreadable/ACL-locked WARY_ENV_FILE outside state_root belongs to another installation.
+        return not in_state
+    declared = _declared_state_root(env_path) if exists else None
+    if declared is not None:
+        return is_dev_runtime_root(declared) or declared != resolved_state
+    return not in_state
+
+
 def _target_env_file(state_root: Path) -> Path:
-    """Resolve the dotenv target file, honoring explicit WARY_ENV_FILE over `<state_root>/.env`."""
+    """Resolve the dotenv target file, honoring explicit WARY_ENV_FILE unless it belongs to another state root."""
     explicit_env = owner.env("ENV_FILE")
-    return Path(explicit_env).expanduser() if explicit_env else (state_root / ".env")
+    if explicit_env:
+        candidate = Path(explicit_env).expanduser()
+        if not _env_file_belongs_to_other_state(candidate, state_root):
+            return candidate
+    return state_root / ".env"
 
 
 def _resolve_neo4j_password(state_root: Path) -> str | None:
@@ -182,7 +301,7 @@ def _store_or_fallback_password(state_root: Path, password: str) -> str:
         owner.store_secret("NEO4J_PASSWORD", password)
         return "os_credential_vault"
     except (RuntimeError, OSError):
-        _upsert_env_values(_target_env_file(state_root), {"NEO4J_PASSWORD": password})
+        _upsert_env_values(_target_env_file(state_root), {"NEO4J_PASSWORD": password}, state_root=state_root)
         return "dotenv_fallback"
 
 
@@ -344,6 +463,7 @@ def _init_database_internal(
                 "WARY_LOCAL_NEO4J_URI": uri,
                 "WARY_LOCAL_NEO4J_DATABASE": "neo4j",
             },
+            state_root=resolved_state,
         )
     return (
         {
@@ -679,18 +799,44 @@ def init_local_embeddings(state_root: Path, *, config_path: Path | None = None) 
         if not no_dotenv:
             from dotenv import dotenv_values
 
-            target_env = Path(env_file_override).expanduser() if env_file_override else (resolved_state / ".env")
-            if resolved_state != prev_root.resolve() and not env_file_override:
-                prev_env_path = prev_root.resolve() / ".env"
-                prev_loaded = dotenv_values(prev_env_path) if prev_env_path.is_file() else {}
-                for key, prev_val in prev_loaded.items():
-                    if key and prev_val is not None and os.environ.get(key) == prev_val:
+            def _pop_loaded_from(path: Path) -> None:
+                try:
+                    if not path.is_file():
+                        return
+                    loaded = dotenv_values(path)
+                except OSError:
+                    return
+                for key, prev_val in loaded.items():
+                    if key and key != "WARY_STATE_ROOT" and prev_val is not None and os.environ.get(key) == prev_val:
                         os.environ.pop(key, None)
+
+            target_env = _target_env_file(resolved_state)
+            override_path = Path(env_file_override).expanduser() if env_file_override else None
+            try:
+                using_override = bool(
+                    override_path is not None
+                    and override_path.resolve() == target_env.resolve()
+                )
+            except OSError:
+                using_override = bool(override_path is not None and override_path == target_env)
+
+            if not using_override:
+                if override_path is not None:
+                    _pop_loaded_from(override_path)
+                    os.environ.pop("WARY_ENV_FILE", None)
+                if resolved_state != prev_root.resolve():
+                    _pop_loaded_from(prev_root.resolve() / ".env")
+                for user_env in owner._user_env_paths():
+                    _pop_loaded_from(user_env)
+
             if target_env.is_file():
                 os.environ["WARY_ENV_FILE"] = str(target_env)
                 for k, v in dotenv_values(target_env).items():
-                    if k and v is not None:
+                    if k and k != "WARY_STATE_ROOT" and v is not None:
                         os.environ.setdefault(k, v)
+            elif not using_override:
+                os.environ.pop("WARY_ENV_FILE", None)
+                os.environ["WARY_NO_DOTENV"] = "1"
         password = _resolve_neo4j_password(resolved_state)
         owner._CONFIG_CACHE = None
         return asyncio.run(

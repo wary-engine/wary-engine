@@ -1712,6 +1712,7 @@ ASSISTANT_BY_SOURCE = {
     'gemini-cli': 'Gemini',
     'gemini-web': 'Gemini',
     'muse-web': 'Muse',
+    'grok-web': 'Grok',
     'wary-workbench': 'Wary Workbench',
 }
 _SOURCE_SURFACES = {
@@ -1725,6 +1726,7 @@ _SOURCE_SURFACES = {
     'gemini-cli': 'gemini-cli',
     'gemini-web': 'gemini-web',
     'muse-web': 'muse-web',
+    'grok-web': 'grok-web',
     'wary-workbench': 'workbench',
 }
 _UUID8_RE = re.compile(r'([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{8,12}', re.IGNORECASE)

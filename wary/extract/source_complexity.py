@@ -47,9 +47,9 @@ INCREMENT_CONTEXT_MESSAGES: int = 8     # matches wary/extract/increment.py:CONT
 INCREMENT_CONTEXT_CHARS: int = 40_000   # matches wary/extract/increment.py:CONTEXT_CHARS
 
 CODING_FAMILIES: frozenset[str] = frozenset({'codex', 'claude-code', 'antigravity', 'gemini-cli', 'wary-workbench'})
-WEB_CHAT_FAMILIES: frozenset[str] = frozenset({'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web'})
+WEB_CHAT_FAMILIES: frozenset[str] = frozenset({'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'grok-web'})
 SOURCE_FAMILIES: tuple[str, ...] = (
-    'codex', 'claude-code', 'antigravity', 'gemini-cli', 'wary-workbench', 'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'other',
+    'codex', 'claude-code', 'antigravity', 'gemini-cli', 'wary-workbench', 'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'grok-web', 'other',
 )
 DEFAULT_OWNER_ROLES: frozenset[str] = frozenset({'user', 'owner', 'human'})
 
@@ -69,7 +69,7 @@ _CLOSE_FENCE_RE = re.compile(r'^[ \t]*(`{3,})[ \t]*$')
 _INLINE_FENCE_RE = re.compile(r'`{3,}[^`\r\n]+`{3,}')
 _SPEAKER_LINE_RE = re.compile(r'^([A-Za-z][A-Za-z0-9 _.-]{0,40}):[ \t]+(.*)$', re.DOTALL)
 _ASSISTANT_SPEAKERS = frozenset({
-    'assistant', 'chatgpt', 'claude', 'codex', 'antigravity', 'gemini', 'muse', 'ai', 'model', 'bot',
+    'assistant', 'chatgpt', 'claude', 'codex', 'antigravity', 'gemini', 'muse', 'grok', 'ai', 'model', 'bot',
 })
 
 
@@ -259,6 +259,8 @@ def infer_source_family(ref: str = '', kind: str = '', source_family: str | None
             'gemini-web': 'gemini-web',
             'muse': 'muse-web',
             'muse-web': 'muse-web',
+            'grok': 'grok-web',
+            'grok-web': 'grok-web',
             'wary-workbench': 'wary-workbench',
             'wary_workbench': 'wary-workbench',
             'workbench': 'wary-workbench',
@@ -274,6 +276,7 @@ def infer_source_family(ref: str = '', kind: str = '', source_family: str | None
         'gemini-cli': 'gemini-cli',
         'gemini-web': 'gemini-web',
         'muse-web': 'muse-web',
+        'grok-web': 'grok-web',
         'wary-workbench': 'wary-workbench',
         'chatgpt-native': 'chatgpt-native',
         'chatgpt-export': 'chatgpt-native',
@@ -302,6 +305,8 @@ def infer_source_family(ref: str = '', kind: str = '', source_family: str | None
         return 'gemini-web'
     if 'muse' in lowered_kind:
         return 'muse-web'
+    if 'grok' in lowered_kind:
+        return 'grok-web'
     if 'chatgpt' in lowered_kind:
         return 'chatgpt-native'
     if 'claude' in lowered_kind:
@@ -717,6 +722,9 @@ def analyze_item(
         elif src == 'Muse':
             ref = ref or (f'muse-web:{cid}' if cid else '')
             kind = kind or 'Muse chat'
+        elif src == 'Grok':
+            ref = ref or (f'grok-web:{cid}' if cid else '')
+            kind = kind or 'Grok chat'
 
     messages: Sequence[Mapping[str, Any]]
     dialogue_fn = item.get('dialogue')

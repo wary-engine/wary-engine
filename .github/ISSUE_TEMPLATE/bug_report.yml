@@ -1,0 +1,75 @@
+name: Bug Report
+description: Report a bug, install friction, hook miss, or unexpected behavior in Wary Engine.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting an issue. Never paste API keys, passwords, raw confidential transcripts,
+        or private `screen.txt` rules into a public GitHub issue. For security vulnerabilities, use
+        [Private Vulnerability Reporting](https://github.com/wary-engine/wary-engine/security/advisories/new) instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: Wary Engine version
+      description: Output of `wary --version`
+      placeholder: "wary 1.0.0a52"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - WSL2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install Route
+      options:
+        - PyPI wheel (`pip install wary-engine[local]`)
+        - GitHub Release ZIP (`Wary-alphaNN.zip`)
+        - Agent install (`waryengine.com/install.md`)
+        - Source checkout
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: clients
+    attributes:
+      label: AI Client(s) Involved
+      options:
+        - label: Claude Code
+        - label: Codex
+        - label: Gemini CLI
+        - label: Cursor
+        - label: VS Code / Copilot
+        - label: Windsurf
+        - label: Antigravity
+        - label: Claude Desktop / MCP client
+        - label: CLI only (no client hook)
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened vs. what you expected
+      description: Include the exact command or step where things failed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: status_json
+    attributes:
+      label: Redacted diagnostics (optional)
+      description: Paste `wary setup --status --json` or stderr output after stripping any private paths or names.
+      render: text

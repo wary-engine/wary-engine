@@ -1,4 +1,4 @@
-"""Shared native message and metadata projection for flat ChatGPT, Claude, Gemini, and Muse exports."""
+"""Shared native message and metadata projection for flat ChatGPT, Claude, Gemini, Muse, and Grok exports."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -22,6 +22,7 @@ _CORE_PREFIX: dict[str, str] = {
     'Claude': 'claude-web:',
     'Gemini': 'gemini-web:',
     'Muse': 'muse-web:',
+    'Grok': 'grok-web:',
 }
 
 
@@ -42,7 +43,7 @@ def _source_prefixes() -> dict[str, str]:
     return merged
 
 
-SPEAKER = {'ChatGPT': 'ChatGPT', 'Claude': 'Claude', 'Gemini': 'Gemini', 'Muse': 'Muse'}
+SPEAKER = {'ChatGPT': 'ChatGPT', 'Claude': 'Claude', 'Gemini': 'Gemini', 'Muse': 'Muse', 'Grok': 'Grok'}
 # What a generated file or artifact keeps: where it was and what it was, not its content.
 GENERATED = ('kind', 'title', 'mime', 'path', 'file', 'url', 'status', 'error', 'draft_kind', 'action')
 

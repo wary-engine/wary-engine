@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wary-engine"
-version = "1.0.0a51"
+version = "1.0.0a52"
 description = "One local memory shared across Claude Code, Codex, Antigravity, and MCP so fresh chats inherit your past decisions and corrections, backed by exact quotes from your own transcripts."
 readme = "README.md"
 license = "Apache-2.0"
@@ -58,8 +58,10 @@ Homepage = "https://waryengine.com/"
 "Agent Install" = "https://waryengine.com/install.md"
 Repository = "https://github.com/wary-engine/wary-engine"
 Documentation = "https://github.com/wary-engine/wary-engine#readme"
+Changelog = "https://github.com/wary-engine/wary-engine/releases"
 Security = "https://waryengine.com/security/"
 Issues = "https://github.com/wary-engine/wary-engine/issues"
+Funding = "https://github.com/sponsors/m-mack"
 
 [project.scripts]
 wary = "wary.cli:main"
@@ -97,7 +99,7 @@ packages = [
 [tool.setuptools.package-data]
 "wary.extract" = ["benchmark_cases.json"]
 "wary.config" = ["wary.yaml.example"]
-"wary._kit" = ["README.md", "AGENTS.md", "Wary-Quick-Reference.pdf", "Wary-Security-Guide.pdf", "SECURITY.md", "LICENSE", "NOTICE"]
+"wary._kit" = ["README.md", "AGENTS.md", "Wary-Quick-Reference.pdf", "Wary-Security-Guide.pdf", "SECURITY.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "NOTICE"]
 "wary._kit.config" = ["wary.yaml.example"]
 "wary._kit.example" = ["*.md", "*.html", "*.json", "*.py"]
 "wary._kit.skills" = ["wary-*/SKILL.md"]

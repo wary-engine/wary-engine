@@ -4,9 +4,13 @@ include .agents/skills/wary-util-add-lens/SKILL.md
 include .agents/skills/wary-util-add-mcp-tool/SKILL.md
 include .env.example
 include .gitattributes
+include .github/ISSUE_TEMPLATE/bug_report.yml
+include .github/ISSUE_TEMPLATE/config.yml
 include .github/workflows/ci.yml
 include .gitignore
 include AGENTS.md
+include CHANGELOG.md
+include CONTRIBUTING.md
 include LICENSE
 include NOTICE
 include SECURITY.md

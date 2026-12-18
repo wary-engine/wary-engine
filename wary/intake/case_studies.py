@@ -33,7 +33,7 @@ FIELDS = {'contract', 'classifications', 'observation', 'evidence', 'reaction',
 FENCES = re.compile(r'^```([^\n]*)\n(.*?)^```\s*$', re.M | re.S)
 CODE_BLOCKS = re.compile(r'<CodeBlock(?:\s+language="([^"]*)")?\s*>\n?(.*?)\n?</CodeBlock>', re.S | re.I)
 FENCE_LABELS = {'', 'json', CONTRACT}
-ASSISTANT_SPEAKERS = {'assistant', 'codex', 'claude', 'chatgpt', 'antigravity', 'agent', 'gemini', 'muse'}
+ASSISTANT_SPEAKERS = {'assistant', 'codex', 'claude', 'chatgpt', 'antigravity', 'agent', 'gemini', 'muse', 'grok'}
 USER_REQUEST_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 
@@ -579,7 +579,7 @@ def admission_status(provider: str, subagent: bool = False, headless_extractor: 
     if provider == 'claude-code':
         return dict(admitted=True, category='claude-code-session',
                     rule='Configured local Claude Code session source')
-    if provider in ('chatgpt', 'claude', 'gemini', 'muse'):
+    if provider in ('chatgpt', 'claude', 'gemini', 'muse', 'grok'):
         return dict(admitted=True, category='chat-export',
                     rule='Exported chat archive')
     if provider == 'gemini-cli':
@@ -1036,8 +1036,8 @@ def discover_candidate_paths(
 
 def source_ref_for(path_str: str | None, provider: str, session_id: str | None) -> str | None:
     """Resolve the canonical Wary Engine `ref` (`codex:...`, `claude-code:...`, `antigravity:...`,
-    `chatgpt-native:...`, `claude-web:...`, `chatgpt-export:...`, `claude-export:...`, `gemini-cli:...`)
-    for a source path and session ID."""
+    `chatgpt-native:...`, `claude-web:...`, `gemini-web:...`, `muse-web:...`, `grok-web:...`,
+    `chatgpt-export:...`, `claude-export:...`, `gemini-cli:...`) for a source path and session ID."""
     if not session_id:
         return None
     if provider == 'claude-code':
@@ -1050,6 +1050,8 @@ def source_ref_for(path_str: str | None, provider: str, session_id: str | None) 
         return f'gemini-web:{session_id}'
     if provider == 'muse':
         return f'muse-web:{session_id}'
+    if provider == 'grok':
+        return f'grok-web:{session_id}'
     if provider == 'antigravity':
         return f'antigravity:{session_id}'
     if provider == 'codex' and path_str:

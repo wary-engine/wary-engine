@@ -3,13 +3,34 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+import importlib
 import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
 from pydantic import ValidationError
+
+
+def _load_httpx():
+    """Match the HTTP client library used by the installed openai package (`httpx` or `httpx2`)."""
+    try:
+        from openai import DefaultAsyncHttpxClient
+        for base in DefaultAsyncHttpxClient.__mro__:
+            root = base.__module__.split('.', 1)[0]
+            if root in ('httpx', 'httpx2'):
+                return importlib.import_module(root)
+    except Exception:
+        pass
+    try:
+        import httpx as mod
+        return mod
+    except ImportError:
+        import httpx2 as mod
+        return mod
+
+
+httpx = _load_httpx()
 
 if not __package__:
     import sys as _sys

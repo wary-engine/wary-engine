@@ -426,6 +426,63 @@ def _same_prompt(entry: dict, text: str, prompt: str) -> bool:
     return False
 
 
+def _gemini_message_text(content) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                txt = item.get('text')
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+        return '\n'.join(parts).strip()
+    return ''
+
+
+def _gemini_cli_json_messages(
+    path: Path,
+    *,
+    max_bytes: int,
+    telemetry: dict | None = None,
+) -> tuple[list[dict], int] | None:
+    """Return (messages, size) when path is a bounded Gemini CLI single-JSON session file, else None."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    if size > max_bytes:
+        try:
+            with path.open('rb') as stream:
+                head = stream.read(4096).lstrip()
+            if head.startswith(b'{') and b'"sessionId"' in head and telemetry is not None:
+                telemetry['gemini_json_oversize'] = True
+        except OSError:
+            pass
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    stripped = raw.lstrip()
+    if not stripped.startswith(b'{'):
+        return None
+    try:
+        doc = json.loads(stripped.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get('messages'), list):
+        return None
+    messages = doc['messages']
+    if 'sessionId' not in doc and not any(isinstance(m, dict) and m.get('type') in ('user', 'gemini') for m in messages):
+        return None
+    return messages, size
+
+
 def conversation_text(transcript: str | None, prompt: str, window: dict | None = None,
                       prompt_id: str | None = None) -> str:
     """Recent conversation for judged recall or a dependent follow-up: owner's and assistant's text, oldest first,
@@ -433,56 +490,80 @@ def conversation_text(transcript: str | None, prompt: str, window: dict | None =
     context_assembly = _load_module('context_assembly')
     if not transcript:
         return ''
-    try:
-        with Path(transcript).open('rb') as stream:
-            start = max(0, stream.seek(0, 2) - CONVERSATION_TAIL)
-            stream.seek(max(0, start - 1))
-            if start:
-                stream.readline()  # discard only bytes up to the first complete line in the tail
-            lines = stream.read().splitlines()
-    except OSError:
-        return ''
     owner_label = owner.owner_name()
     turns = []
     skipped_current = False
-    for line in lines:
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        text, who = None, None
-        if entry.get('type') == 'assistant' and not entry.get('isSidechain') and not entry.get('isMeta'):
-            content = (entry.get('message') or {}).get('content')
-            if isinstance(content, list):
-                content = '\n'.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
-            text, who = content, 'Assistant'
-        elif entry.get('type') == 'response_item':  # Codex: the assistant's messages
-            payload = entry.get('payload') or {}
-            if payload.get('type') == 'message' and payload.get('role') == 'assistant':
-                text, who = '\n'.join(b.get('text', '') for b in payload.get('content') or []), 'Assistant'
-        elif entry.get('type') == 'PLANNER_RESPONSE' and entry.get('source') == 'MODEL':  # Antigravity assistant
-            text, who = entry.get('content'), 'Assistant'
-        else:
-            if _is_current_entry(entry, prompt_id):
-                if not entry.get('isMeta') and not entry.get('isSidechain'):
-                    skipped_current = True
+    gemini_session = _gemini_cli_json_messages(Path(transcript), max_bytes=CONVERSATION_TAIL, telemetry=window)
+    if gemini_session is not None:
+        gemini_messages, _size = gemini_session
+        start = 0
+        for entry in gemini_messages:
+            if not isinstance(entry, dict):
                 continue
-            text, who = typed_text(entry), owner_label
-            # Older Claude exports sometimes lack origin on native reply annotations.
-            if (text is None and entry.get('type') == 'user' and not entry.get('isMeta')
-                    and not entry.get('isSidechain') and 'origin' not in entry):
-                message = entry.get('message') or {}
-                if isinstance(message, dict) and message.get('role') == 'user':
-                    content = message.get('content')
-                    if isinstance(content, list) and all(isinstance(b, dict) and b.get('type') == 'text' for b in content):
-                        content = '\n'.join(b.get('text', '') for b in content)
-                    annotation = annotation_task(without_reminders(content)) if isinstance(content, str) else None
-                    text = annotation['text'] if annotation else None
-        if isinstance(text, str):
-            cleaned = strip_injected_memory(without_reminders(text))
+            mtype = entry.get('type')
+            if mtype == 'user':
+                who = owner_label
+            elif mtype == 'gemini':
+                who = 'Assistant'
+            else:
+                continue
+            raw_text = _gemini_message_text(entry.get('content'))
+            if not raw_text:
+                continue
+            cleaned = strip_injected_memory(without_reminders(raw_text))
+            if who == owner_label and cleaned:
+                cleaned = annotation_text(PASTED.sub(r'\1', cleaned).strip()) or ''
             if cleaned:
                 stamp = entry.get('timestamp') or entry.get('created_at')
                 turns.append((who, cleaned, stamp if isinstance(stamp, str) and stamp.strip() else None, entry))
+    else:
+        try:
+            with Path(transcript).open('rb') as stream:
+                start = max(0, stream.seek(0, 2) - CONVERSATION_TAIL)
+                stream.seek(max(0, start - 1))
+                if start:
+                    stream.readline()  # discard only bytes up to the first complete line in the tail
+                lines = stream.read().splitlines()
+        except OSError:
+            return ''
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            text, who = None, None
+            if entry.get('type') == 'assistant' and not entry.get('isSidechain') and not entry.get('isMeta'):
+                content = (entry.get('message') or {}).get('content')
+                if isinstance(content, list):
+                    content = '\n'.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
+                text, who = content, 'Assistant'
+            elif entry.get('type') == 'response_item':  # Codex: the assistant's messages
+                payload = entry.get('payload') or {}
+                if payload.get('type') == 'message' and payload.get('role') == 'assistant':
+                    text, who = '\n'.join(b.get('text', '') for b in payload.get('content') or []), 'Assistant'
+            elif entry.get('type') == 'PLANNER_RESPONSE' and entry.get('source') == 'MODEL':  # Antigravity assistant
+                text, who = entry.get('content'), 'Assistant'
+            else:
+                if _is_current_entry(entry, prompt_id):
+                    if not entry.get('isMeta') and not entry.get('isSidechain'):
+                        skipped_current = True
+                    continue
+                text, who = typed_text(entry), owner_label
+                # Older Claude exports sometimes lack origin on native reply annotations.
+                if (text is None and entry.get('type') == 'user' and not entry.get('isMeta')
+                        and not entry.get('isSidechain') and 'origin' not in entry):
+                    message = entry.get('message') or {}
+                    if isinstance(message, dict) and message.get('role') == 'user':
+                        content = message.get('content')
+                        if isinstance(content, list) and all(isinstance(b, dict) and b.get('type') == 'text' for b in content):
+                            content = '\n'.join(b.get('text', '') for b in content)
+                        annotation = annotation_task(without_reminders(content)) if isinstance(content, str) else None
+                        text = annotation['text'] if annotation else None
+            if isinstance(text, str):
+                cleaned = strip_injected_memory(without_reminders(text))
+                if cleaned:
+                    stamp = entry.get('timestamp') or entry.get('created_at')
+                    turns.append((who, cleaned, stamp if isinstance(stamp, str) and stamp.strip() else None, entry))
     if not skipped_current:
         while turns and owner.is_owner_name(turns[-1][0]) and _same_prompt(turns[-1][3], turns[-1][1], prompt):
             turns.pop()  # the prompt being submitted is not its own context
@@ -525,6 +606,26 @@ def previous_prompt(transcript: str | None, prompt: str, prompt_id: str | None =
     if not transcript:
         return None, info
     path = Path(transcript)
+    gemini_session = _gemini_cli_json_messages(path, max_bytes=SCAN, telemetry=info)
+    if gemini_session is not None:
+        gemini_messages, size = gemini_session
+        info['size'] = size
+        info['read_bytes'] = size
+        for entry in reversed(gemini_messages):
+            if not isinstance(entry, dict) or entry.get('type') != 'user':
+                continue
+            raw_text = _gemini_message_text(entry.get('content'))
+            cleaned = strip_injected_memory(without_reminders(raw_text)) if raw_text else ''
+            text = annotation_text(PASTED.sub(r'\1', cleaned).strip()) if cleaned else None
+            if not text:
+                continue
+            if not info.get('passed_newest'):
+                info['passed_newest'] = True
+                if _same_prompt(entry, text, prompt):
+                    continue
+            info.update(previous_uuid=entry.get('id'), previous_timestamp=entry.get('timestamp') or entry.get('created_at'))
+            return text, info
+        return None, info
     try:
         size = path.stat().st_size
         info['size'] = size
@@ -1078,7 +1179,8 @@ def cli(argv: list[str] | None = None, prog: str = 'wary hook') -> int:
                 '  feedback SESSION TIMESTAMP helped|none-helped|no-memory    Rate a returned selection\n'
                 '  purge SESSION [--confirm]    Count or remove that session’s saved hook receipts\n'
                 '  antigravity   Run the Antigravity PreInvocation/SessionStart hook adapter\n'
-                '  codex         Run the Codex UserPromptSubmit hook adapter'
+                '  codex         Run the Codex UserPromptSubmit hook adapter\n'
+                '  gemini-cli    Run the Gemini CLI BeforeAgent hook adapter'
             )
             return 0
         control(args, prog=prog)

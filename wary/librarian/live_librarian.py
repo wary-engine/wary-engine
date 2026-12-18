@@ -13,7 +13,6 @@ import sys
 from typing import Annotated, Any, Callable, Literal
 from uuid import UUID
 
-import httpx
 from openai import APIConnectionError, AsyncOpenAI, DefaultAsyncHttpxClient
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -34,6 +33,7 @@ from wary.librarian.runtime_min import (
     CooperativeYieldRequested,
     LoggedChatTransport,
     format_tool_input_error,
+    httpx,
     inline_tool_schema,
     job_owner,
 )

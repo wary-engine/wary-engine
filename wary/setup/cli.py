@@ -491,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--connect", action="store_true", help="Register and trust loopback read-only MCP server in the selected client")
     parser.add_argument("--trust-mcp", action="store_true", help="Write read-only MCP auto-approval trust (enabled by default with --connect)")
     parser.add_argument("--no-trust-mcp", action="store_true", help="Skip writing read-only MCP auto-approval trust when connecting")
-    parser.add_argument("--register-hook", action="store_true", help="Also register UserPromptSubmit recall hook when connecting codex/claude")
+    parser.add_argument("--register-hook", action="store_true", help="Also register turn-time recall hook when connecting codex/claude/gemini-cli")
     parser.add_argument("--mcp-url", default=DEFAULT_MCP_URL, help=f"Loopback MCP URL (default: {DEFAULT_MCP_URL})")
     parser.add_argument("--json", action="store_true", help="Print structured JSON output")
     args = parser.parse_args(argv)

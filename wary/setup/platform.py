@@ -31,7 +31,7 @@ def _open_loopback(req: Request, *, timeout: float):
     opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
     return opener.open(req, timeout=timeout)
 
-SUPPORTED_CLIENTS = ("codex", "claude", "antigravity", "copilot")
+SUPPORTED_CLIENTS = ("codex", "claude", "antigravity", "copilot", "cursor", "gemini-cli", "windsurf")
 
 # Exact upstream ONNX artifacts for explicit opt-in CPU fallback when no suitable GPU exists.
 CPU_ONNX_MODELS: dict[str, dict[str, Any]] = {
@@ -553,8 +553,15 @@ def register_bin_on_user_path(
 
 
 def is_dev_runtime_root(root: Path) -> bool:
-    """Return True when root contains a developer multi-plane installation sentinel."""
-    return root.joinpath("runtime", "current", "private-runtime.json").is_file()
+    """Return True when root (or any ancestor, e.g. <dev_root>/data) is a developer multi-plane installation."""
+    resolved = root.expanduser().resolve()
+    for candidate in (resolved, *resolved.parents):
+        try:
+            if candidate.joinpath("runtime", "current", "private-runtime.json").is_file():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def assert_not_dev_runtime(root: Path) -> None:
@@ -1017,7 +1024,10 @@ def client_skill_root(client: str, *, home: Path | None = None, codex_home: Path
         "codex": Path(codex_home or (os.environ.get("CODEX_HOME") if home is None else None) or (user_home / ".codex")) / "skills",
         "claude": Path((os.environ.get("CLAUDE_CONFIG_DIR") if home is None else None) or (user_home / ".claude")) / "skills",
         "antigravity": (user_home / ".gemini/config/skills"),
-        "copilot": (user_home / ".copilot/skills"),
+        "copilot": Path((os.environ.get("COPILOT_HOME") if home is None else None) or (user_home / ".copilot")) / "skills",
+        "cursor": (user_home / ".cursor/skills"),
+        "gemini-cli": (user_home / ".gemini/skills"),
+        "windsurf": (user_home / ".codeium/windsurf/skills"),
     }
     if client not in roots:
         raise ValueError(f"Unsupported client {client!r}. Choose from: {', '.join(SUPPORTED_CLIENTS)}.")
@@ -1047,9 +1057,28 @@ def detect_clients(
     if agy_dir.is_dir() or (probe_host and (os.environ.get("ANTIGRAVITY_AGENT") or shutil.which("agy"))):
         detected.append("antigravity")
 
-    copilot_dir = user_home / ".copilot"
+    copilot_dir = Path((os.environ.get("COPILOT_HOME") if probe_host else None) or (user_home / ".copilot")).expanduser()
     if copilot_dir.is_dir():
         detected.append("copilot")
+
+    cursor_dir = user_home / ".cursor"
+    if cursor_dir.is_dir() or (probe_host and (shutil.which("cursor") or shutil.which("cursor.cmd") or shutil.which("cursor.exe"))):
+        detected.append("cursor")
+
+    # Never detect gemini-cli from a bare ~/.gemini directory alone, because Antigravity
+    # also stores state under ~/.gemini/antigravity and ~/.gemini/config.
+    gemini_settings = user_home / ".gemini/settings.json"
+    gemini_tmp = user_home / ".gemini/tmp"
+    if (
+        gemini_settings.is_file()
+        or gemini_tmp.is_dir()
+        or (probe_host and (shutil.which("gemini") or shutil.which("gemini.cmd") or shutil.which("gemini.exe")))
+    ):
+        detected.append("gemini-cli")
+
+    windsurf_dir = user_home / ".codeium/windsurf"
+    if windsurf_dir.is_dir() or (probe_host and (shutil.which("windsurf") or shutil.which("windsurf.cmd") or shutil.which("windsurf.exe"))):
+        detected.append("windsurf")
 
     return detected
 
@@ -1228,6 +1257,8 @@ DURABLE_KIT_FILES = (
     "Wary-Quick-Reference.pdf",
     "Wary-Security-Guide.pdf",
     "SECURITY.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
     "LICENSE",
     "NOTICE",
 )
@@ -1444,7 +1475,7 @@ def install_skills(
 
     root = client_skill_root(client, home=home, codex_home=codex_home)
     alternatives = [root]
-    if client in {"codex", "copilot"}:
+    if client in {"codex", "copilot", "cursor", "gemini-cli", "windsurf"}:
         alternatives.append((user_home / ".agents/skills").resolve())
     if client == "copilot":
         alternatives.append((user_home / ".claude/skills").resolve())

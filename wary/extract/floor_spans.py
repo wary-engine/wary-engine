@@ -17,7 +17,7 @@ _ATTACH_END_RE = re.compile(r'^\s*\[END ATTACHED MATERIAL\]\s*$')
 _HEADER_RE = re.compile(r'^(From|Sent|Date|To|Cc|Subject)\s*:\s*(.*)$', re.IGNORECASE)
 _SPEAKER_LABEL_RE = re.compile(r'^([A-Za-z][A-Za-z0-9 ._/\-]{0,38})\s*:\s+\S')
 _ASSISTANT_LABELS = frozenset({
-    'assistant', 'chatgpt', 'claude', 'codex', 'gemini', 'muse', 'antigravity', 'copilot', 'bot', 'ai',
+    'assistant', 'chatgpt', 'claude', 'codex', 'gemini', 'muse', 'grok', 'antigravity', 'copilot', 'bot', 'ai',
 })
 _BLOCKQUOTE_RE = re.compile(r'^\s*>')
 _DIVIDER_RE = re.compile(r'^\s*[-_=*]{3,}\s*$')

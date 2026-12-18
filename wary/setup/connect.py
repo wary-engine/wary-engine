@@ -118,7 +118,7 @@ def _parse_standard_wary_hook(command_text: str) -> tuple[str | None, tuple[str,
         sub = tuple(t.lower() for t in tail[1:])
     else:
         return None
-    if sub not in ((), ("codex",), ("antigravity",)):
+    if sub not in ((), ("codex",), ("antigravity",), ("gemini-cli",)):
         return None
     has_dir = ("/" in exe) or ("\\" in exe) or (len(exe) >= 2 and exe[1] == ":")
     if not has_dir:
@@ -266,6 +266,62 @@ def _merge_user_prompt_hook(document: dict[str, Any], entry: dict[str, Any]) -> 
         raise ValueError("Multiple copies of this Wary prompt hook exist. Keep one before continuing.")
     if not matches:
         groups.append({"hooks": [entry]})
+    return (not matches) or upgraded
+
+
+def _is_upgradeable_gemini_wary_hook(existing_hook: dict[str, Any], new_entry: dict[str, Any]) -> bool:
+    """Return True when existing_hook is a standard Wary Gemini CLI BeforeAgent hook from the same venv."""
+    allowed_keys = {"name", "type", "command", "timeout"}
+    if not set(existing_hook).issubset(allowed_keys):
+        return False
+    if existing_hook.get("type") != "command":
+        return False
+    if existing_hook.get("name") not in (None, "wary-memory"):
+        return False
+    if existing_hook.get("timeout") not in (None, 30000, 60000, 120000):
+        return False
+    existing_parsed = _parse_standard_wary_hook(str(existing_hook.get("command") or ""))
+    new_parsed = _parse_standard_wary_hook(str(new_entry.get("command") or ""))
+    if existing_parsed is None or new_parsed is None:
+        return False
+    existing_bin, existing_sub = existing_parsed
+    new_bin, new_sub = new_parsed
+    return new_bin is not None and existing_bin == new_bin and existing_sub == new_sub == ("gemini-cli",)
+
+
+def _merge_gemini_before_agent_hook(document: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Idempotently merge a Wary BeforeAgent hook into Gemini CLI settings.json (millisecond timeouts)."""
+    hooks = document.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("Expected a hooks object in Gemini CLI settings.json.")
+    groups = hooks.setdefault("BeforeAgent", [])
+    if not isinstance(groups, list):
+        raise ValueError("Expected a list of BeforeAgent hooks in Gemini CLI settings.json.")
+    matches = 0
+    upgraded = False
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+            raise ValueError("Inspect existing BeforeAgent hooks in Gemini CLI settings.json before registering Wary.")
+        matcher = group.get("matcher")
+        wildcard_matcher = matcher in (None, "", "*")
+        for idx, hook in enumerate(group["hooks"]):
+            if not isinstance(hook, dict):
+                continue
+            if hook == entry and wildcard_matcher:
+                matches += 1
+            elif wildcard_matcher and _is_upgradeable_gemini_wary_hook(hook, entry):
+                group["hooks"][idx] = dict(entry)
+                matches += 1
+                upgraded = True
+            elif (
+                "wary" in str(hook.get("command") or "").lower()
+                or str(hook.get("name") or "").strip().lower() == "wary-memory"
+            ):
+                raise ValueError("An existing Wary BeforeAgent hook differs. Inspect and reconcile it before retrying.")
+    if matches > 1:
+        raise ValueError("Multiple copies of this Wary BeforeAgent hook exist. Keep one before continuing.")
+    if not matches:
+        groups.append({"matcher": "*", "hooks": [dict(entry)]})
     return (not matches) or upgraded
 
 
@@ -780,6 +836,179 @@ def connect_antigravity(
     }
 
 
+def _vscode_user_mcp_path(user_home: Path, *, home: Path | None = None) -> Path:
+    if sys.platform == "win32":
+        appdata = Path((os.environ.get("APPDATA") if home is None else None) or (user_home / "AppData/Roaming"))
+        return (appdata / "Code/User/mcp.json").resolve()
+    if sys.platform == "darwin":
+        return (user_home / "Library/Application Support/Code/User/mcp.json").resolve()
+    return (user_home / ".config/Code/User/mcp.json").resolve()
+
+
+def connect_cursor(
+    url: str,
+    *,
+    home: Path | None = None,
+    trust_mcp: bool = True,
+    register_hook: bool = False,
+) -> dict[str, Any]:
+    """Configure Cursor loopback read-only MCP server in ~/.cursor/mcp.json."""
+    user_home = (home or Path.home()).expanduser()
+    cfg_path = (user_home / ".cursor/mcp.json").resolve()
+    doc = _load_json_dict(cfg_path)
+    servers = doc.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"Expected mcpServers object in {cfg_path}.")
+    servers["wary"] = {"url": url}
+    _atomic_write_text(cfg_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    return {
+        "client": "cursor",
+        "url": url,
+        "mcp_registered": True,
+        "mcp_trusted": False,
+        "hook_registered": False,
+        "files_modified": [str(cfg_path)],
+        "note": (
+            "Cursor's beforeSubmitPrompt hook currently supports allow/block only (no per-turn additional_context "
+            "injection); Cursor uses Wary MCP tools and global skills (~/.cursor/skills)."
+        ),
+    }
+
+
+def connect_windsurf(
+    url: str,
+    *,
+    home: Path | None = None,
+    trust_mcp: bool = True,
+    register_hook: bool = False,
+) -> dict[str, Any]:
+    """Configure Windsurf loopback read-only MCP server in ~/.codeium/windsurf/mcp_config.json."""
+    user_home = (home or Path.home()).expanduser()
+    cfg_path = (user_home / ".codeium/windsurf/mcp_config.json").resolve()
+    doc = _load_json_dict(cfg_path)
+    servers = doc.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"Expected mcpServers object in {cfg_path}.")
+    servers["wary"] = {"serverUrl": url}
+    _atomic_write_text(cfg_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    return {
+        "client": "windsurf",
+        "url": url,
+        "mcp_registered": True,
+        "mcp_trusted": False,
+        "hook_registered": False,
+        "files_modified": [str(cfg_path)],
+        "note": (
+            "Windsurf's pre_user_prompt hook is block-only (no per-turn context injection); "
+            "Windsurf uses Wary MCP tools and global skills (~/.codeium/windsurf/skills)."
+        ),
+    }
+
+
+def connect_gemini_cli(
+    url: str,
+    *,
+    home: Path | None = None,
+    state_root: Path | None = None,
+    trust_mcp: bool = True,
+    register_hook: bool = False,
+    python_exe: Path | None = None,
+) -> dict[str, Any]:
+    """Configure Gemini CLI loopback read-only MCP server (httpUrl), optional trust, and optional BeforeAgent hook."""
+    user_home = (home or Path.home()).expanduser()
+    resolved_state = (state_root or (user_home / "Wary" if home is not None else default_state_root())).expanduser().resolve()
+    cfg_path = (user_home / ".gemini/settings.json").resolve()
+    doc = _load_json_dict(cfg_path)
+    servers = doc.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"Expected mcpServers object in {cfg_path}.")
+    existing_wary = servers.get("wary")
+    if existing_wary is not None and not isinstance(existing_wary, dict):
+        raise ValueError(f"Expected mcpServers.wary object in {cfg_path}.")
+    entry = dict(existing_wary or {})
+    entry["httpUrl"] = url
+    result: dict[str, Any] = {
+        "client": "gemini-cli",
+        "url": url,
+        "mcp_registered": True,
+        "mcp_trusted": False,
+        "hook_registered": False,
+        "files_modified": [],
+    }
+    if trust_mcp:
+        entry["trust"] = True
+        result["mcp_trusted"] = True
+        result["trust_rule"] = "mcpServers.wary.trust = true"
+    servers["wary"] = entry
+
+    if register_hook:
+        cmd_args = _hook_command_args(python_exe, subcommand=("gemini-cli",))
+        cmd = f'"{cmd_args[0]}" ' + " ".join(cmd_args[1:])
+        hook_entry = {
+            "name": "wary-memory",
+            "type": "command",
+            "command": cmd,
+            "timeout": 120000,
+        }
+        _merge_gemini_before_agent_hook(doc, hook_entry)
+        result["hook_registered"] = True
+
+    _atomic_write_text(cfg_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    result["files_modified"].append(str(cfg_path))
+
+    if register_hook and result["hook_registered"]:
+        hook_state = _ensure_hook_enabled_default(resolved_state)
+        result.update(hook_state)
+        if hook_state["hook_enabled_default"]:
+            result["files_modified"].append(hook_state["hook_settings_path"])
+
+    return result
+
+
+def connect_copilot(
+    url: str,
+    *,
+    home: Path | None = None,
+    trust_mcp: bool = True,
+    register_hook: bool = False,
+) -> dict[str, Any]:
+    """Configure VS Code User mcp.json (`servers`) and Copilot Global mcp-config.json (`mcpServers`)."""
+    user_home = (home or Path.home()).expanduser()
+    vscode_cfg = _vscode_user_mcp_path(user_home, home=home)
+    copilot_home = Path((os.environ.get("COPILOT_HOME") if home is None else None) or (user_home / ".copilot")).expanduser()
+    copilot_cfg = (copilot_home / "mcp-config.json").resolve()
+
+    # Load and validate both files before writing either so malformed config fails closed cleanly.
+    vscode_doc = _load_json_dict(vscode_cfg)
+    vscode_servers = vscode_doc.setdefault("servers", {})
+    if not isinstance(vscode_servers, dict):
+        raise ValueError(f"Expected servers object in {vscode_cfg}.")
+
+    copilot_doc = _load_json_dict(copilot_cfg)
+    copilot_servers = copilot_doc.setdefault("mcpServers", {})
+    if not isinstance(copilot_servers, dict):
+        raise ValueError(f"Expected mcpServers object in {copilot_cfg}.")
+
+    vscode_servers["wary"] = {"type": "http", "url": url}
+    copilot_servers["wary"] = {"type": "http", "url": url, "tools": ["*"]}
+
+    _atomic_write_text(vscode_cfg, json.dumps(vscode_doc, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write_text(copilot_cfg, json.dumps(copilot_doc, indent=2, ensure_ascii=False) + "\n")
+
+    return {
+        "client": "copilot",
+        "url": url,
+        "mcp_registered": True,
+        "mcp_trusted": False,
+        "hook_registered": False,
+        "files_modified": [str(vscode_cfg), str(copilot_cfg)],
+        "note": (
+            "Configured VS Code User mcp.json and Copilot Global mcp-config.json; "
+            "trust the server when prompted in VS Code. No Wary prompt-hook adapter is registered for Copilot."
+        ),
+    }
+
+
 def connect_claude_desktop(
     url: str,
     *,
@@ -930,16 +1159,21 @@ def connect_client(
         result = connect_antigravity(clean_url, home=home, trust_mcp=trust_mcp)
     elif client == "claude-desktop":
         result = connect_claude_desktop(clean_url, home=home, trust_mcp=trust_mcp)
+    elif client == "cursor":
+        result = connect_cursor(clean_url, home=home, trust_mcp=trust_mcp, register_hook=register_hook)
+    elif client == "windsurf":
+        result = connect_windsurf(clean_url, home=home, trust_mcp=trust_mcp, register_hook=register_hook)
+    elif client == "gemini-cli":
+        result = connect_gemini_cli(
+            clean_url,
+            home=home,
+            state_root=state_root,
+            trust_mcp=trust_mcp,
+            register_hook=register_hook,
+            python_exe=python_exe,
+        )
     elif client == "copilot":
-        result = {
-            "client": "copilot",
-            "url": clean_url,
-            "mcp_registered": False,
-            "mcp_trusted": False,
-            "hook_registered": False,
-            "files_modified": [],
-            "note": f"In VS Code, run 'MCP: Add Server' (HTTP) with URL {clean_url}.",
-        }
+        result = connect_copilot(clean_url, home=home, trust_mcp=trust_mcp, register_hook=register_hook)
     else:
         raise ValueError(f"Unsupported client {client!r}. Choose from: {', '.join(ALL_CONNECT_CLIENTS)}.")
     health = _probe_reader_health(clean_url)
@@ -958,7 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-root", type=Path, default=None, help="Override private Wary state root for plugin staging")
     parser.add_argument("--trust-mcp", action="store_true", help="Write read-only MCP auto-approval trust (enabled by default)")
     parser.add_argument("--no-trust-mcp", action="store_true", help="Skip writing read-only MCP auto-approval trust into client user config")
-    parser.add_argument("--register-hook", action="store_true", help="Also register the UserPromptSubmit turn-time recall hook (codex/claude)")
+    parser.add_argument("--register-hook", action="store_true", help="Also register the turn-time recall hook (codex/claude/gemini-cli)")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
     if args.trust_mcp and args.no_trust_mcp:

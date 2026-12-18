@@ -17,7 +17,7 @@ _ALL_CORE_COMMANDS: tuple[tuple[str, str, str, str], ...] = (
     ('ingest-live', 'wary.extract.live_ingest', 'main', 'Prepare and commit zero-API live session captures'),
     ('serve', 'wary.recall.serve', 'main', 'Run the read-only MCP memory server'),
     ('brief', 'wary.recall.brief', 'main', 'Read sourced handoffs, patterns, decisions, and source footprints'),
-    ('hook', 'wary.hooks.wary_prompt', 'cli', 'Run or inspect turn-time hooks (status/on/off/arm/antigravity/codex)'),
+    ('hook', 'wary.hooks.wary_prompt', 'cli', 'Run or inspect turn-time hooks (status/on/off/arm/antigravity/codex/gemini-cli)'),
 )
 
 _ALL_OPS_COMMANDS: tuple[tuple[str, str, str, str], ...] = (
@@ -101,6 +101,7 @@ def _format_help() -> str:
         '  wary hook [status|on|off|arm|forget|feedback|purge]   Claude Code hook & switch control',
         '  wary hook antigravity                                 Antigravity PreInvocation/SessionStart hook',
         '  wary hook codex                                       Codex UserPromptSubmit hook',
+        '  wary hook gemini-cli                                  Gemini CLI BeforeAgent hook',
         '',
         'Run `wary <command> --help` for command-specific options.',
     ])
@@ -132,6 +133,9 @@ def _dispatch_hook(rest: list[str]) -> int:
     if rest and rest[0] == 'codex':
         mod = import_module('wary.hooks.codex_memory')
         return _invoke(['wary hook codex', *rest[1:]], mod.cli, rest[1:])
+    if rest and rest[0] == 'gemini-cli':
+        mod = import_module('wary.hooks.gemini_cli_memory')
+        return _invoke(['wary hook gemini-cli', *rest[1:]], mod.cli, rest[1:])
     if rest and rest[0] == 'prompt':
         rest = rest[1:]
     mod = import_module('wary.hooks.wary_prompt')
