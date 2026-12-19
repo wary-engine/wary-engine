@@ -59,7 +59,7 @@ llm:
   #   selector:
   #     - {provider: claude-seat, model: haiku, qualified: true, authorized: true}
   #   extraction:
-  #     - {provider: codex-seat, model: gpt-5.4-mini, qualified: true, authorized: true}
+  #     - {provider: codex-seat, model: codex-default, qualified: true, authorized: true}
   # Standard USD per million tokens. Add rates for each billable cloud model you choose.
   # WARY_MODEL_RATES_JSON overrides these entries. WARY_DEFAULT_INPUT_RATE and
   # WARY_DEFAULT_OUTPUT_RATE supply fallback rates for unlisted models.

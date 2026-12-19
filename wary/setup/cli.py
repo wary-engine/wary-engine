@@ -7,13 +7,17 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 from wary.intake import owner
 from wary.setup.connect import ALL_CONNECT_CLIENTS, DEFAULT_MCP_URL, connect_client
-from wary.setup.database import _resolve_neo4j_password
+from wary.setup.database import _remove_env_keys, _resolve_neo4j_password, _target_env_file
 from wary.setup.platform import (
     SUPPORTED_CLIENTS,
     assert_not_dev_runtime,
@@ -28,6 +32,7 @@ from wary.setup.platform import (
     install_skills,
     is_dev_runtime_root,
     is_real_console_stdin,
+    normalize_executable_path,
     recommend_routes,
     register_bin_on_user_path,
     resolve_client,
@@ -37,18 +42,61 @@ from wary.setup.platform import (
 
 DEFAULT_SCREEN_RULES_TEXT = (
     "# Confidential screening rules applied before reading or ingesting personal transcripts.\n"
-    "# Edit this file locally or run `wary setup --screen` in your own terminal.\n"
-    "# Never paste confidential client names into an AI chat to populate this file.\n"
+    "# Author rules with your onboarding agent, edit this file locally, or run `wary setup --screen`.\n"
+    "# If you have strict NDA literal names you cannot type into a cloud AI chat, add those `name:` lines locally.\n"
     "#\n"
     "# Syntax: one rule per line (`name: <literal>` or `pattern: <regex>`).\n"
     "# Examples (uncomment and replace with your own confidential terms or code formats):\n"
     "#   name: Acme Corp\n"
-    "#   pattern: (?i)MATTER-[0-9]{4}\n"
+    "#   name: Project Falcon\n"
+    "#   pattern: (?i)\\bMATTER-[0-9]{4}\\b\n"
+    "#   pattern: (?i)@clientdomain\\.com\\b\n"
     "#\n"
     "# Wary fails closed until at least one rule is active OR you explicitly confirm\n"
-    "# no confidential screening rules are needed for this installation (by running\n"
-    "# `wary setup --screen` in your local terminal or adding `policy: no-confidential-rules`).\n"
+    "# no confidential screening rules are needed for this installation (by adding\n"
+    "# `policy: no-confidential-rules` or confirming via `wary setup --screen`).\n"
 )
+
+_SECRET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_DEFAULT_SECRET_KEYS = ("NEO4J_PASSWORD", "OPENAI_API_KEY")
+_SECRET_PROMPTS: dict[str, str] = {
+    "NEO4J_PASSWORD": "Neo4j password (paste or type once; leave blank to keep existing/skip)",
+    "OPENAI_API_KEY": "OpenAI API key (paste or type once; leave blank for local/$0 capture)",
+    "XAI_API_KEY": "xAI (Grok) API key (paste or type once; leave blank to skip)",
+    "OPENROUTER_API_KEY": "OpenRouter API key (paste or type once; leave blank to skip)",
+    "ANTHROPIC_API_KEY": "Anthropic API key (paste or type once; leave blank to skip)",
+    "GEMINI_API_KEY": "Gemini API key (paste or type once; leave blank to skip)",
+}
+
+
+def _os_vault_label() -> str:
+    if sys.platform == "win32":
+        return "Windows Credential Manager"
+    if sys.platform == "darwin":
+        return "macOS Keychain"
+    return "OS Keychain"
+
+
+def _normalize_secret_keys(keys: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not keys:
+        return _DEFAULT_SECRET_KEYS
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_item in keys:
+        for part in str(raw_item or "").split(","):
+            key = part.strip()
+            if not key:
+                continue
+            if not _SECRET_KEY_RE.fullmatch(key):
+                raise ValueError(
+                    f"Invalid secret key name {key!r}; expected uppercase env-var identifier (e.g. NEO4J_PASSWORD, OPENAI_API_KEY)."
+                )
+            if key not in seen:
+                seen.add(key)
+                normalized.append(key)
+    if not normalized:
+        return _DEFAULT_SECRET_KEYS
+    return tuple(normalized)
 
 
 def _find_kit_root(explicit: Path | None = None, *, state_root: Path | None = None) -> Path | None:
@@ -166,7 +214,11 @@ def _init_state_root(
 
     env_dst = state_root / ".env"
     if not env_dst.exists():
-        env_dst.write_text("# Private Wary settings. Process environment variables also work.\n", encoding="utf-8")
+        env_dst.write_text(
+            "# Non-secret Wary settings (e.g. NEO4J_URI, NEO4J_DATABASE, NEO4J_USER).\n"
+            "# Store passwords and API keys in Windows Credential Manager / OS Keychain via `wary setup --secrets --window`.\n",
+            encoding="utf-8",
+        )
         created.append(str(env_dst))
 
     screen_dst = data_dir / "screen.txt"
@@ -206,8 +258,8 @@ def _inspect_screen_state(state_root: Path) -> dict[str, Any]:
             "screen_configured": False,
             "screen_error": "invalid_screen_file",
             "screen_action_required": (
-                f"Inspect {screen_path} locally or run `wary setup --screen` in your terminal. "
-                "Do not ask the user to paste confidential names into AI chat."
+                f"Fix syntax errors in {screen_path} with the user (or via optional `wary setup --screen`). "
+                "Do not echo private screening terms back into logs."
             ),
         }
     count = loaded.rule_count
@@ -223,20 +275,23 @@ def _inspect_screen_state(state_root: Path) -> dict[str, Any]:
     }
     if not configured:
         info["screen_action_required"] = (
-            f"Ask the user to run `wary setup --screen` in their own terminal (or edit {screen_path} locally) "
-            "to add confidential client names/patterns or explicitly confirm no confidential rules are needed "
-            "(never collect confidential names in AI chat)."
+            f"Guide the user in chat to define screening rules for {screen_path}: give concrete category examples "
+            "(client/project names, matter/ticket code formats, domains, or 'none' for personal installs), "
+            "convert their plain-English input into validated `name:` / `pattern:` entries, and show every proposed rule "
+            "with a plain-English explainer before writing the file. If they have strict NDA literal names they cannot "
+            "type into a cloud AI chat, build regex patterns from a fake format example and let them add those private "
+            f"`name:` lines locally in {screen_path} (or optional `wary setup --screen`)."
         )
     elif policy == "owner_confirmed_empty":
         info["screen_note"] = (
             f"Owner explicitly confirmed no confidential screening rules in {screen_path} (`policy: no-confidential-rules`). "
-            "Add `name:` or `pattern:` lines locally anytime via `wary setup --screen`."
+            f"Add `name:` or `pattern:` lines anytime in {screen_path} or via `wary setup --screen`."
         )
     else:
         info["screen_note"] = (
             f"{count} active screening rule(s) loaded from {screen_path}. "
-            "To add private client names locally, edit that file directly or run `wary setup --screen` in your terminal "
-            "(never paste confidential names into AI chat)."
+            f"Update rules with your onboarding agent, edit {screen_path} directly, or run `wary setup --screen` locally "
+            "(keep strict NDA literal names out of cloud AI chat if required)."
         )
     return info
 
@@ -261,8 +316,9 @@ def configure_screen_interactive(screen_path: Path) -> dict[str, Any]:
         f"(policy={loaded.effective_policy()}).",
         flush=True,
     )
-    print("Enter confidential client/project names or regex patterns, one per line:", flush=True)
-    print("  Examples:  name: Acme Corp   or   pattern: (?i)MATTER-[0-9]{4}", flush=True)
+    print("Enter confidential client/project names, domains, or regex patterns, one per line:", flush=True)
+    print("  Literal names:  name: Acme Corp    or    name: Project Falcon", flush=True)
+    print("  Code/ID regex:  pattern: (?i)\\bMATTER-[0-9]{4}\\b   or   pattern: (?i)@client\\.com\\b", flush=True)
     print("  (Plain text without a prefix is saved as `name: <text>`. Press Enter on a blank line when done.)", flush=True)
 
     added = 0
@@ -342,30 +398,271 @@ def configure_screen_interactive(screen_path: Path) -> dict[str, Any]:
     }
 
 
-def configure_secrets_interactive() -> dict[str, Any]:
-    """Prompt securely in the local terminal and store credentials in Windows Credential Manager / OS keychain."""
+def configure_secrets_interactive(
+    *,
+    keys: list[str] | tuple[str, ...] | None = None,
+    state_root: Path | None = None,
+    auto_close: bool = False,
+) -> dict[str, Any]:
+    """Prompt securely in a local terminal and store credentials in Windows Credential Manager / OS Keychain (never .env)."""
+    target_keys = _normalize_secret_keys(keys)
     if not is_real_console_stdin():
+        key_flags = " ".join(f"--key {k}" for k in target_keys) if keys else ""
+        hint = f"wary setup --secrets --window {key_flags}".strip()
         raise SystemExit(
-            "`wary setup --secrets` must be run directly in your local terminal (never through AI chat). "
-            "Secrets are stored in Windows Credential Manager or your OS keychain."
+            f"`wary setup --secrets` must be run directly in your local terminal "
+            f"(or launched in a dedicated prompt window via `{hint}`; never piped through AI chat). "
+            "Secrets are stored in Windows Credential Manager or your OS keychain, never in .env."
         )
-    print("\nLocal credential vault setup (stored in Windows Credential Manager / OS keychain, never printed).", flush=True)
+    vault_label = _os_vault_label()
+    print(f"\nWary Engine - Local Credential Vault ({vault_label})", flush=True)
+    print("Paste (Ctrl+V or right-click) or type once and press Enter. Input stays hidden.", flush=True)
+    print(f"Secrets are stored directly in {vault_label} (never written to .env or AI chat).\n", flush=True)
+
     saved: list[str] = []
-    for name, prompt_label in (
-        ("NEO4J_PASSWORD", "Neo4j password (leave blank to keep existing or skip): "),
-        ("OPENAI_API_KEY", "Optional OpenAI API key (leave blank for local/$0 capture): "),
-    ):
-        existing = bool(owner.secret(name))
-        suffix = " [already set]" if existing else ""
-        try:
-            val = getpass.getpass(f"{prompt_label.rstrip(': ')}{suffix}: ").strip()
-        except EOFError:
-            break
-        if val:
+    scrubbed: list[str] = []
+    scrub_warnings: list[str] = []
+    resolved_state = state_root.expanduser().resolve() if state_root is not None else None
+    env_path = _target_env_file(resolved_state) if resolved_state is not None else None
+
+    try:
+        for name in target_keys:
+            prompt_label = _SECRET_PROMPTS.get(name, f"{name} (paste or type once; leave blank to skip)")
+            existing = bool(owner.vault_secret(name))
+            suffix = " [already set]" if existing else ""
+            try:
+                val = getpass.getpass(f"{prompt_label}{suffix}: ").strip()
+            except EOFError:
+                break
+            if not val:
+                continue
             owner.store_secret(name, val)
+            os.environ.pop(name, None)
             saved.append(name)
-    print(f"Saved {len(saved)} secret(s) to OS credential vault.", flush=True)
-    return {"saved_keys": saved, "neo4j_password_configured": bool(owner.secret("NEO4J_PASSWORD"))}
+            if env_path is not None:
+                try:
+                    if _remove_env_keys(env_path, (name,), state_root=resolved_state):
+                        scrubbed.append(name)
+                except (OSError, ValueError) as exc:
+                    warn = f"Warning: saved {name} to {vault_label}, but could not remove plaintext line from {env_path} ({exc})."
+                    scrub_warnings.append(warn)
+                    print(f"  {warn}", flush=True)
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"\nERROR: Could not store credential in {vault_label}: {exc}", flush=True)
+        if auto_close:
+            try:
+                input("Press Enter to close this window...")
+            except EOFError:
+                pass
+        raise SystemExit(f"Failed to store credential in {vault_label}: {exc}") from None
+
+    if saved:
+        print(f"\nSaved {len(saved)} secret(s) to {vault_label}: {', '.join(saved)}.", flush=True)
+        if scrubbed and env_path is not None:
+            print(f"Removed plaintext copy of {', '.join(scrubbed)} from {env_path}.", flush=True)
+    else:
+        print(f"\nNo new secrets entered ({vault_label} unchanged).", flush=True)
+    if auto_close:
+        print("Done. Closing window...", flush=True)
+        time.sleep(1.5)
+    configured_vault = {k: bool(owner.vault_secret(k)) for k in target_keys}
+    result: dict[str, Any] = {
+        "saved_keys": saved,
+        "configured_keys": configured_vault,
+        "scrubbed_dotenv_keys": scrubbed,
+        "storage": "os_credential_vault",
+        "vault": vault_label,
+        "neo4j_password_configured": bool(owner.vault_secret("NEO4J_PASSWORD")),
+    }
+    if scrub_warnings:
+        result["warnings"] = scrub_warnings
+    return result
+
+
+_POSIX_WINDOW_FORWARD_ENV = (
+    "PYTHONPATH",
+    "WARY_STATE_ROOT",
+    "WARY_ENV_FILE",
+    "WARY_KEYCHAIN_SERVICE",
+    "WARY_NO_DOTENV",
+    "WARY_NO_KEYCHAIN",
+)
+
+
+def _write_posix_secrets_wrapper(tmp_dir: Path, child_cmd: list[str], done_path: Path) -> Path:
+    """Create a 0700 POSIX wrapper preserving cwd/routing env and atomically publishing child exit status."""
+    script_path = tmp_dir / "prompt.sh"
+    lines = ["#!/bin/sh"]
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if cwd:
+        lines.append(f"cd {shlex.quote(cwd)} || true")
+    for env_key in _POSIX_WINDOW_FORWARD_ENV:
+        val = os.environ.get(env_key)
+        if val:
+            lines.append(f"export {env_key}={shlex.quote(val)}")
+    lines.extend([
+        f"DONE={shlex.quote(str(done_path))}",
+        "rc=1",
+        "publish_rc() {",
+        "  if [ ! -f \"$DONE\" ]; then",
+        "    printf '%s\\n' \"$rc\" > \"$DONE.tmp\" && mv -f \"$DONE.tmp\" \"$DONE\"",
+        "  fi",
+        "}",
+        "trap 'publish_rc' EXIT HUP INT TERM",
+        shlex.join(child_cmd),
+        "rc=$?",
+        "publish_rc",
+        "exit \"$rc\"",
+    ])
+    script_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(script_path, 0o700)
+    return script_path
+
+
+def _poll_sentinel_exit_code(done_path: Path, *, manual_cmd: str, timeout: float = 600.0, proc: Any = None) -> int:
+    deadline = time.monotonic() + timeout
+    while not done_path.is_file():
+        if proc is not None and proc.poll() is not None and proc.returncode != 0 and not done_path.is_file():
+            raise SystemExit(
+                f"Credential prompt terminal exited with status {proc.returncode}. Run `{manual_cmd}` in your own local terminal."
+            )
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"Timed out waiting for credential window. Run `{manual_cmd}` in your own local terminal.")
+        time.sleep(0.25)
+    raw_rc = done_path.read_text(encoding="utf-8").strip()
+    return int(raw_rc) if raw_rc.lstrip("-").isdigit() else 1
+
+
+def _find_linux_terminal_command(wrapper_cmd: list[str]) -> list[str] | None:
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None
+    candidates: tuple[tuple[str, list[str]], ...] = (
+        ("gnome-terminal", ["--wait", "--"]),
+        ("konsole", ["--nofork", "-e"]),
+        ("xfce4-terminal", ["--disable-server", "-x"]),
+        ("kitty", ["--"]),
+        ("alacritty", ["-e"]),
+        ("xterm", ["-e"]),
+        ("x-terminal-emulator", ["-e"]),
+    )
+    for binary, prefix in candidates:
+        resolved = shutil.which(binary)
+        if resolved:
+            return [resolved, *prefix, *wrapper_cmd]
+    return None
+
+
+def launch_secrets_window(
+    state_root: Path,
+    *,
+    keys: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Open a dedicated local terminal window for `--secrets` so the user can paste/type once into OS Credential Vault."""
+    target_keys = _normalize_secret_keys(keys)
+    resolved_state = state_root.expanduser().resolve()
+    python_exe = normalize_executable_path(Path(sys.executable))
+    child_cmd = [
+        str(python_exe),
+        "-B",
+        "-m",
+        "wary",
+        "setup",
+        "--secrets",
+        "--state-root",
+        str(resolved_state),
+        "--auto-close",
+    ]
+    for key in target_keys:
+        child_cmd.extend(["--key", key])
+
+    manual_cmd = "wary setup --secrets " + " ".join(f"--key {k}" for k in target_keys)
+    rc: int
+
+    if sys.platform == "win32":
+        create_new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+        try:
+            proc = subprocess.Popen(
+                child_cmd,
+                stdin=None,
+                stdout=None,
+                stderr=None,
+                close_fds=True,
+                creationflags=create_new_console,
+            )
+            rc = proc.wait()
+        except OSError as exc:
+            raise SystemExit(
+                f"Could not open a credential prompt window ({exc}). Run `{manual_cmd}` in your own local terminal."
+            ) from None
+    elif sys.platform == "darwin":
+        osascript = "/usr/bin/osascript"
+        if not Path(osascript).is_file():
+            raise SystemExit(f"macOS Terminal launcher unavailable. Run `{manual_cmd}` in your own local terminal.")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="wary-secrets-"))
+        done_path = tmp_dir / "exit.code"
+        try:
+            script_path = _write_posix_secrets_wrapper(tmp_dir, child_cmd, done_path)
+            shell_cmd = f"{shlex.quote(str(script_path))}; exit"
+            osa_args = [
+                osascript,
+                "-e", "on run argv",
+                "-e", 'tell application "Terminal"',
+                "-e", "activate",
+                "-e", "do script (item 1 of argv)",
+                "-e", "end tell",
+                "-e", "end run",
+                "--",
+                shell_cmd,
+            ]
+            launch = subprocess.run(osa_args, capture_output=True, text=True, timeout=15)
+            if launch.returncode != 0:
+                raise SystemExit(f"Could not open macOS Terminal window. Run `{manual_cmd}` in your own local terminal.")
+            rc = _poll_sentinel_exit_code(done_path, manual_cmd=manual_cmd)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    else:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="wary-secrets-"))
+        done_path = tmp_dir / "exit.code"
+        try:
+            script_path = _write_posix_secrets_wrapper(tmp_dir, child_cmd, done_path)
+            term_cmd = _find_linux_terminal_command(["/bin/sh", str(script_path)])
+            if term_cmd is None:
+                raise SystemExit(
+                    f"No graphical terminal emulator detected for `--window`. Run `{manual_cmd}` directly in your local terminal."
+                )
+            try:
+                proc = subprocess.Popen(term_cmd, stdin=None, stdout=None, stderr=None, close_fds=True)
+            except OSError as exc:
+                raise SystemExit(
+                    f"Could not open a credential prompt window ({exc}). Run `{manual_cmd}` in your own local terminal."
+                ) from None
+            rc = _poll_sentinel_exit_code(done_path, manual_cmd=manual_cmd, proc=proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if rc != 0:
+        raise SystemExit(
+            f"Credential prompt window exited with status {rc}. Run `{manual_cmd}` in your own local terminal to retry."
+        )
+    configured_vault = {k: bool(owner.vault_secret(k)) for k in target_keys}
+    for key, ok in configured_vault.items():
+        if ok:
+            os.environ.pop(key, None)
+    return {
+        "launched_window": True,
+        "requested_keys": list(target_keys),
+        "configured_keys": configured_vault,
+        "storage": "os_credential_vault",
+        "vault": _os_vault_label(),
+        "neo4j_password_configured": bool(owner.vault_secret("NEO4J_PASSWORD")),
+    }
 
 
 def _set_cpu_onnx_in_yaml(config_path: Path) -> bool:
@@ -481,8 +778,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--status", action="store_true", help="Inspect OS, GPU, Neo4j, detected clients, and state root (read-only)")
     parser.add_argument("--init", action="store_true", help="Initialize private state directory, config/wary.yaml, .env, data/screen.txt, durable kit/, and CLI PATH shim")
     parser.add_argument("--no-path", action="store_true", help="Skip registering `<state_root>/bin` on user PATH during --init")
-    parser.add_argument("--screen", action="store_true", help="Interactively review/add confidential screening rules locally in your terminal (never via AI chat)")
-    parser.add_argument("--secrets", action="store_true", help="Interactively save Neo4j/API credentials into Windows Credential Manager / OS keychain locally")
+    parser.add_argument("--screen", action="store_true", help="Optional local terminal fallback to review/add confidential screening rules in data/screen.txt")
+    parser.add_argument("--secrets", action="store_true", help="Save Neo4j/API credentials into Windows Credential Manager / OS Keychain (never .env)")
+    parser.add_argument("--window", action="store_true", help="Open a dedicated local terminal window for --secrets so you can paste or type once and close")
+    parser.add_argument("--key", action="append", dest="secret_keys", default=None, help="Secret env-var name(s) to store with --secrets (repeatable, e.g. --key NEO4J_PASSWORD)")
+    parser.add_argument("--auto-close", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--install-skills", action="store_true", help="Copy bundled skills to durable state root and link into the detected or named client")
     parser.add_argument("--client", choices=(*ALL_CONNECT_CLIENTS, "all"), default=None, help="Target client (auto-selected if only one is detected; pass `all` for every detected harness)")
     parser.add_argument("--state-root", type=Path, default=None, help="Override private Wary state root")
@@ -498,6 +798,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.trust_mcp and args.no_trust_mcp:
         parser.error("Cannot combine --trust-mcp and --no-trust-mcp.")
+    if args.window and not args.secrets:
+        parser.error("--window requires --secrets.")
+    if args.secret_keys and not args.secrets:
+        parser.error("--key requires --secrets.")
 
     state_root = (args.state_root or default_state_root()).expanduser().resolve()
     kit_root = _find_kit_root(args.kit_root, state_root=state_root)
@@ -572,7 +876,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.json and not args.screen and is_real_console_stdin():
             summary["screen_interactive"] = configure_screen_interactive(_effective_screen_path(state_root))
         if not args.json and not args.secrets and is_real_console_stdin() and not _resolve_neo4j_password(state_root):
-            summary["secrets_interactive"] = configure_secrets_interactive()
+            summary["secrets_interactive"] = configure_secrets_interactive(state_root=state_root)
 
     if args.screen:
         summary["screen_interactive"] = configure_screen_interactive(_effective_screen_path(state_root))
@@ -581,7 +885,14 @@ def main(argv: list[str] | None = None) -> int:
         summary.update(_inspect_screen_state(state_root))
 
     if args.secrets:
-        summary["secrets_interactive"] = configure_secrets_interactive()
+        if args.window:
+            summary["secrets_interactive"] = launch_secrets_window(state_root, keys=args.secret_keys)
+        else:
+            summary["secrets_interactive"] = configure_secrets_interactive(
+                keys=args.secret_keys,
+                state_root=state_root,
+                auto_close=args.auto_close,
+            )
 
     if args.neo4j_home is not None:
         resolved_neo4j = args.neo4j_home.expanduser().resolve()
@@ -708,6 +1019,12 @@ def main(argv: list[str] | None = None) -> int:
         rec_init = summary.get("recommended_routes")
         if isinstance(rec_init, dict) and rec_init.get("sign_in_required"):
             print(f"  routes:   sign-in required ({rec_init.get('note')})")
+        sec_info = summary.get("secrets_interactive")
+        if isinstance(sec_info, dict):
+            cfg_keys = sec_info.get("configured_keys") or {}
+            status_pairs = ", ".join(f"{k}={'set' if v else 'unset'}" for k, v in cfg_keys.items())
+            vault_name = sec_info.get("vault") or sec_info.get("storage") or "os_credential_vault"
+            print(f"  secrets:  {vault_name} ({status_pairs or 'unchanged'})")
 
     if path_error:
         detail = path_reg.get("action_required") or f"Failed to register {path_reg.get('bin_dir')} on user PATH ({path_error})."

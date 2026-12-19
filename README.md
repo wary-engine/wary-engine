@@ -8,7 +8,7 @@ Reasoning models and coding tools turn over every few months; your decisions, co
 
 Wary can use local GPU models, a signed-in Claude Code (`claude-seat`) or Codex (`codex-seat`) account, or a configured hosted provider. Extraction and recall judging are configured per role based on your device and installed harnesses, with explicit call and API-dollar limits. [Model qualification and reference measurements](docs/BENCHMARKS.md)
 
-**One cross-platform release (`v1.0.0-alpha.53` / `1.0.0a53`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0a53`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and alpha releases](docs/VERSIONING.md)
+**One cross-platform release (`v1.0.0-alpha.54` / `1.0.0a54`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0a54`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and alpha releases](docs/VERSIONING.md)
 
 ---
 
@@ -54,7 +54,7 @@ Wary ingests conversations continuously across your workflow, not just one IDE:
 - **Browser chat exporter ([`tools/chat-export/`](tools/chat-export/README.md) · [`wary-util-chat-export`](skills/wary-util-chat-export/SKILL.md)):** Chrome, Edge, and Brave MV3 extension plus local CLI for exporting single threads or incremental bulk pulls from ChatGPT, Claude, Gemini, and Muse without cookies ever leaving the signed-in browser tab.
 - **Optional immediate live capture ([`wary-capture`](skills/wary-capture/SKILL.md) · `wary ingest-live`):** Optional shortcut to commit a finished work stretch immediately inside your active harness instead of waiting for the nightly run, at `$0` extra API cost.
 - **Native coding & official exports:** Codex, Claude Code, Antigravity, Gemini CLI, and official ChatGPT/Claude archive exports.
-- **Confidential screening & explicit approval:** Every source is screened locally against your own confidential names and regex rules (`data/screen.txt`) and byte-pinned by SHA-256 before anything is extracted or sent to a model. Screening starts fail-closed until you add rules locally via `wary setup --screen` (or explicitly confirm no confidential rules are needed for personal use).
+- **Confidential screening & explicit approval:** Every source is screened locally against your own confidential names and regex rules (`data/screen.txt`) and byte-pinned by SHA-256 before anything is extracted or sent to a model. Screening starts fail-closed until you confirm rules with your onboarding agent, edit `data/screen.txt`, or run `wary setup --screen` (or confirm `policy: no-confidential-rules` for personal use).
 
 ### 4. Flagging Moments, Reorienting Threads & Tracking Loose Ends
 - **Reorienting long threads ([`wary-reorient`](skills/wary-reorient/SKILL.md)):** Recover direction, unfinished commitments, verified state, and ownership after topic shifts, handoffs, or compaction.
@@ -89,15 +89,16 @@ Each user runs a private Neo4j 5.24+ graph locally and chooses where models run 
 - **No GPU / Zero-API Laptop (CPU ONNX + Signed-In Harness):** run `wary setup --download-cpu-onnx` for in-process CPU ONNX Nomic embeddings (`embedder.local.backend: onnx`, no `llama-server` daemon), paired automatically with signed-in `claude-seat` (Claude Sonnet extraction + Claude Haiku hook judge) on Claude-only laptops or `codex-seat` extraction + `claude-seat` Haiku judging when both harnesses are installed.
 - **Hosted API / BYOM:** Install the wheel from PyPI or the release ZIP with any OpenAI-compatible provider (OpenAI, OpenRouter, LiteLLM, or a remote Ollama/vLLM endpoint), endpoint-scoped credentials, hard ingest spend/call caps, and optional shared-ledger recall budgets. ([Hosted setup](docs/INSTALL-HUMAN.md#use-openai-with-a-personal-graph) · [budgets](docs/OPERATOR.md#share-an-api-budget-with-the-reader))
 
-Install the prebuilt wheel from PyPI (or from `dist/` inside the extracted release ZIP; avoid `pip install .` / `pip install git+https://...` on a bare GitHub clone during alpha because the prebuilt wheel packages the bundled kit docs, PDFs, and skills). On Windows PowerShell, prefix quoted executables with `&`, as shown in [INSTALL-HUMAN.md](docs/INSTALL-HUMAN.md#2-install-python-packages); pass `--client all` on multi-client machines; native Windows Credential Manager works out of the box, and on macOS/Linux you can add `,keychain` inside `[local]` if you want `keyring` OS keychain support instead of private `.env` fallback:
+Install the prebuilt wheel from PyPI (or from `dist/` inside the extracted release ZIP; avoid `pip install .` / `pip install git+https://...` on a bare GitHub clone during alpha because the prebuilt wheel packages the bundled kit docs, PDFs, and skills). On Windows PowerShell, prefix quoted executables with `&`, as shown in [INSTALL-HUMAN.md](docs/INSTALL-HUMAN.md#2-install-python-packages); pass `--client all` on multi-client machines; Windows Credential Manager and macOS Keychain work natively out of the box (on Linux add `,keychain` inside `[local]` for `keyring` OS keychain support; use `wary setup --secrets --window` to store passwords/API keys directly in your OS credential vault instead of `.env`):
 
 ```sh
 python -m venv "<WARY_ROOT>/.venv"
 # Upgrading from alpha.47 or earlier? Uninstall the old `wary` distribution first (`"<WARY_VENV_PYTHON>" -m pip uninstall -y wary`).
-# Install from PyPI (recommended) OR from an extracted release ZIP (`dist/wary_engine-1.0.0a53-py3-none-any.whl[local]`):
-"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a53"
+# Install from PyPI (recommended) OR from an extracted release ZIP (`dist/wary_engine-1.0.0a54-py3-none-any.whl[local]`):
+"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a54"
 "<WARY_VENV_BIN>/wary" setup --init --install-skills           # add --client all on multi-client machines
-"<WARY_VENV_BIN>/wary" setup --screen                          # add confidential rules locally (or confirm no confidential rules; never in AI chat)
+"<WARY_VENV_BIN>/wary" setup --secrets --window --key NEO4J_PASSWORD  # optional: pick your own Neo4j password in Credential Manager / Keychain
+"<WARY_VENV_BIN>/wary" setup --screen                          # optional terminal fallback (or let your onboarding agent build/explain data/screen.txt)
 "<WARY_VENV_BIN>/wary" database start --home "PATH_TO_NEO4J"   # starts loopback Neo4j on Bolt :19187
 "<WARY_VENV_BIN>/wary" setup --download-cpu-onnx               # or configure a local :18081 embedding server
 "<WARY_VENV_BIN>/wary" database init-embeddings                # establishes the 768-dim embedding space on a verified-empty DB

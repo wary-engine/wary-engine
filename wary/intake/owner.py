@@ -361,15 +361,137 @@ def _read_keyring_secret(service: str, name: str) -> str | None:
     return val.strip() if isinstance(val, str) and val.strip() else None
 
 
+_MACOS_KEYCHAIN_TOKEN_RE = re.compile(r'^[A-Za-z0-9._:@/+][A-Za-z0-9._:@/+-]{0,127}$')
+_MACOS_SECURITY_HEX_RE = re.compile(r'^password:\s*0x([0-9A-Fa-f]+)(?:\s|$)')
+_MACOS_SECURITY_QUOTED_RE = re.compile(r'^password:\s*"(.*)"$')
+
+
+def _valid_macos_keychain_token(text: str) -> bool:
+    return bool(_MACOS_KEYCHAIN_TOKEN_RE.fullmatch(text or ''))
+
+
+def _parse_macos_security_password(output: str) -> str | None:
+    for raw_line in (output or '').splitlines():
+        line = raw_line.strip()
+        if not line.startswith('password:'):
+            continue
+        m_hex = _MACOS_SECURITY_HEX_RE.match(line)
+        if m_hex:
+            try:
+                val = bytes.fromhex(m_hex.group(1)).decode('utf-8').strip()
+            except (ValueError, UnicodeDecodeError):
+                return None
+            return val or None
+        m_quoted = _MACOS_SECURITY_QUOTED_RE.match(line)
+        if m_quoted:
+            val = m_quoted.group(1).strip()
+            return val or None
+    return None
+
+
+def _read_macos_keychain(service: str, name: str) -> str | None:
+    import subprocess
+
+    security_bin = '/usr/bin/security'
+    if not Path(security_bin).is_file():
+        return None
+    if not (_valid_macos_keychain_token(service) and _valid_macos_keychain_token(name)):
+        return None
+    try:
+        proc = subprocess.run(
+            [security_bin, 'find-generic-password', '-s', service, '-a', name, '-g'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_macos_security_password(proc.stderr or '')
+
+
+def _write_macos_keychain(service: str, name: str, value: str) -> None:
+    import subprocess
+
+    security_bin = '/usr/bin/security'
+    if not Path(security_bin).is_file():
+        raise RuntimeError('macOS /usr/bin/security binary not found for Keychain storage')
+    if not (_valid_macos_keychain_token(service) and _valid_macos_keychain_token(name)):
+        raise ValueError(f'Unsupported macOS Keychain identifier: {service!r}:{name!r}')
+    # Pipe via `security -i` using hex `-X` so the secret never appears in process argv or quotes.
+    script = f'add-generic-password -U -s {service} -a {name} -X {value.encode("utf-8").hex()}\n'
+    try:
+        proc = subprocess.run(
+            [security_bin, '-i'],
+            input=script,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f'macOS Keychain write failed for {service}:{name} ({type(exc).__name__})') from None
+    # `security -i` prints subcommand errors to stderr while still exiting 0 on EOF; check both and verify readback.
+    if proc.returncode != 0 or (proc.stderr or '').strip():
+        raise OSError(f'macOS Keychain write failed for {service}:{name} (exit={proc.returncode})')
+    if _read_macos_keychain(service, name) != value.strip():
+        raise OSError(f'macOS Keychain write verification failed for {service}:{name}')
+
+
+def _delete_macos_keychain(service: str, name: str) -> bool:
+    import subprocess
+
+    security_bin = '/usr/bin/security'
+    if not Path(security_bin).is_file():
+        raise RuntimeError('macOS /usr/bin/security binary not found for Keychain deletion')
+    if not (_valid_macos_keychain_token(service) and _valid_macos_keychain_token(name)):
+        raise ValueError(f'Unsupported macOS Keychain identifier: {service!r}:{name!r}')
+    try:
+        proc = subprocess.run(
+            [security_bin, 'delete-generic-password', '-s', service, '-a', name],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f'macOS Keychain delete failed for {service}:{name} ({type(exc).__name__})') from None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 44:  # errSecItemNotFound
+        return False
+    raise OSError(f'macOS Keychain delete failed for {service}:{name} (exit={proc.returncode})')
+
+
 def _secret_target(name: str, service: str | None = None) -> tuple[str, str, str]:
     clean = str(name or '').strip()
     prefix = (service or env('KEYCHAIN_SERVICE') or 'wary').strip() or 'wary'
     return prefix, clean, f'{prefix}:{clean}'
 
 
+def vault_secret(name: str, *, service: str | None = None) -> str | None:
+    """Resolve a secret strictly from the host OS credential vault (never `os.environ` or `.env`)."""
+    prefix, clean, target = _secret_target(name, service)
+    if not clean or _no_keychain():
+        return None
+    if sys.platform == 'win32':
+        return _read_windows_credential(target)
+    found = _read_keyring_secret(prefix, clean)
+    if found is not None:
+        return found
+    if sys.platform == 'darwin':
+        return _read_macos_keychain(prefix, clean)
+    return None
+
+
 def secret(name: str, *, service: str | None = None) -> str | None:
     """Resolve a secret lazily: explicit process env (or loaded `.env`) -> OS credential vault."""
-    prefix, clean, target = _secret_target(name, service)
+    _, clean, _ = _secret_target(name, service)
     if not clean:
         return None
     val = (os.environ.get(clean) or '').strip()
@@ -377,9 +499,7 @@ def secret(name: str, *, service: str | None = None) -> str | None:
         return val
     if _no_dotenv() or _no_keychain():
         return None
-    if sys.platform == 'win32':
-        return _read_windows_credential(target)
-    return _read_keyring_secret(prefix, clean)
+    return vault_secret(clean, service=service)
 
 
 def store_secret(name: str, value: str, *, username: str = 'wary', service: str | None = None) -> str:
@@ -393,14 +513,18 @@ def store_secret(name: str, value: str, *, username: str = 'wary', service: str 
         _write_windows_credential(target, value, username=username)
         return target
     import importlib.util
-    if importlib.util.find_spec('keyring') is None:
-        raise RuntimeError('OS keychain storage requires Windows Credential Manager or the optional keyring package')
-    try:
-        import keyring
-        keyring.set_password(prefix, clean, value)
-    except Exception as exc:
-        raise OSError(f'OS keychain write failed for {target!r} ({type(exc).__name__})') from None
-    return target
+    if importlib.util.find_spec('keyring') is not None:
+        try:
+            import keyring
+            keyring.set_password(prefix, clean, value)
+            return target
+        except Exception as exc:
+            if sys.platform != 'darwin':
+                raise OSError(f'OS keychain write failed for {target!r} ({type(exc).__name__})') from None
+    if sys.platform == 'darwin':
+        _write_macos_keychain(prefix, clean, value)
+        return target
+    raise RuntimeError('OS keychain storage requires Windows Credential Manager, macOS Keychain, or the optional keyring package')
 
 
 def delete_secret(name: str, *, service: str | None = None) -> bool:
@@ -411,16 +535,19 @@ def delete_secret(name: str, *, service: str | None = None) -> bool:
     if sys.platform == 'win32':
         return _delete_windows_credential(target)
     import importlib.util
-    if importlib.util.find_spec('keyring') is None:
-        raise RuntimeError('OS keychain deletion requires Windows Credential Manager or the optional keyring package')
-    try:
-        import keyring
-        keyring.delete_password(prefix, clean)
-        return True
-    except Exception as exc:
-        if type(exc).__name__ == 'PasswordDeleteError':
-            return False
-        raise OSError(f'OS keychain delete failed for {target!r} ({type(exc).__name__})') from None
+    if importlib.util.find_spec('keyring') is not None:
+        try:
+            import keyring
+            keyring.delete_password(prefix, clean)
+            return True
+        except Exception as exc:
+            if type(exc).__name__ == 'PasswordDeleteError':
+                return False
+            if sys.platform != 'darwin':
+                raise OSError(f'OS keychain delete failed for {target!r} ({type(exc).__name__})') from None
+    if sys.platform == 'darwin':
+        return _delete_macos_keychain(prefix, clean)
+    raise RuntimeError('OS keychain deletion requires Windows Credential Manager, macOS Keychain, or the optional keyring package')
 
 
 def schema_prefix() -> str:
@@ -993,7 +1120,11 @@ def role_routes(role: str, *, required: bool = True) -> list[dict]:
             raise ValueError(f'{role} requires a named provider and model')
         if provider not in ('local', 'openai', *SEAT_PROVIDERS) and provider not in (llm.get('providers') or {}):
             raise ValueError(f'{role} provider {provider!r} is not configured')
-        if model in ('codex-default', 'claude-default') or provider == 'antigravity':
+        if (
+            provider == 'antigravity'
+            or (model == 'codex-default' and provider != 'codex-seat')
+            or (model == 'claude-default' and provider != 'claude-seat')
+        ):
             raise ValueError(f'{role} requires an explicitly supported provider and model')
         effort = row.get('effort')
         if effort is not None and (not isinstance(effort, str) or not effort.strip()):

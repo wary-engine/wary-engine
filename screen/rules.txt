@@ -1,12 +1,14 @@
 # Confidential screening rules applied before reading or ingesting personal transcripts.
-# Edit this file locally or run `wary setup --screen` in your own terminal.
-# Never paste confidential client names into an AI chat to populate this file.
+# Author rules with your onboarding agent, edit this file locally, or run `wary setup --screen`.
+# If you have strict NDA literal names you cannot type into a cloud AI chat, add those `name:` lines locally.
 #
 # Syntax: one rule per line (`name: <literal>` or `pattern: <regex>`).
 # Examples (uncomment and replace with your own confidential terms or code formats):
 #   name: Acme Corp
-#   pattern: (?i)MATTER-[0-9]{4}
+#   name: Project Falcon
+#   pattern: (?i)\bMATTER-[0-9]{4}\b
+#   pattern: (?i)@clientdomain\.com\b
 #
 # Wary fails closed until at least one rule is active OR you explicitly confirm
-# no confidential screening rules are needed for this installation (by running
-# `wary setup --screen` in your local terminal or adding `policy: no-confidential-rules`).
+# no confidential screening rules are needed for this installation (by adding
+# `policy: no-confidential-rules` or confirming via `wary setup --screen`).

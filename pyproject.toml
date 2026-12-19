@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wary-engine"
-version = "1.0.0a53"
+version = "1.0.0a54"
 description = "One local memory shared across Claude Code, Codex, Antigravity, and MCP so fresh chats inherit your past decisions and corrections, backed by exact quotes from your own transcripts."
 readme = "README.md"
 license = "Apache-2.0"

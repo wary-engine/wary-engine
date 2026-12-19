@@ -24,6 +24,37 @@ _RECORD_HEADER = re.compile(r'^\[([^\]]+)\]\s+([A-Za-z0-9_ -]+?)\s+-\s+derived s
 _GROUPED_QUOTE = re.compile(r'^\s+same quote, also read as\s+([A-Za-z0-9_ -]+?):\s*(.+)\s+\[([^\]]+)\](?:;\s*typed durability:.*)?$')
 _GROUPED_LINK = re.compile(r'^\s+(same link also shared .+)\s+\[([^\]]+)\](?:;\s*typed durability:.*)?$')
 _SOURCE_CONVERSATION = re.compile(r'^Source conversation:\s*(.+)\s+\(([^)]+)\);\s*anchor episode\s+(\S+)$')
+_PASSAGE_HEADER = re.compile(r'^\[passage\s+([^\]]+)\]\s+"(.+?)"\s+(\S+)\s*(.*)$')
+_ARTIFACT_HEADER = re.compile(r'^\[artifact passage\s+([^\]]+)\]\s+(.+)$')
+_DECIDED_LINE = re.compile(
+    r'^\s+decided by\s+(.+?)\s+at\s+([^;]+);\s*proposed by\s+(.+?)\s*\(([^)]+)\);\s*stance at end of source:\s*(.+)$'
+)
+_ACTOR_LINE = re.compile(r'^\s+actor\s+(.+?)\s*\(([^)]+)\);\s*stance at end of source:\s*(.+)$')
+_ACTOR_UNKNOWN_LINE = re.compile(r'^\s+actor not established;\s*stance at end of source:\s*(.+)$')
+_SOURCE_LINE = re.compile(r'^\s+source:\s*(.+?),\s*valid_at\s*(.+)$')
+_EVIDENCE_PREFIX = re.compile(r'^\s+evidence(?:\s+\[[^\]]+\])?:\s*(.+)$')
+_EVIDENCE_BODY = re.compile(
+    r'^(.*?)(?:,\s*([^,]+?)\s+\[msg\s+(\d+)\])?,\s*(verbatim|not verbatim(?:\s*\(scrubbed\))?):\s*"(.*)$',
+    flags=re.DOTALL,
+)
+_CHANGE_LINE = re.compile(
+    r'^\s+(?:changes:|(?:replaced by|refined by|suspended by|replaces|refines|suspends)\b)(.+)$'
+)
+_TIER_PREFIXES = (
+    ('These directly address the topic at hand:', 'Direct'),
+    ('Other decisions and corrections ', 'Same subject'),
+    ('These are not about this turn directly:', 'Similar precedent'),
+    ('Context for understanding this exchange:', 'Similar precedent'),
+)
+_SECTION_STOP_PREFIXES = (
+    'Wary Engine retrieved these accepted memory records',
+    'Need more:',
+    'Also matched but left out for space',
+    'Source turns for factual recall.',
+    'Source messages matching the words',
+    'Saved articles whose text matches',
+    'Artifacts whose text matches',
+)
 
 
 def _one_line(text: str, limit: int = 360) -> str:
@@ -31,6 +62,348 @@ def _one_line(text: str, limit: int = 360) -> str:
     if len(clean) > limit:
         clean = clean[:limit - 3].rstrip() + '...'
     return re.sub(r'([\\`*_\[\]~])', r'\\\1', escape(clean, quote=False))
+
+
+def _summary_text(text: str, limit: int = 240) -> str:
+    clean = ' '.join(str(text).split())
+    if len(clean) > limit:
+        clean = clean[:limit - 3].rstrip() + '...'
+    return escape(clean, quote=False)
+
+
+def _safe_blockquote(text: str, *, prefix: str = '', quoted: bool = True) -> str:
+    # Neutralize raw HTML details/summary tags inside quoted source bytes so they cannot close a receipt card.
+    safe = re.sub(r'<(/?(?:details|summary)\b)', r'&lt;\1', str(text), flags=re.IGNORECASE)
+    body = f'"{safe}"' if quoted else safe
+    if prefix:
+        body = f'{prefix}{body}'
+    return '\n'.join('> ' + line if line else '>' for line in body.splitlines())
+
+
+def _safe_inline(text: str) -> str:
+    clean = ' '.join(str(text).split())
+    return re.sub(r'<(/?(?:details|summary)\b)', r'&lt;\1', clean, flags=re.IGNORECASE)
+
+
+def _unwrap_memory_lines(context: str) -> list[str]:
+    raw_lines = context.splitlines()
+    if raw_lines and raw_lines[0].lstrip().startswith('<wary-memory'):
+        raw_lines = raw_lines[1:]
+    if raw_lines and raw_lines[-1].strip() == '</wary-memory>':
+        raw_lines = raw_lines[:-1]
+    return raw_lines
+
+
+def _is_top_level_boundary(line: str) -> bool:
+    if not line or line[0].isspace():
+        return False
+    if (
+        _RECORD_HEADER.match(line)
+        or _SOURCE_CONVERSATION.match(line)
+        or _PASSAGE_HEADER.match(line)
+        or _ARTIFACT_HEADER.match(line)
+        or line.startswith('[episode ')
+    ):
+        return True
+    if any(line.startswith(prefix) for prefix, _ in _TIER_PREFIXES):
+        return True
+    return any(line.startswith(prefix) for prefix in _SECTION_STOP_PREFIXES)
+
+
+def _parse_context_items(context: str) -> list[dict]:
+    """Parse delivered <wary-memory> text into structured receipt items without inventing data."""
+    lines = _unwrap_memory_lines(context)
+    items: list[dict] = []
+    tier = ''
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+
+        matched_tier = next((label for prefix, label in _TIER_PREFIXES if line.startswith(prefix)), None)
+        if matched_tier is not None:
+            tier = matched_tier
+            idx += 1
+            continue
+
+        if any(line.startswith(prefix) for prefix in _SECTION_STOP_PREFIXES):
+            idx += 1
+            continue
+
+        if match := _RECORD_HEADER.match(line):
+            item: dict = {
+                'type': 'record',
+                'record_id': match[1].strip(),
+                'kind': match[2].strip(),
+                'statement': match[3].strip(),
+                'tier': tier,
+                'speaker': '',
+                'attribution': '',
+                'date': '',
+                'source': '',
+                'conditions': '',
+                'reason': '',
+                'uncertainty': '',
+                'changes': [],
+                'quotes': [],
+                'grouped': [],
+            }
+            idx += 1
+            while idx < total:
+                cur = lines[idx]
+                if not cur.strip():
+                    # Look ahead past blank lines for either a new top-level block or more fields of this record.
+                    nxt = idx + 1
+                    while nxt < total and not lines[nxt].strip():
+                        nxt += 1
+                    if nxt >= total or _is_top_level_boundary(lines[nxt]):
+                        idx = nxt
+                        break
+                    idx += 1
+                    continue
+                if _is_top_level_boundary(cur):
+                    break
+
+                if m := _DECIDED_LINE.match(cur):
+                    decided_by, _, actor, _, stance = (part.strip() for part in m.groups())
+                    item['speaker'] = decided_by
+                    if actor and actor != decided_by:
+                        item['attribution'] = f'Decided by {decided_by}; proposed by {actor} (`{stance}`)'
+                    else:
+                        item['attribution'] = f'{decided_by} (`{stance}`)'
+                elif m := _ACTOR_LINE.match(cur):
+                    actor, _, stance = (part.strip() for part in m.groups())
+                    item['speaker'] = actor
+                    item['attribution'] = f'{actor} (`{stance}`)'
+                elif m := _ACTOR_UNKNOWN_LINE.match(cur):
+                    item['attribution'] = f'Unknown speaker (`{m[1].strip()}`)'
+                elif m := _SOURCE_LINE.match(cur):
+                    item['source'] = m[1].strip()
+                    valid_at = m[2].strip()
+                    if re.match(r'^\d{4}-\d{2}-\d{2}', valid_at):
+                        item['date'] = valid_at[:10]
+                elif cur.startswith('  conditions:'):
+                    item['conditions'] = cur.partition(':')[2].strip()
+                elif cur.startswith('  reason:'):
+                    item['reason'] = cur.partition(':')[2].strip()
+                elif cur.startswith('  uncertainty:'):
+                    item['uncertainty'] = cur.partition(':')[2].strip()
+                elif _CHANGE_LINE.match(cur):
+                    item['changes'].append(cur.strip())
+                elif m := _GROUPED_QUOTE.match(cur):
+                    item['grouped'].append(f"{m[1].replace('_', ' ').capitalize()}: {m[2].strip()} (`{m[3].strip()}`)")
+                elif m := _GROUPED_LINK.match(cur):
+                    item['grouped'].append(f"{m[1].strip()} (`{m[2].strip()}`)")
+                elif m := _EVIDENCE_PREFIX.match(cur):
+                    body = m[1]
+                    if ev_m := _EVIDENCE_BODY.match(body):
+                        where, ev_speaker, ev_msg, mark, quote_part = ev_m.groups()
+                        quote_lines = [quote_part]
+                        # Consume continuation lines of a multiline verbatim quote until closing quote at a field/block boundary.
+                        while True:
+                            nxt_line = lines[idx + 1] if idx + 1 < total else None
+                            at_boundary = (
+                                nxt_line is None
+                                or not nxt_line.strip()
+                                or _is_top_level_boundary(nxt_line)
+                                or (
+                                    nxt_line.startswith('  ')
+                                    and (
+                                        _EVIDENCE_PREFIX.match(nxt_line)
+                                        or _GROUPED_QUOTE.match(nxt_line)
+                                        or _GROUPED_LINK.match(nxt_line)
+                                        or nxt_line.startswith('  also recorded as ')
+                                        or re.match(r"^\s+[^:\n]+'s (?:reply|response)\b", nxt_line) is not None
+                                    )
+                                )
+                            )
+                            if at_boundary and quote_lines[-1].endswith('"'):
+                                break
+                            if nxt_line is None or _is_top_level_boundary(nxt_line):
+                                break
+                            if (
+                                nxt_line.startswith('  ')
+                                and (
+                                    _EVIDENCE_PREFIX.match(nxt_line)
+                                    or _GROUPED_QUOTE.match(nxt_line)
+                                    or _GROUPED_LINK.match(nxt_line)
+                                    or nxt_line.startswith('  also recorded as ')
+                                )
+                            ):
+                                break
+                            idx += 1
+                            quote_lines.append(nxt_line)
+                        if quote_lines[-1].endswith('"'):
+                            quote_lines[-1] = quote_lines[-1][:-1]
+                        quote_text = '\n'.join(quote_lines)
+                        item['quotes'].append({
+                            'where': where.strip(),
+                            'speaker': (ev_speaker or '').strip(),
+                            'msg': (ev_msg or '').strip(),
+                            'mark': mark.strip(),
+                            'quote': quote_text,
+                        })
+                        if not item['speaker'] and ev_speaker:
+                            item['speaker'] = ev_speaker.strip()
+                idx += 1
+            items.append(item)
+            continue
+
+        if match := _SOURCE_CONVERSATION.match(line):
+            title, ref, anchor = (part.strip() for part in match.groups())
+            excerpts = []
+            idx += 1
+            while idx < total and not _is_top_level_boundary(lines[idx]):
+                if lines[idx].strip():
+                    excerpts.append(lines[idx])
+                idx += 1
+            while idx < total and lines[idx].startswith('[episode '):
+                ep_lines = [lines[idx]]
+                idx += 1
+                while idx < total and not _is_top_level_boundary(lines[idx]):
+                    ep_lines.append(lines[idx])
+                    idx += 1
+                excerpts.append('\n'.join(ep_lines).strip())
+            items.append({
+                'type': 'source_conversation',
+                'title': title,
+                'ref': ref,
+                'anchor': anchor,
+                'excerpts': excerpts,
+                'tier': tier,
+            })
+            continue
+
+        if match := _PASSAGE_HEADER.match(line):
+            pid, title, url, meta = (part.strip() for part in match.groups())
+            body_lines = []
+            idx += 1
+            while idx < total and not _is_top_level_boundary(lines[idx]):
+                body_lines.append(lines[idx])
+                idx += 1
+            items.append({
+                'type': 'passage',
+                'uuid': pid,
+                'title': title,
+                'url': url,
+                'meta': meta,
+                'body': '\n'.join(body_lines).strip(),
+                'tier': tier,
+            })
+            continue
+
+        if match := _ARTIFACT_HEADER.match(line):
+            aid, header = match[1].strip(), match[2].strip()
+            body_lines = []
+            idx += 1
+            while idx < total and not _is_top_level_boundary(lines[idx]):
+                body_lines.append(lines[idx])
+                idx += 1
+            items.append({
+                'type': 'artifact',
+                'uuid': aid,
+                'header': header,
+                'body': '\n'.join(body_lines).strip(),
+                'tier': tier,
+            })
+            continue
+
+        idx += 1
+
+    return items
+
+
+def _render_item_card(item: dict) -> str:
+    kind_type = item['type']
+    if kind_type == 'record':
+        kind_label = escape(item['kind'].replace('_', ' ').capitalize(), quote=False)
+        head_bits = [f'<strong>{kind_label}</strong>']
+        if item.get('speaker'):
+            head_bits.append(escape(item['speaker'], quote=False))
+        if item.get('date'):
+            head_bits.append(escape(item['date'], quote=False))
+        summary = ' · '.join(head_bits) + ': ' + _summary_text(item['statement'])
+
+        body_parts: list[str] = []
+        for q in item.get('quotes') or []:
+            mark = q.get('mark') or 'verbatim'
+            prefix = '' if mark == 'verbatim' else f'*({mark})* '
+            body_parts.append(_safe_blockquote(q['quote'], prefix=prefix, quoted=True))
+
+        meta: list[str] = []
+        if item.get('attribution'):
+            meta.append(f"- **Attribution:** {_safe_inline(item['attribution'])}")
+        if item.get('conditions'):
+            meta.append(f"- **Conditions:** {_safe_inline(item['conditions'])}")
+        if item.get('reason'):
+            meta.append(f"- **Reason:** {_safe_inline(item['reason'])}")
+        if item.get('uncertainty'):
+            meta.append(f"- **Uncertainty:** {_safe_inline(item['uncertainty'])}")
+        for change in item.get('changes') or []:
+            meta.append(f"- **Change:** {_safe_inline(change)}")
+        for extra in item.get('grouped') or []:
+            meta.append(f"- **Also read as:** {_safe_inline(extra)}")
+
+        src_bits: list[str] = []
+        if item.get('source'):
+            src_bits.append(f"`{item['source']}`")
+        primary_q = (item.get('quotes') or [None])[0]
+        if primary_q and primary_q.get('msg'):
+            src_bits.append(f"msg {primary_q['msg']}")
+        if primary_q and primary_q.get('where'):
+            where = primary_q['where']
+            if ep_m := re.search(r'episode\s+([A-Za-z0-9-]+)', where):
+                src_bits.append(f"episode `{ep_m[1]}`")
+            elif not item.get('source'):
+                src_bits.append(_safe_inline(where))
+        if src_bits:
+            meta.append('- **Source:** ' + ' · '.join(src_bits))
+        if item.get('record_id'):
+            meta.append(f"- **Record:** `{item['record_id']}`")
+        if meta:
+            body_parts.append('\n'.join(meta))
+
+        inner = '\n\n'.join(body_parts)
+        return f'<details>\n<summary>{summary}</summary>\n\n{inner}\n\n</details>'
+
+    if kind_type == 'source_conversation':
+        summary = f"<strong>Earlier conversation</strong> · {_summary_text(item['title'])}"
+        body_parts = [f"- **Source:** `{item['ref']}` · anchor episode `{item['anchor']}`"]
+        if item.get('excerpts'):
+            body_parts.append(_safe_blockquote('\n\n'.join(item['excerpts'][:2]), quoted=False))
+        return f"<details>\n<summary>{summary}</summary>\n\n" + '\n\n'.join(body_parts) + '\n\n</details>'
+
+    if kind_type == 'passage':
+        summary = f"<strong>Saved article</strong> · {_summary_text(item['title'])}"
+        body_parts = [f"- **URL:** {item['url']} · passage `{item['uuid']}`"]
+        if item.get('body'):
+            body_parts.append(_safe_blockquote(item['body'], quoted=False))
+        return f"<details>\n<summary>{summary}</summary>\n\n" + '\n\n'.join(body_parts) + '\n\n</details>'
+
+    summary = f"<strong>Artifact</strong> · {_summary_text(item['header'])}"
+    body_parts = [f"- **Artifact:** `{item['uuid']}`"]
+    if item.get('body'):
+        body_parts.append(_safe_blockquote(item['body'], quoted=False))
+    return f"<details>\n<summary>{summary}</summary>\n\n" + '\n\n'.join(body_parts) + '\n\n</details>'
+
+
+def _render_cards(items: list[dict]) -> list[str]:
+    tiers = list(dict.fromkeys(it['tier'] for it in items if it.get('tier')))
+    if len(tiers) <= 1:
+        return [_render_item_card(it) for it in items]
+    blocks: list[str] = []
+    active_tier = None
+    for it in items:
+        it_tier = it.get('tier') or ''
+        if it_tier and it_tier != active_tier:
+            active_tier = it_tier
+            blocks.append(f'### {it_tier}')
+        blocks.append(_render_item_card(it))
+    return blocks
 
 
 def _supplied_lines(context: str) -> list[str]:
@@ -145,6 +518,7 @@ def receipt_payload(record: dict, log: Path, *, client: str = 'Codex', feedback_
     supplied = _supplied(record)
     full = record.get('diagnostics_full') is True
     show_content = full or record.get('receipt_context') is True
+    items = _parse_context_items(context) if (show_content and context) else []
     sections = ['# Wary memory receipt']
     if status == 'unavailable' or record.get('selection') == 'unsupported-configuration':
         headline = ('Check the Wary recall settings' if record.get('selection') == 'unsupported-configuration'
@@ -154,7 +528,14 @@ def receipt_payload(record: dict, log: Path, *, client: str = 'Codex', feedback_
             sections.append(str(record['error']))
     elif supplied:
         headline = f'Wary supplied {supplied}'
-        sections.append(f'{headline} to {client} for this turn.')
+        meta_bits: list[str] = []
+        tiers = list(dict.fromkeys(it['tier'] for it in items if it.get('tier')))
+        if len(tiers) == 1:
+            meta_bits.append(f'`{tiers[0].lower()}`')
+        if isinstance(record.get('hook_seconds'), (int, float)):
+            meta_bits.append(f"`{record['hook_seconds']:.1f}s`")
+        suffix = (' · ' + ' · '.join(meta_bits)) if meta_bits else '.'
+        sections.append(f'{headline} to {client} for this turn{suffix}')
     else:
         headline = 'Recall enabled for this chat' if 'armed_remaining' in record else 'Wary supplied no new memory'
         sections.append(f'Wary supplied no new memory to {client} for this turn.')
@@ -172,19 +553,20 @@ def receipt_payload(record: dict, log: Path, *, client: str = 'Codex', feedback_
         sections.append(f'Recall details · {selection}.')
 
     if show_content:
-        lines = _supplied_lines(context)
-        if lines:
+        if items:
+            sections.extend(_render_cards(items))
+        elif lines := _supplied_lines(context):
             sections.append('\n'.join(lines))
-        if context and (not full or not lines):
-            # receipt_context can retain the exact supplied text even when the JSON trace is redacted.
+        if context:
+            # Always keep the exact supplied prompt block one click away whenever content retention is enabled.
             fence = '`' * max(3, 1 + max((len(m[0]) for m in re.finditer(r'`+', context)), default=0))
-            sections.append('<details><summary>Exact context supplied</summary>\n\n' +
+            sections.append(f'<details><summary>Exact prompt block sent to {escape(client, quote=False)}</summary>\n\n' +
                             fence + 'text\n' + context + '\n' + fence + '\n\n</details>')
-    session = (record.get('hook_input') or {}).get('session_id') or record.get('session')
-    if status == 'memory' and isinstance(session, str) and SESSION_ID.fullmatch(session) and TURN_STAMP.fullmatch(log.stem):
-        sections.append('<details><summary>Rate this recall</summary>\n\n'
-                        f'`{feedback_command} {session} {log.stem} helped`\n\n'
-                        'Use `none-helped` if none of the material helped, or `no-memory` if you wanted no memory.\n\n</details>')
+    elif supplied:
+        sections.append(
+            'Memory details are hidden by your hook settings. Set `diagnostics.receipt_context: true` '
+            'with a positive `diagnostics.retention_days` in `settings.json` to inspect supplied memories here.'
+        )
     sections.append(f'[Technical details](<{log.name}>)')
     receipt.write_text('\n\n'.join(sections) + '\n', encoding='utf-8')
     if not should_surface(record):

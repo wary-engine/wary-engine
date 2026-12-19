@@ -896,6 +896,46 @@ def status_line(record: dict) -> str:
     return ' '.join(parts)
 
 
+_RECEIPT_KEY_ORDER = (
+    'at',
+    'status',
+    'selection',
+    'hook_seconds',
+    'seconds',
+    'diagnostics_full',
+    'receipt_context',
+    'armed_remaining',
+    'error',
+    'hook_input',
+    'kept',
+    'context',
+    'source_recall',
+    'source_conversations',
+    'queries',
+    'query_planner',
+    'judge',
+    'judge_attempt',
+    'judge_error',
+    'candidates',
+    'omitted',
+    'artifacts',
+    'context_accounts',
+    'kept_nodes',
+    'branch_coverage',
+    'window',
+    'conversation_window',
+)
+
+
+def _order_receipt_keys(record: dict) -> dict:
+    """Put the turn verdict, kept records, delivered context, and judge ahead of raw search dumps."""
+    ordered = {key: record[key] for key in _RECEIPT_KEY_ORDER if key in record}
+    for key, value in record.items():
+        if key not in ordered:
+            ordered[key] = value
+    return ordered
+
+
 def write_receipt(record: dict, log: Path, days: int) -> None:
     if days and (record.get('diagnostics_full') or record.get('receipt_context')):
         log.with_suffix('.expires').write_text(str(time.time() + days * 86400), encoding='utf-8')
@@ -914,7 +954,7 @@ def write_receipt(record: dict, log: Path, days: int) -> None:
             # These fields contain transport metadata only. Never persist a prompt, transcript or CLI thread ID here.
             allowed = ('provider', 'requested_model', 'served_model', 'effort', 'receipt_id', 'status', 'usage', 'service_tier', 'sent')
             record['judge_attempts'] = [{k: row[k] for k in allowed if k in row} for row in attempts]
-    log.write_text(json.dumps(record, indent=1, default=str), encoding='utf-8')
+    log.write_text(json.dumps(_order_receipt_keys(record), indent=1, default=str), encoding='utf-8')
 
 
 def save_operator_status(record: dict) -> None:

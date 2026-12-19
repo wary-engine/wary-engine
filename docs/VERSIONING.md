@@ -36,6 +36,6 @@ On Windows, any running `wary serve` process (including one launched by `wary da
 
 1. Stop `wary serve` (and pause the `Wary Services` autostart task if enabled).
 2. If upgrading from `alpha.47` or earlier, uninstall the legacy `wary` distribution from your Wary `.venv` first (`python -m pip uninstall -y wary`) before installing `wary-engine` so only one distribution owns `wary/` (if both were installed together, uninstall both first).
-3. Install the new wheel into your Wary `.venv` (`pip install --upgrade "wary-engine[local]==1.0.0a53"` from PyPI or `pip install --upgrade "dist/wary_engine-1.0.0a53-py3-none-any.whl[local]"` from a release ZIP) and confirm `wary --version` prints `wary 1.0.0a53`. If a prior interrupted upgrade left `~ary*` directories in `site-packages`, delete them and re-run with `--force-reinstall --no-deps`.
+3. Install the new wheel into your Wary `.venv` (`pip install --upgrade "wary-engine[local]==1.0.0a54"` from PyPI or `pip install --upgrade "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"` from a release ZIP) and confirm `wary --version` prints `wary 1.0.0a54`. If a prior interrupted upgrade left `~ary*` directories in `site-packages`, delete them and re-run with `--force-reinstall --no-deps`.
 4. Refresh skills and client bindings (`wary setup --install-skills` and `wary connect --register-hook`; unmodified retired skills are cleaned up automatically while user-customized skills are preserved).
 5. Restart `wary serve` (or re-enable `wary database autostart`).

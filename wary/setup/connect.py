@@ -422,11 +422,22 @@ def _upsert_toml_table_keys(text: str, table_header: str, kv_lines: dict[str, st
     return "\n".join(merged) + "\n"
 
 
+DEFAULT_RECEIPT_RETENTION_DAYS = 14
+
+
 def _ensure_hook_enabled_default(state_root: Path) -> dict[str, Any]:
-    """Enable turn-time recall by default on fresh hook registration without overriding explicit user settings."""
+    """Enable turn-time recall and auto-expiring readable receipts on fresh hook registration without overriding existing settings."""
     settings_path = state_root / "data/state/memory/settings.json"
     if not settings_path.is_file():
-        _atomic_write_text(settings_path, json.dumps({"enabled": True, "all": True}, indent=2) + "\n")
+        default_settings = {
+            "enabled": True,
+            "all": True,
+            "diagnostics": {
+                "receipt_context": True,
+                "retention_days": DEFAULT_RECEIPT_RETENTION_DAYS,
+            },
+        }
+        _atomic_write_text(settings_path, json.dumps(default_settings, indent=2) + "\n")
         return {"hook_enabled": True, "hook_enabled_default": True, "hook_settings_path": str(settings_path)}
     try:
         doc = json.loads(settings_path.read_text(encoding="utf-8-sig"))
@@ -812,14 +823,15 @@ def connect_antigravity(
     home: Path | None = None,
     trust_mcp: bool = True,
 ) -> dict[str, Any]:
-    """Configure Antigravity read-only MCP server in mcp_config.json."""
+    """Configure Antigravity read-only MCP server in ~/.gemini/config/mcp_config.json."""
     user_home = (home or Path.home()).expanduser()
-    cfg_path = (user_home / ".gemini/antigravity/mcp_config.json").resolve()
+    cfg_path = (user_home / ".gemini/config/mcp_config.json").resolve()
     doc = _load_json_dict(cfg_path)
     servers = doc.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError(f"Expected mcpServers object in {cfg_path}.")
     entry = dict(servers.get("wary") or {}) if isinstance(servers.get("wary"), dict) else {}
+    entry.pop("url", None)
     entry["serverUrl"] = url
     if trust_mcp:
         entry["disabled"] = False
@@ -1124,6 +1136,11 @@ def _format_connect_line(outcome: dict[str, Any]) -> list[str]:
                 f"  reader: not reachable at {health_url}; start Neo4j and `wary serve` "
                 "(or `wary database autostart`) before expecting live recall."
             )
+    if outcome.get("client") in ("claude", "codex", "gemini-cli") and not outcome.get("mcp_trusted"):
+        lines.append(
+            "  warning: read-only MCP auto-approval is OFF; rerun `wary connect` without `--no-trust-mcp` "
+            "so loopback read-only memory lookups do not prompt on every call."
+        )
     return lines
 
 

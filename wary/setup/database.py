@@ -24,8 +24,10 @@ import psutil
 from wary.intake import owner
 from wary.intake.process_lock import locked
 from wary.setup.platform import (
+    _resolve_java_candidate,
     assert_not_dev_runtime,
     default_state_root,
+    discover_java_home,
     discover_neo4j,
     install_cli_shim,
     is_dev_runtime_root,
@@ -102,6 +104,13 @@ def resolve_neo4j_home(state_root: Path, explicit: Path | None = None) -> Path |
     return Path(rec) if rec else None
 
 
+def validate_java_home(home: Path) -> Path:
+    resolved = _resolve_java_candidate(home)
+    if resolved is None:
+        raise ValueError(f"Java installation missing bin/java: {home.expanduser().resolve()}")
+    return resolved
+
+
 def _upsert_env_values(env_path: Path, updates: dict[str, str], *, state_root: Path | None = None) -> None:
     if _env_file_is_dev_runtime(env_path, state_root=state_root):
         raise ValueError(f"Refused: {env_path} belongs to a developer multi-plane installation or user-level roaming env.")
@@ -127,6 +136,36 @@ def _upsert_env_values(env_path: Path, updates: dict[str, str], *, state_root: P
         out.append(f"{key}={val}")
     text = "\n".join(out).rstrip("\n") + "\n"
     _atomic_write_bytes(env_path, text.encode("utf-8"))
+
+
+def _remove_env_keys(env_path: Path, keys: tuple[str, ...] | list[str], *, state_root: Path | None = None) -> bool:
+    """Remove plaintext assignments for named keys from a `.env` file without disturbing other settings."""
+    if not env_path.is_file():
+        return False
+    if _env_file_is_dev_runtime(env_path, state_root=state_root):
+        raise ValueError(f"Refused: {env_path} belongs to a developer multi-plane installation or user-level roaming env.")
+    if state_root is not None and _env_file_belongs_to_other_state(env_path, state_root):
+        raise ValueError(f"Refused: {env_path} belongs to another Wary installation outside {state_root}.")
+    targets = {str(k).strip() for k in keys if str(k).strip()}
+    if not targets:
+        return False
+    existing = env_path.read_text(encoding="utf-8-sig")
+    out: list[str] = []
+    removed = False
+    for line in existing.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            cand = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            key = cand.split("=", 1)[0].strip()
+            if key in targets:
+                removed = True
+                continue
+        out.append(line)
+    if not removed:
+        return False
+    text = ("\n".join(out).rstrip("\n") + "\n") if out else ""
+    _atomic_write_bytes(env_path, text.encode("utf-8"))
+    return True
 
 
 def _read_dotenv_value(env_path: Path, key: str) -> str | None:
@@ -299,10 +338,15 @@ def _store_or_fallback_password(state_root: Path, password: str) -> str:
     """Store NEO4J_PASSWORD in Windows Credential Manager / OS keychain by default; fall back to dotenv only if unavailable."""
     try:
         owner.store_secret("NEO4J_PASSWORD", password)
-        return "os_credential_vault"
     except (RuntimeError, OSError):
         _upsert_env_values(_target_env_file(state_root), {"NEO4J_PASSWORD": password}, state_root=state_root)
         return "dotenv_fallback"
+    os.environ.pop("NEO4J_PASSWORD", None)
+    try:
+        _remove_env_keys(_target_env_file(state_root), ("NEO4J_PASSWORD",), state_root=state_root)
+    except (OSError, ValueError):
+        pass
+    return "os_credential_vault"
 
 
 def _port_open(port: int, timeout: float = 0.5) -> bool:
@@ -360,14 +404,37 @@ def _verified_running_pid(db_dir: Path) -> int | None:
     return None
 
 
-def _clean_neo4j_env(home: Path, db_dir: Path) -> dict[str, str]:
+def _clean_neo4j_env(home: Path, db_dir: Path, *, state_root: Path | None = None, java_home: Path | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("NEO4J_", "OPENAI_", "GRAPHITI_"))}
     env["NEO4J_HOME"] = str(home)
     env["NEO4J_CONF"] = str(db_dir / "conf")
+    resolved_java = validate_java_home(java_home) if java_home is not None else discover_java_home(state_root=state_root)
+    if resolved_java is not None:
+        java_bin = str(resolved_java / "bin")
+        existing_entries: list[str] = []
+        if os.name == "nt":
+            for k in [k for k in env if k.upper() == "JAVA_HOME"]:
+                env.pop(k, None)
+            for k in [k for k in env if k.upper() == "PATH"]:
+                raw = env.pop(k, "") or ""
+                existing_entries.extend(p for p in raw.split(os.pathsep) if p)
+        else:
+            raw = env.get("PATH") or ""
+            existing_entries = [p for p in raw.split(os.pathsep) if p]
+        env["JAVA_HOME"] = str(resolved_java)
+        filtered = [p for p in existing_entries if os.path.normcase(p) != os.path.normcase(java_bin)]
+        env["PATH"] = os.pathsep.join([java_bin, *filtered]) if filtered else java_bin
     return env
 
 
-def _set_initial_password(home: Path, db_dir: Path, password: str) -> bool:
+def _set_initial_password(
+    home: Path,
+    db_dir: Path,
+    password: str,
+    *,
+    state_root: Path | None = None,
+    java_home: Path | None = None,
+) -> bool:
     admin_bin = home / "bin" / ("neo4j-admin.bat" if os.name == "nt" else "neo4j-admin")
     if not admin_bin.is_file():
         return False
@@ -378,7 +445,7 @@ def _set_initial_password(home: Path, db_dir: Path, password: str) -> bool:
     )
     kwargs: dict[str, Any] = {
         "cwd": home,
-        "env": _clean_neo4j_env(home, db_dir),
+        "env": _clean_neo4j_env(home, db_dir, state_root=state_root, java_home=java_home),
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
@@ -399,6 +466,7 @@ def _init_database_internal(
     state_root: Path,
     *,
     neo4j_home: Path | None = None,
+    java_home: Path | None = None,
     port: int | None = None,
     password: str | None = None,
 ) -> tuple[dict[str, Any], str]:
@@ -411,8 +479,11 @@ def _init_database_internal(
             "No Neo4j Community 5.24+ installation found. Extract Neo4j Community 5.26 LTS into "
             f"{resolved_state / 'vendor' / 'neo4j'} and pass `--home PATH`."
         )
+    resolved_java = validate_java_home(java_home) if java_home is not None else discover_java_home(state_root=resolved_state)
     resolved_state.mkdir(parents=True, exist_ok=True)
     (resolved_state / "neo4j-home.txt").write_text(str(resolved_home) + "\n", encoding="utf-8")
+    if java_home is not None and resolved_java is not None:
+        (resolved_state / "java-home.txt").write_text(str(resolved_java) + "\n", encoding="utf-8")
 
     db_dir = resolved_state / "database"
     chosen_port = _configured_port(resolved_state, port)
@@ -442,7 +513,13 @@ def _init_database_internal(
 
         initial_password_applied = False
         if not marker.is_file():
-            initial_password_applied = _set_initial_password(resolved_home, db_dir, chosen_password)
+            initial_password_applied = _set_initial_password(
+                resolved_home,
+                db_dir,
+                chosen_password,
+                state_root=resolved_state,
+                java_home=resolved_java,
+            )
             spec = {
                 "format": MARKER,
                 "port": chosen_port,
@@ -483,11 +560,12 @@ def init_database(
     state_root: Path,
     *,
     neo4j_home: Path | None = None,
+    java_home: Path | None = None,
     port: int | None = None,
     password: str | None = None,
 ) -> dict[str, Any]:
     """Prepare loopback-only Neo4j Community config, remember home, and store password in Credential Manager / keychain."""
-    result, _ = _init_database_internal(state_root, neo4j_home=neo4j_home, port=port, password=password)
+    result, _ = _init_database_internal(state_root, neo4j_home=neo4j_home, java_home=java_home, port=port, password=password)
     return result
 
 
@@ -518,6 +596,7 @@ def start_database(
     state_root: Path,
     *,
     neo4j_home: Path | None = None,
+    java_home: Path | None = None,
     port: int | None = None,
     wait_seconds: int = 90,
 ) -> dict[str, Any]:
@@ -533,8 +612,13 @@ def start_database(
         return {"status": "already_running", "pid": existing_pid, "uri": uri, "port": chosen_port}
 
     init_password: str | None = None
-    if not (db_dir / "instance.json").is_file() or neo4j_home is not None:
-        _, init_password = _init_database_internal(resolved_state, neo4j_home=neo4j_home, port=chosen_port)
+    if not (db_dir / "instance.json").is_file() or neo4j_home is not None or java_home is not None:
+        _, init_password = _init_database_internal(
+            resolved_state,
+            neo4j_home=neo4j_home,
+            java_home=java_home,
+            port=chosen_port,
+        )
 
     resolved_home = resolve_neo4j_home(resolved_state, neo4j_home)
     if resolved_home is None:
@@ -542,7 +626,10 @@ def start_database(
 
     password = init_password or _resolve_neo4j_password(resolved_state)
     if not password:
-        raise ValueError("NEO4J_PASSWORD is not configured. Run `wary setup --secrets` in your terminal.")
+        raise ValueError(
+            "NEO4J_PASSWORD is not configured. Run `wary setup --secrets --window --key NEO4J_PASSWORD` "
+            "(or `wary setup --secrets` in your terminal)."
+        )
 
     if _port_open(chosen_port):
         if _verify_bolt_login(uri, password):
@@ -551,7 +638,7 @@ def start_database(
 
     log_path = db_dir / "logs/wary-console.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    env = _clean_neo4j_env(resolved_home, db_dir)
+    env = _clean_neo4j_env(resolved_home, db_dir, state_root=resolved_state, java_home=java_home)
     if os.name == "nt":
         cmd = [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(resolved_home / "bin/neo4j.bat"), "console"]
         popen_kwargs: dict[str, Any] = {
@@ -870,12 +957,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_init = sub.add_parser("init", help="Configure loopback Neo4j Community and store password in OS keychain")
     p_init.add_argument("--home", type=Path, default=None, help="Neo4j Community 5.24+ directory")
+    p_init.add_argument("--java-home", type=Path, default=None, help="Portable Java 21 JDK/JRE directory (optional; auto-discovers <state_root>/vendor/jdk*)")
     p_init.add_argument("--port", type=int, default=None, help=f"Loopback Bolt port (default: {DEFAULT_PORT})")
     p_init.add_argument("--state-root", type=Path, default=None)
     p_init.add_argument("--json", action="store_true")
 
     p_start = sub.add_parser("start", help="Initialize if needed and start managed loopback Neo4j")
     p_start.add_argument("--home", type=Path, default=None, help="Neo4j Community 5.24+ directory")
+    p_start.add_argument("--java-home", type=Path, default=None, help="Portable Java 21 JDK/JRE directory (optional; auto-discovers <state_root>/vendor/jdk*)")
     p_start.add_argument("--port", type=int, default=None)
     p_start.add_argument("--wait", type=int, default=90, help="Seconds to wait for Bolt readiness (default: 90)")
     p_start.add_argument("--state-root", type=Path, default=None)
@@ -904,9 +993,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "status":
             result = database_status(state_root)
         elif args.action == "init":
-            result = init_database(state_root, neo4j_home=args.home, port=args.port)
+            result = init_database(state_root, neo4j_home=args.home, java_home=args.java_home, port=args.port)
         elif args.action == "start":
-            result = start_database(state_root, neo4j_home=args.home, port=args.port, wait_seconds=args.wait)
+            result = start_database(
+                state_root,
+                neo4j_home=args.home,
+                java_home=args.java_home,
+                port=args.port,
+                wait_seconds=args.wait,
+            )
         elif args.action == "stop":
             result = stop_database(state_root)
         elif args.action == "init-embeddings":

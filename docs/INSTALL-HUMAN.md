@@ -1,6 +1,6 @@
 # Install Wary Engine
 
-This guide covers installing Wary Engine on Windows, macOS, or Linux from PyPI (`wary-engine[local]==1.0.0a53`) or the release ZIP (`dist/wary_engine-1.0.0a53-py3-none-any.whl`). Start with the offline example (`wary example` or `python example/run.py`), then set up one approved conversation, a disposable local graph, and a question the next chat should be able to answer. Use the same database, group and registry throughout. [Versions and prereleases](VERSIONING.md)
+This guide covers installing Wary Engine on Windows, macOS, or Linux from PyPI (`wary-engine[local]==1.0.0a54`) or the release ZIP (`dist/wary_engine-1.0.0a54-py3-none-any.whl`). Start with the offline example (`wary example` or `python example/run.py`), then set up one approved conversation, a disposable local graph, and a question the next chat should be able to answer. Use the same database, group and registry throughout. [Versions and prereleases](VERSIONING.md)
 
 ## 1. Requirements and choices
 
@@ -12,15 +12,15 @@ Install the prebuilt wheel from PyPI (or from `dist/` inside the extracted relea
 
 ```powershell
 py -3 -m venv "$env:LOCALAPPDATA\Wary\.venv"
-& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a53"
-# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a53-py3-none-any.whl[local]"
+& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a54"
+# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a54-py3-none-any.whl[local]"
 & "$env:LOCALAPPDATA\Wary\.venv\Scripts\wary.exe" setup --init --install-skills
 ```
 
 ```sh
 python3 -m venv "$HOME/.local/share/wary/.venv"   # macOS: "$HOME/Library/Application Support/Wary/.venv"
-"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a53"
-# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a53-py3-none-any.whl[local]"
+"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a54"
+# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"
 "$HOME/.local/share/wary/.venv/bin/wary" setup --init --install-skills
 ```
 
@@ -34,27 +34,26 @@ python -c "from importlib.resources import files; print(files('wary').joinpath('
 
 ## 3. Configure identity, secrets, and routing
 
-`config/wary.yaml` holds non-secret provider, owner and server settings. Give `owner.slug` a stable value before ingest. Store credentials in Windows Credential Manager (built in on Windows) or OS keychain on macOS/Linux (`wary setup --secrets` requires installing with `[local,keychain]` on macOS/Linux; `wary database start` falls back cleanly to your private `<WARY_ROOT>/.env` when `keyring` is omitted). Process environment values take precedence. `WARY_CONFIG` selects a particular YAML file and `WARY_ENV_FILE` selects a particular dotenv file.
+`config/wary.yaml` holds non-secret provider, owner and server settings. Give `owner.slug` a stable value before ingest. Store passwords and API keys in Windows Credential Manager (built in on Windows), macOS Keychain (built in on macOS), or OS Keychain on Linux (`[local,keychain]`) using `wary setup --secrets --window --key NEO4J_PASSWORD` (pops open a clean terminal window so you can paste or type once and auto-close, automatically stripping any stale plaintext copy from `.env`). Never store passwords or API keys in plaintext `.env` files. Process environment values take precedence. `WARY_CONFIG` selects a particular YAML file and `WARY_ENV_FILE` selects a particular dotenv file.
 
 Relative `--run` and `--registry` paths resolve under `<WARY_ROOT>` automatically (pass absolute paths if you want to place them elsewhere). For a source checkout where you want state outside the repo, set `WARY_STATE_ROOT` to your private state directory. Compare the configured target in `wary preflight --status` with the one you intend to use.
 
 ### Create the disposable Neo4j target
 
-For a managed loopback Neo4j Community 5.24+ installation (recommended), download **Neo4j Community Server 5.26 LTS** from [Neo4j Deployment Center](https://neo4j.com/deployment-center/) or `https://dist.neo4j.org/` (verify its `.sha256` checksum; on macOS, install Java 21 via `brew install openjdk@21` and extract the 5.26 LTS tarball rather than running unversioned `brew install neo4j`, which installs 2025/2026+ CalVer), extract it (for example into `%LOCALAPPDATA%\Wary\vendor\neo4j` on Windows or `~/Library/Application Support/Wary/vendor/neo4j` on macOS), and run:
+For a managed loopback Neo4j Community 5.24+ installation (recommended), download **Neo4j Community Server 5.26 LTS** from [Neo4j Deployment Center](https://neo4j.com/deployment-center/) or `https://dist.neo4j.org/` (verify its `.sha256` checksum; on Windows where `winget` or admin rights are blocked, download the official **Adoptium Temurin 21 portable ZIP** from `https://adoptium.net/temurin/releases/?version=21` and extract it into `%LOCALAPPDATA%\Wary\vendor\jdk`, which `wary database start` and `autostart` detect automatically without system `PATH` edits, or pass `--java-home PATH`; on macOS, install Java 21 via `brew install openjdk@21` and extract the 5.26 LTS tarball rather than running unversioned `brew install neo4j`, which installs 2025/2026+ CalVer), extract Neo4j (for example into `%LOCALAPPDATA%\Wary\vendor\neo4j` on Windows or `~/Library/Application Support/Wary/vendor/neo4j` on macOS), and run:
 
 ```sh
 wary database start --home "PATH_TO_NEO4J_COMMUNITY"
 ```
 
-That initializes loopback-only `neo4j.conf` on Bolt port **`19187`**, stores `NEO4J_PASSWORD` in Windows Credential Manager (built in on Windows) or OS keychain on macOS/Linux when the optional `[keychain]` extra (`keyring`) is installed (otherwise falls back cleanly to your private `<WARY_ROOT>/.env`), sets the initial password, writes `NEO4J_*` and `WARY_LOCAL_NEO4J_*` into `.env`, and waits for Bolt readiness. Run `wary database autostart` to register a non-admin, battery-safe sign-in task for Neo4j and `wary serve` (no elevation required on Windows), and `wary database stop` to shut it down cleanly.
+That initializes loopback-only `neo4j.conf` on Bolt port **`19187`**, auto-generates a strong random `NEO4J_PASSWORD` straight into Windows Credential Manager (built in on Windows), macOS Keychain (built in on macOS), or OS Keychain on Linux when `[keychain]` (`keyring`) is installed (zero password typing needed; if you prefer to choose your own password first, run `wary setup --secrets --window --key NEO4J_PASSWORD`), writes only non-secret `NEO4J_*` and `WARY_LOCAL_NEO4J_*` connection settings into `.env`, sets the initial password, and waits for Bolt readiness. Run `wary database autostart` to register a non-admin, battery-safe sign-in task for Neo4j and `wary serve` (no elevation required on Windows), and `wary database stop` to shut it down cleanly.
 
-Alternatively, if you run your own Neo4j Desktop or Community Server bound to loopback, verify `RETURN 1`, and set these values (use port `19187` for `wary database start`, or `7687` only if your own standalone Neo4j listens on the default Bolt port):
+Alternatively, if you run your own Neo4j Desktop or Community Server bound to loopback, verify `RETURN 1`, put the non-secret connection values in `.env` (use port `19187` for `wary database start`, or `7687` only if your own standalone Neo4j listens on the default Bolt port), and store your password in Windows Credential Manager / OS Keychain via `wary setup --secrets --window --key NEO4J_PASSWORD` (never plaintext in `.env`):
 
 ```dotenv
 NEO4J_URI=bolt://127.0.0.1:19187
 NEO4J_DATABASE=neo4j
 NEO4J_USER=neo4j
-NEO4J_PASSWORD=YOUR_DISPOSABLE_DATABASE_PASSWORD
 GRAPHITI_GROUP_ID=wary-dev-walkthrough
 ```
 
@@ -86,7 +85,7 @@ For an affected Codex launch, retry with a temporary socket-directory override (
 
 ## 5. Preview and admit one source
 
-Pick a completed chat with a distinctive decision or correction. An assistant can suggest a recent human chat. Configure your confidential names and patterns locally in `data/screen.txt`, or run `wary setup --screen` in your own terminal (never type confidential client names into AI chat). Use one `name: ...` or `pattern: ...` per line (for example `pattern: (?i)MATTER-[0-9]{4}`), or set `WARY_SCRUB_PATH` for another file. Scrub checks raw content and the source path and fails closed when zero active rules are loaded unless you explicitly confirm no confidential rules are needed in `wary setup --screen` (`policy: no-confidential-rules` in `data/screen.txt`) or pass `--no-screen-rules` on manual commands. A match holds the source out of ordinary verbatim extraction. Inspect the status, screen-file detection, policy, and rule counts before proceeding.
+Pick a completed chat with a distinctive decision or correction. An assistant can suggest a recent human chat. Configure your confidential names and regex patterns in `data/screen.txt` (your onboarding agent can give examples, convert plain-English rules into tested regexes, and explain each rule before saving; for strict NDA literal names you prefer to keep out of cloud chat, edit `data/screen.txt` locally or run optional `wary setup --screen`). Use one `name: ...` or `pattern: ...` per line (for example `pattern: (?i)\bMATTER-[0-9]{4}\b`), or set `WARY_SCRUB_PATH` for another file. Scrub checks raw content and the source path and fails closed when zero active rules are loaded unless you explicitly confirm no confidential rules are needed (`policy: no-confidential-rules` in `data/screen.txt`) or pass `--no-screen-rules` on manual commands. A match holds the source out of ordinary verbatim extraction. Inspect the status, screen-file detection, policy, and rule counts before proceeding.
 
 ```sh
 python -m wary.intake.scrub check "PATH_TO_TRANSCRIPT"
@@ -97,7 +96,7 @@ Substitute the adapter for your chat. Check the preview's native ID, message cou
 
 ### Use OpenAI with a personal graph
 
-In your private YAML, change the existing `llm.provider` and `embedder.provider` values to `openai`. Keep their provider definitions, including the sample's standard service tier. Set `OPENAI_API_KEY` privately. These saved choices also apply when the reader and hook start. The graph continues to run on your machine.
+In your private YAML, change the existing `llm.provider` and `embedder.provider` values to `openai`. Keep their provider definitions, including the sample's standard service tier. Store `OPENAI_API_KEY` in Windows Credential Manager / OS Keychain via `wary setup --secrets --window --key OPENAI_API_KEY` (never plaintext in `.env`). These saved choices also apply when the reader and hook start. The graph continues to run on your machine.
 
 Replace `SOURCE_REF` with the one admission returned. This example previews an ingest capped at $0.80 and 40 calls. Change the limits to your own approved amount.
 
@@ -111,7 +110,7 @@ For a custom hosted endpoint (such as xAI / Grok at `https://api.x.ai/v1` with `
 
 ### Configure local inference
 
-Install the local extra (`pip install "wary-engine[local]==1.0.0a53"` or `pip install "dist/wary_engine-1.0.0a53-py3-none-any.whl[local]"`) and keep the two provider choices at `local`.
+Install the local extra (`pip install "wary-engine[local]==1.0.0a54"` or `pip install "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"`) and keep the two provider choices at `local`.
 - **With a suitable GPU (recommended):** start a loopback OpenAI-compatible chat runtime (`llama-server`, Ollama, or LM Studio, for example on port `18082`) and set `WARY_LOCAL_LLM_URL`, `WARY_LOCAL_LLM_MODEL`, and (when your launcher sets `--api-key`) `WARY_LOCAL_LLM_API_KEY` (Wary sends `local-loopback` by default). Pair it either with a loopback `llama-server` Nomic embedding server on `18081` (`768` dims + `POST /tokenize`) plus MiniLM ONNX, or run `wary setup --download-cpu-onnx` to use in-process CPU ONNX Nomic embeddings alongside your GPU chat model without running a second embedding daemon.
 - **Without a suitable GPU (CPU ONNX fallback):** run `wary setup --download-cpu-onnx` to download `nomic-embed-text-v1.5` (`model_quantized.onnx` + `tokenizer.json`) and `ms-marco-MiniLM-L6-v2` into `<state>/models/` and enable `embedder.local.backend: onnx` (`WARY_LOCAL_EMBEDDING_BACKEND=onnx`, `WARY_EMBEDDER_DIR`), eliminating the need for `llama-server` on CPU laptops.
 - **Initialize a fresh empty local database before starting `wary serve`:** once your local embedding backend (`onnx` or `:18081`) is configured, run `wary database init-embeddings` on a verified-empty database to build Graphiti indexes and write `embedding-profile.json` (refuses populated unregistered or incompatible databases; do not run this on an `--profile api` OpenAI database).
@@ -211,7 +210,7 @@ Restart Codex and trust the exact command in Settings -> Hooks or the CLI hooks 
 
 ### Compare the first replies on your own decision
 
-For a direct A/B comparison, ask the same question in two fresh chats with the same model and tool access: first with `wary hook off`, then with `wary hook on` (or `wary hook forget` followed by `wary hook arm 1` to isolate a single chat). Save their first replies, compare them with the original source, and open **Rate this recall** in the receipt for the feedback command.
+For a direct A/B comparison, ask the same question in two fresh chats with the same model and tool access: first with `wary hook off`, then with `wary hook on` (or `wary hook forget` followed by `wary hook arm 1` to isolate a single chat). Save their first replies, open the receipt link to inspect each supplied memory and its verbatim source quote, and compare the replies against the original source. For scripted local evaluation, you can also log a turn verdict via `wary hook feedback SESSION TIMESTAMP helped|none-helped|no-memory`.
 
 ### Other clients
 
@@ -220,7 +219,7 @@ For a direct A/B comparison, ask the same question in two fresh chats with the s
 - **Cursor:** Run `wary connect --client cursor` to register `mcpServers.wary` in `~/.cursor/mcp.json`, and `wary setup --install-skills --client cursor` to create and populate `~/.agents/skills/`. Cursor uses Wary MCP tools and skills (no Wary prompt-hook adapter).
 - **Windsurf:** Run `wary connect --client windsurf` to register `mcpServers.wary` (`serverUrl`) in `~/.codeium/windsurf/mcp_config.json`, and `wary setup --install-skills --client windsurf` to populate `~/.agents/skills/` and link `~/.codeium/windsurf/skills/`. Windsurf uses Wary MCP tools and skills (no Wary prompt-hook adapter).
 - **GitHub Copilot Chat in local VS Code:** Run `wary connect --client copilot` to write `servers.wary` into VS Code User `mcp.json` and `mcpServers.wary` into `~/.copilot/mcp-config.json`, and run `wary setup --install-skills --client copilot` to create and populate `~/.agents/skills/`. Confirm server trust when VS Code prompts and use the `get_status`, `search_claims`, and `get_source_episodes` MCP tools plus global skills in `~/.agents/skills/`. No Wary prompt-hook adapter is registered for Copilot.
-- **Antigravity:** Run `wary connect --client antigravity` (or add `http://127.0.0.1:18090/mcp/` under `mcpServers.wary` in your Antigravity `mcp_config.json`), run `wary setup --install-skills --client antigravity` to populate `~/.agents/skills/` and link `~/.gemini/config/skills/` (unless already linked to `~/.agents/skills/`), and register `SessionStart` and `PreInvocation` command hooks in `hooks.json` running `"<path-to-venv-python>" -m wary hook antigravity` (timeout `120`).
+- **Antigravity:** Run `wary connect --client antigravity` (or add `http://127.0.0.1:18090/mcp/` under `mcpServers.wary` in `~/.gemini/config/mcp_config.json`), run `wary setup --install-skills --client antigravity` to populate `~/.agents/skills/` and link `~/.gemini/config/skills/` (unless already linked to `~/.agents/skills/`), and register `SessionStart` and `PreInvocation` command hooks in `~/.gemini/config/hooks.json` running `"<path-to-venv-python>" -m wary hook antigravity` (timeout `120`).
 
 ## 8. Upgrading Wary in place
 
@@ -228,7 +227,7 @@ On Windows, stop any running `wary serve` process (including one launched by `wa
 
 1. Stop `wary serve` (and pause `Wary Services` autostart if enabled).
 2. **If upgrading from `alpha.47` or earlier (`wary` -> `wary-engine` migration):** uninstall the legacy `wary` distribution inside `<WARY_ROOT>/.venv` *before* installing `wary-engine` so only one distribution owns `wary/` (`python -m pip uninstall -y wary`). If both were accidentally installed, run `python -m pip uninstall -y wary wary-engine` first. Your private `<WARY_ROOT>/data/` state (including `data/screen.txt`) stays untouched.
-3. Install the new wheel inside your `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a53"` (or `"dist/wary_engine-1.0.0a53-py3-none-any.whl[local]"` from a release ZIP) and verify `wary --version` prints `wary 1.0.0a53`. If an earlier interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a53"`.
+3. Install the new wheel inside your `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a54"` (or `"dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"` from a release ZIP) and verify `wary --version` prints `wary 1.0.0a54`. If an earlier interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a54"`.
 4. Run `wary setup --install-skills` and `wary connect --register-hook` to refresh global skills, clean up unmodified retired skill names, and update Claude Code's plugin cache.
 5. Restart `wary serve` (and re-enable `wary database autostart` if used).
 

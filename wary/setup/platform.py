@@ -831,11 +831,11 @@ def _seat_route_for_clients(
                 "role_routes": {
                     "extraction": [
                         _entry("claude-seat", "sonnet", True),
-                        _entry("codex-seat", "gpt-5.4-mini", False),
+                        _entry("codex-seat", "codex-default", False),
                     ],
                     "selector": [
                         _entry("claude-seat", "haiku", True),
-                        _entry("codex-seat", "gpt-5.4-mini", False),
+                        _entry("codex-seat", "codex-default", False),
                     ],
                 },
                 "note": (
@@ -851,15 +851,15 @@ def _seat_route_for_clients(
                 "embedder_backend": "onnx",
                 "ready": True,
                 "sign_in_required": False,
-                "extraction": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
-                "selector": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
+                "extraction": {"provider": "codex-seat", "model": "codex-default"},
+                "selector": {"provider": "codex-seat", "model": "codex-default"},
                 "role_routes": {
                     "extraction": [
-                        _entry("codex-seat", "gpt-5.4-mini", True),
+                        _entry("codex-seat", "codex-default", True),
                         _entry("claude-seat", "sonnet", False),
                     ],
                     "selector": [
-                        _entry("codex-seat", "gpt-5.4-mini", True),
+                        _entry("codex-seat", "codex-default", True),
                         _entry("claude-seat", "haiku", False),
                     ],
                 },
@@ -875,16 +875,16 @@ def _seat_route_for_clients(
             "embedder_backend": "onnx",
             "ready": not both_signed_out,
             "sign_in_required": both_signed_out,
-            "extraction": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
+            "extraction": {"provider": "codex-seat", "model": "codex-default"},
             "selector": {"provider": "claude-seat", "model": "haiku"},
             "role_routes": {
                 "extraction": [
-                    _entry("codex-seat", "gpt-5.4-mini", codex_auth),
+                    _entry("codex-seat", "codex-default", codex_auth),
                     _entry("claude-seat", "sonnet", claude_auth),
                 ],
                 "selector": [
                     _entry("claude-seat", "haiku", claude_auth),
-                    _entry("codex-seat", "gpt-5.4-mini", codex_auth),
+                    _entry("codex-seat", "codex-default", codex_auth),
                 ],
             },
             "note": (
@@ -905,11 +905,11 @@ def _seat_route_for_clients(
             "embedder_backend": "onnx",
             "ready": not signed_out,
             "sign_in_required": signed_out,
-            "extraction": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
-            "selector": {"provider": "codex-seat", "model": "gpt-5.4-mini"},
+            "extraction": {"provider": "codex-seat", "model": "codex-default"},
+            "selector": {"provider": "codex-seat", "model": "codex-default"},
             "role_routes": {
-                "extraction": [_entry("codex-seat", "gpt-5.4-mini", codex_auth)],
-                "selector": [_entry("codex-seat", "gpt-5.4-mini", codex_auth)],
+                "extraction": [_entry("codex-seat", "codex-default", codex_auth)],
+                "selector": [_entry("codex-seat", "codex-default", codex_auth)],
             },
             "note": (
                 "No suitable GPU detected; Codex is installed but signed out. "
@@ -1059,8 +1059,13 @@ def detect_clients(
     if claude_dir.is_dir() or (probe_host and (shutil.which("claude") or shutil.which("claude.exe"))):
         detected.append("claude")
 
-    agy_dir = user_home / ".gemini/antigravity"
-    if agy_dir.is_dir() or (probe_host and (os.environ.get("ANTIGRAVITY_AGENT") or shutil.which("agy"))):
+    agy_dirs = (
+        user_home / ".gemini/antigravity",
+        user_home / ".gemini/antigravity-cli",
+        user_home / ".gemini/antigravity-ide",
+        user_home / ".gemini/config",
+    )
+    if any(d.is_dir() for d in agy_dirs) or (probe_host and (os.environ.get("ANTIGRAVITY_AGENT") or shutil.which("agy"))):
         detected.append("antigravity")
 
     copilot_dir = Path((os.environ.get("COPILOT_HOME") if probe_host else None) or (user_home / ".copilot")).expanduser()
@@ -1141,8 +1146,114 @@ def _is_neo4j_home(path: Path) -> bool:
     return False
 
 
+_SYSTEM_NON_JDK_ROOTS = frozenset({"/", "/usr", "/usr/local"})
+
+
+def _natural_path_key(path: Path) -> tuple[tuple[int, int | str], ...]:
+    parts = re.split(r"(\d+)", path.name)
+    return tuple((1, int(tok)) if tok.isdigit() else (0, tok.lower()) for tok in parts if tok)
+
+
+def _is_java_home(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if os.name != "nt" and path.as_posix().rstrip("/") in ("", "/usr", "/usr/local"):
+        return False
+    try:
+        posix = path.expanduser().resolve().as_posix().rstrip("/") or "/"
+    except OSError:
+        posix = path.as_posix().rstrip("/") or "/"
+    if os.name != "nt" and posix in _SYSTEM_NON_JDK_ROOTS:
+        return False
+    java_name = "java.exe" if os.name == "nt" else "java"
+    return (path / "bin" / java_name).is_file()
+
+
+def _resolve_java_candidate(path: Path) -> Path | None:
+    """Resolve a JDK/JRE home directory directly, via macOS Contents/Home, or one level inside an extracted ZIP."""
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return None
+    if _is_java_home(resolved):
+        return resolved
+    mac_home = resolved / "Contents/Home"
+    if _is_java_home(mac_home):
+        return mac_home.resolve()
+    if resolved.is_dir():
+        try:
+            children = sorted(resolved.iterdir(), key=_natural_path_key, reverse=True)
+        except OSError:
+            children = []
+        for child in children:
+            if not child.is_dir():
+                continue
+            if _is_java_home(child):
+                return child.resolve()
+            child_mac = child / "Contents/Home"
+            if _is_java_home(child_mac):
+                return child_mac.resolve()
+    return None
+
+
+def discover_java_home(*, state_root: Path | None = None, home: Path | None = None) -> Path | None:
+    """Locate a usable Java runtime (preferring remembered/portable `<state_root>/vendor/jdk*` ZIPs over ambient JAVA_HOME/PATH)."""
+    root = state_root or default_state_root(home=home)
+    candidates: list[Path] = []
+    remembered = root / "java-home.txt"
+    if remembered.is_file():
+        text = remembered.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            candidates.append(Path(text))
+    vendor_dir = root / "vendor"
+    if vendor_dir.is_dir():
+        vendor_hits: list[Path] = []
+        for pattern in ("jdk*", "temurin*", "openjdk*", "java*", "jre*"):
+            vendor_hits.extend(vendor_dir.glob(pattern))
+        candidates.extend(sorted(set(vendor_hits), key=_natural_path_key, reverse=True))
+    env_java = (os.environ.get("JAVA_HOME") or "").strip() if home is None else ""
+    if env_java:
+        candidates.append(Path(env_java))
+    if sys.platform == "darwin" and home is None:
+        java_home_helper = Path("/usr/libexec/java_home")
+        if java_home_helper.is_file():
+            for helper_args in ([str(java_home_helper), "-v", "21"], [str(java_home_helper)]):
+                probed = _run_probe(helper_args)
+                if probed:
+                    candidates.append(Path(probed))
+        jvm_dir = Path("/Library/Java/JavaVirtualMachines")
+        if jvm_dir.is_dir():
+            candidates.extend(sorted(jvm_dir.glob("*.jdk"), key=_natural_path_key, reverse=True))
+        for brew_jdk in (
+            Path("/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"),
+            Path("/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"),
+        ):
+            candidates.append(brew_jdk)
+
+    for cand in candidates:
+        resolved = _resolve_java_candidate(cand)
+        if resolved is not None:
+            return resolved
+
+    if home is None:
+        java_exe = shutil.which("java") or shutil.which("java.exe")
+        if java_exe:
+            raw_exe = Path(java_exe)
+            # Never treat macOS's Apple `/usr/bin/java` placeholder stub as an installed JDK.
+            if sys.platform == "darwin" and raw_exe.as_posix() == "/usr/bin/java":
+                return None
+            try:
+                resolved_exe = raw_exe.resolve()
+            except OSError:
+                resolved_exe = raw_exe
+            parent_home = resolved_exe.parent.parent
+            if _is_java_home(parent_home):
+                return parent_home
+    return None
+
+
 def discover_neo4j(*, state_root: Path | None = None, home: Path | None = None) -> dict[str, Any]:
-    """Auto-discover running loopback Neo4j Bolt ports and installed Neo4j Community directories."""
+    """Auto-discover running loopback Neo4j Bolt ports, installed Neo4j Community directories, and Java homes."""
     user_home = (home or Path.home()).expanduser()
     root = state_root or default_state_root(home=home)
 
@@ -1188,13 +1299,20 @@ def discover_neo4j(*, state_root: Path | None = None, home: Path | None = None) 
         if _is_neo4j_home(resolved):
             homes.append(str(resolved))
 
-    java_exe = shutil.which("java") or shutil.which("java.exe")
+    java_home = discover_java_home(state_root=root, home=home)
+    if java_home is not None:
+        java_found = True
+    elif home is None and sys.platform != "darwin":
+        java_found = bool(shutil.which("java") or shutil.which("java.exe"))
+    else:
+        java_found = False
     docker_exe = shutil.which("docker") or shutil.which("docker.exe")
     return {
         "running_bolt_ports": running_ports,
         "neo4j_homes": homes,
         "recommended_neo4j_home": homes[0] if homes else None,
-        "java_found": bool(java_exe),
+        "java_found": java_found,
+        "java_home": str(java_home) if java_home is not None else None,
         "docker_found": bool(docker_exe),
     }
 

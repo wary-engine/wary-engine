@@ -9,10 +9,10 @@ Walk a new user from a fresh Wary Engine checkout to their first verified, sourc
 
 ## Non-Negotiable Rules
 
-1. **Configure screening locally before admitting any transcript.** Never ask the user to type confidential client, matter, or project names into AI chat. Tell them to run `wary setup --screen` in their own terminal (or edit `data/screen.txt` locally) to add confidential rules or explicitly confirm no confidential rules are needed (`policy: no-confidential-rules`) before running `wary admit --approve`, `wary schedule configure --approve`, or any model call. Screening starts comments-only and fails closed with zero active rules unless that local confirmation is recorded or the human explicitly passes `--no-screen-rules` on manual commands (recorded in the admission/ingest receipt).
+1. **Configure screening with clear examples and confirmation before admitting any transcript.** Walk the user through `data/screen.txt` directly in chat (do not pop up a terminal or kick them out to `wary setup --screen` by default): give concrete examples of what to enter, convert their plain-English descriptions into validated `name:` / `pattern:` regex rules, show the full proposed block back with a plain-English explainer for every rule, and write `data/screen.txt` only after they confirm. Mention once that if they have strict NDA literal names they cannot type into a cloud chat, they can provide a fake format example for regexes and add those private `name:` lines locally in `data/screen.txt` (or optional `wary setup --screen`). Screening starts comments-only and fails closed with zero active rules until rules are active or the user explicitly confirms `policy: no-confidential-rules` (or passes `--no-screen-rules` on manual commands).
 2. **Start on a disposable graph.** First onboarding always targets a fresh local Neo4j database, a `wary-dev-*` group (for example `wary-dev-walkthrough`), and a fresh identity registry (`data/state/identity-walkthrough`). Never attach to an existing durable group during onboarding.
 3. **Keep human approvals explicit.** Never infer `--approve`, cloud transmission consent, positive `--dollars`/`--calls` ceilings, or durable-group authorization.
-4. **Never print secrets or private screen terms.** Verify rule loading through `python -m wary.intake.scrub check` (`clean` / `flagged` and rule counts only) and never echo `.env` credentials or confidential names into logs or summaries.
+4. **Store passwords and API keys in the OS credential vault, never `.env` or chat.** Whenever a user needs to set a Neo4j password (`NEO4J_PASSWORD`) or provider API key (`OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, etc.), launch `wary setup --secrets --window --key <NAME>` so a dedicated local terminal window pops up for them to paste or type once straight into Windows Credential Manager / OS Keychain (and automatically removes any stale plaintext copy from `.env`). Never ask for passwords/API keys in chat, never write them to `.env`, and never echo secrets or private screen terms into logs or summaries.
 
 ## Workflow (7 Steps)
 
@@ -26,7 +26,7 @@ Discover the local inference setup before asking the user to choose a route. Run
 
 Then inspect the installation:
 
-- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a53"`) or from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a53-py3-none-any.whl[local]"`; add `,keychain` if you want `keyring` OS credential vault support; avoid `pip install .` from a bare GitHub clone during alpha; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
+- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a54"`) or from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; avoid `pip install .` from a bare GitHub clone during alpha; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
 - Check effective environment overrides (`WARY_*`, `NEO4J_*`, `GRAPHITI_GROUP_ID`) so an ambient variable does not redirect to another database or group.
 - Run read-only smoke checks (`wary setup --status --json` also reports `seat_auth` sign-in state for detected Claude/Codex CLIs):
 
@@ -47,7 +47,7 @@ Use those observations to propose the route this machine can run. Confirm the in
 
 Check `wary setup --status --json` first to inspect `gpu`, `detected_clients`, and `recommended_routes`.
 
-Record `owner.name`, `owner.slug` (keep stable after first ingest), `owner.aliases`, and `graphiti.group_id: wary-dev-walkthrough` in `config/wary.yaml`. Confirm a fresh local Neo4j >= 5.24 (`5.26 LTS` recommended; on macOS extract the 5.26 LTS tarball + Java 21 rather than unversioned `brew install neo4j`, which installs 2025/2026+ CalVer; managed via `wary database start --home PATH` on `bolt://127.0.0.1:19187`, or standalone Neo4j Desktop/Docker) answers `RETURN 1`. Never mix `768`-dim local embeddings and `1536`-dim API embeddings in the same database. For `--profile local`, set `WARY_LOCAL_NEO4J_URI`, `WARY_LOCAL_NEO4J_DATABASE`, and `WARY_LOCAL_ALLOW_EMPTY_REBUILD=1` on the very first write to a fresh empty local database (remove `WARY_LOCAL_ALLOW_EMPTY_REBUILD` once initialized).
+Record `owner.name`, `owner.slug` (keep stable after first ingest), `owner.aliases`, and `graphiti.group_id: wary-dev-walkthrough` in `config/wary.yaml`. Confirm a fresh local Neo4j >= 5.24 (`5.26 LTS` recommended; on Windows when `winget` is blocked or admin is unavailable, download the official Adoptium Temurin 21 portable ZIP from `https://adoptium.net/temurin/releases/?version=21` and extract it into `%LOCALAPPDATA%\Wary\vendor\jdk`, which `wary database start` and `autostart` auto-detect without system `PATH` edits, or pass `--java-home PATH`; on macOS extract the 5.26 LTS tarball + Java 21 rather than unversioned `brew install neo4j`, which installs 2025/2026+ CalVer; managed via `wary database start --home PATH` on `bolt://127.0.0.1:19187`, or standalone Neo4j Desktop/Docker) answers `RETURN 1`. For Wary-managed `wary database start`, letting Wary auto-generate a strong random password straight into Windows Credential Manager / macOS Keychain is the recommended zero-friction default (zero `.env` plaintext and no password to invent or remember). Whenever the user needs to enter an existing standalone Neo4j password, choose a custom password, or store a BYOM/OpenAI API key, run `wary setup --secrets --window --key <NAME>` so a dedicated terminal window pops up for a single paste/entry straight into Credential Manager / OS Keychain (never `.env` or chat). Never mix `768`-dim local embeddings and `1536`-dim API embeddings in the same database. For `--profile local`, set `WARY_LOCAL_NEO4J_URI`, `WARY_LOCAL_NEO4J_DATABASE`, and `WARY_LOCAL_ALLOW_EMPTY_REBUILD=1` on the very first write to a fresh empty local database (remove `WARY_LOCAL_ALLOW_EMPTY_REBUILD` once initialized).
 
 ### 2. Install Wary's bundled skills globally (if not already present)
 
@@ -58,29 +58,39 @@ Wary ships seven global skills under `skills/`: five daily-use skills (`wary-tra
 
 ### 3. Populate confidential screening rules (`data/screen.txt`) [Required Gate]
 
-**Confidentiality boundary (relay, never collect):** Never ask the user to paste confidential client, employer, counterparty, or matter names into an AI chat (chat messages can leave the machine via cloud model providers). Inspect readiness only through `wary setup --status --json`, which reports rule counts and file presence without printing private terms.
+**Lead this step interactively in chat (do not pop open a terminal or bounce the user to `wary setup --screen` by default).** Follow this five-part flow before writing `<WARY_ROOT>/data/screen.txt`:
 
-Tell the user directly to handle screening locally before admitting any source:
+1. **Explain what Scrub does and give concrete examples of what they can input.** Before asking for input, tell the user that `wary.intake.scrub` checks every raw transcript and file path before extraction so flagged sessions are held out of verbatim capture and run through anonymized extraction (masking + masked extraction + Stage-4 review, projecting a single `sanitized_note` plus surviving non-leaking records). Give concrete examples across categories so they know what belongs in `data/screen.txt`:
+   - **Literal names (`name:`):** client, employer, or counterparty names, internal project codenames, or personal names (for example `Acme Corp`, `Project Falcon`). Literal names match case-insensitively on alphanumeric boundaries.
+   - **Code / ID / domain patterns (`pattern:`):** matter, case, project, or ticket numbers (for example "codes like `MATTER-1234`" or "`PRJ` followed by 5 digits, except placeholder `PRJ00000`"), private email domains (for example `@clientdomain.com`), or account/reference formats.
+   - **Nothing confidential (personal install):** they can say "none" to record `policy: no-confidential-rules`.
+2. **Give one brief NDA privacy caveat (not a forced terminal bounce):** tell them that if they have strict NDA literal names they cannot type into a cloud chat, they can describe the *format* with a fake example (like `XX12345`) so you can build the regex here, and paste only those private literal `name:` lines directly into `<WARY_ROOT>/data/screen.txt` (or run optional `wary setup --screen`) afterward. Otherwise, they can describe everything in plain English right in chat.
+3. **Convert their plain-English input into validated `name:` / `pattern:` rules:** translate what they describe into clean `name:` lines and well-bounded `pattern:` regexes (for example using `(?i)` and alphanumeric boundaries `(?<![A-Za-z0-9])...(?![A-Za-z0-9])` or `\b` plus negative lookaheads for placeholder exclusions when asked). Compile-check every regex via `wary.intake.scrub._compile_pattern` before showing it back so invalid syntax never reaches the user.
+4. **Show the complete proposed rule block back with a plain-English explainer before locking in:** present the exact lines you plan to write to `<WARY_ROOT>/data/screen.txt`, and for **each rule** include:
+   - a plain-English explanation of what it catches (with 1-2 concrete example matches), and
+   - what it avoids (case-insensitivity, boundary behavior, and any exclusions).
+   Ask explicitly: **"Want me to lock these rules into `<WARY_ROOT>/data/screen.txt`, or tweak anything first?"** Do not write the file or move to Step 4 until they confirm.
+5. **Lock in and verify:** once confirmed, write `<WARY_ROOT>/data/screen.txt` (never printing private terms back into later logs or handoff summaries; if they kept strict NDA literal names local, write the confirmed `pattern:` rules and pause for them to add their literal `name:` lines locally and say "ready"). Confirm rule count and clean parsing with `wary setup --status --json`.
 
-- Review and edit `<WARY_ROOT>/data/screen.txt` directly in a local editor, or run `wary setup --screen` in their own terminal (never inside agent chat).
-- `wary setup --init` creates a comments-only `data/screen.txt` template with generic commented examples (fail-closed until configured):
+Reference file syntax (`<WARY_ROOT>/data/screen.txt`):
 
 ```text
 # Confidential screening rules (one entry per line; # starts a comment)
 # Literal names match case-insensitively on alphanumeric boundaries:
-# name: Example Client
-# name: Project Horizon
+# name: Acme Corp
+# name: Project Falcon
 
 # Regex patterns match case-insensitively across raw text and file paths:
-# pattern: (?i)MATTER-[0-9]{4}
+# pattern: (?i)\bMATTER-[0-9]{4}\b
+# pattern: (?i)@clientdomain\.com\b
 
 # Or, for personal installs with no confidential screening rules:
 # policy: no-confidential-rules
 ```
 
-Additional regex rules can also be supplied via `WARY_SCRUB_PATTERNS` (semicolon-separated or JSON array of regex strings). Explain clearly what screening covers: `wary.intake.scrub` screens the full raw session and source path (including discarded tool traffic) before extraction so flagged sessions never store verbatim raw episodes or sensitive strings; unless raw-tool hits are verified bit-for-bit by an operator `--screen-review`, flagged captures run the anonymized extraction pipeline (deterministic masking, masked extraction, and Stage-4 inference review, projecting one `sanitized_note` episode plus surviving non-leaking records with per-record `scrub_impact`). Screening is a deterministic engagement safeguard, not a universal PII detector.
+Additional regex rules can also be supplied via `WARY_SCRUB_PATTERNS` (semicolon-separated or JSON array of regex strings). Screening is a deterministic engagement safeguard, not a universal PII detector.
 
-**Fail-closed rule:** `python -m wary.intake.scrub check`, `wary admit --approve`, `wary preflight`, `wary ingest`, `wary ingest-live prepare`, `wary schedule configure --approve`, `wary schedule run`, and `wary exchange` refuse to run if `data/screen.txt` is missing or contains zero active rules without an explicit `policy: no-confidential-rules` confirmation. If the user has no confidential names or code patterns to screen, they can confirm that locally in `wary setup --screen` (writing `policy: no-confidential-rules`) or pass `--no-screen-rules` explicitly on manual commands (recorded in receipts and run status).
+**Fail-closed rule:** `python -m wary.intake.scrub check`, `wary admit --approve`, `wary preflight`, `wary ingest`, `wary ingest-live prepare`, `wary schedule configure --approve`, `wary schedule run`, and `wary exchange` refuse to run if `data/screen.txt` is missing or contains zero active rules without an explicit `policy: no-confidential-rules` confirmation (or explicit `--no-screen-rules` on manual commands, recorded in receipts).
 
 **Verify the rules parse and execute cleanly on the candidate suggested in Step 5 before admission:**
 
@@ -90,7 +100,7 @@ python -m wary.intake.scrub check "PATH_TO_SAMPLE_TRANSCRIPT"
 
 - Exit `0` (`"status": "clean"`): rules loaded cleanly and the sample matched zero rules.
 - Exit `1` (`"status": "flagged"`): rules loaded cleanly and flagged the sample; choose a clean starter transcript for onboarding or confirm how the user wants the flagged session handled.
-- Exit `1` (`"category": "screen_configuration"`): `data/screen.txt` is missing, has zero active rules without `policy: no-confidential-rules`, or contains an invalid line/regex (every non-comment line must be `name:`, `pattern:`, or `policy: no-confidential-rules`). **Fix locally and re-verify before proceeding.**
+- Exit `1` (`"category": "screen_configuration"`): `data/screen.txt` is missing, has zero active rules without `policy: no-confidential-rules`, or contains an invalid line/regex (every non-comment line must be `name:`, `pattern:`, or `policy: no-confidential-rules`). **Fix with the user and re-verify before proceeding.**
 
 ### 4. Set up the browser-chat export bridge (optional, one-time manual browser click)
 
@@ -153,7 +163,7 @@ Verify:
 ### 7. Connect the client, enable nightly scheduled capture, and verify live recall
 
 1. Start `wary database start` + `wary serve` on `127.0.0.1:18090` (and run `wary database autostart` so both start silently at sign-in), then verify `http://127.0.0.1:18090/health` reports the configured database and group.
-2. Run `wary connect --register-hook` (auto-selecting the sole detected client, or passing `--client all` across detected harnesses) to register the loopback read-only MCP endpoint (`http://127.0.0.1:18090/mcp/`), write read-only MCP auto-approval trust where supported (`mcp__wary__*` and `mcp__plugin_wary_wary__*` in Claude Code, `default_tools_approval_mode = "auto"` in Codex, `mcpServers.wary.trust = true` in Gemini CLI; `--no-trust-mcp` to opt out), and merge the client prompt hook cleanly on `claude`, `codex`, and `gemini-cli` without overwriting existing hooks (`cursor`, `windsurf`, and `copilot` register MCP + global skills without a prompt-hook adapter). If a client harness restricts agents from editing its own settings file, ask the user to run `wary connect --register-hook` once in their terminal.
+2. Run `wary connect --register-hook` (auto-selecting the sole detected client, or passing `--client all` across detected harnesses) to register the loopback read-only MCP endpoint (`http://127.0.0.1:18090/mcp/`), write read-only MCP auto-approval trust where supported (`mcp__wary__*` and `mcp__plugin_wary_wary__*` in Claude Code, `default_tools_approval_mode = "auto"` in Codex, `mcpServers.wary.trust = true` in Gemini CLI), and merge the client prompt hook cleanly on `claude`, `codex`, and `gemini-cli` without overwriting existing hooks (`cursor`, `windsurf`, and `copilot` register MCP + global skills without a prompt-hook adapter). **Keep read-only MCP auto-trust enabled by default:** every Wary MCP tool is strictly loopback and read-only (`readOnlyHint=True`, zero write/delete tools), so never pass `--no-trust-mcp` unilaterally or fall back to untrusted manual `claude mcp add` unless the user explicitly asks to opt out. If a client harness (such as Claude Code's auto-mode classifier) restricts agents from editing its own settings file, ask the user to run `wary connect --register-hook` once in their terminal (or approve that command by name) so auto-trust and hooks are both applied cleanly.
 3. **Set up automatic nightly scheduled capture (30-day lookback, daily-capped default):** Preview and, with user approval, authorize the user's native chat folder(s) (`codex=...`, `claude-code=...`) with Wary's default 30-day lookback window, 20-source per-run cap, and daily spend/call caps, then register the OS nightly task so memory stays fresh automatically without manual `/wary-capture` runs:
    ```sh
    wary schedule configure --source <kind>=<folder> --registry data/state/identity-walkthrough --profile local --dollars 0 --calls 80 --approve
