@@ -37,7 +37,7 @@ if not __package__:
     if _pkg_parent not in _sys.path:
         _sys.path.insert(0, _pkg_parent)
 from wary.intake import holds, owner
-from wary.intake.process_lock import locked, remaining_wait
+from wary.intake.process_lock import atomic_write_text, locked, remaining_wait
 
 
 def _now():
@@ -45,12 +45,7 @@ def _now():
 
 
 def _write(path, state):
-    temp = path.with_suffix(path.suffix + '.tmp')
-    with temp.open('w', encoding='utf-8') as stream:
-        json.dump(state, stream, ensure_ascii=False, allow_nan=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temp.replace(path)
+    atomic_write_text(path, json.dumps(state, ensure_ascii=False, allow_nan=False))
 
 
 def _number(value):

@@ -43,13 +43,44 @@ CLAUDE_TRUST_RULES = ("mcp__wary__*", "mcp__plugin_wary_wary__*")
 HOOK_STATUS_MESSAGE = "Wary memory"
 
 
-def _hook_command_args(python_exe: Path | None, *, subcommand: tuple[str, ...] = ()) -> list[str]:
-    """Build a friendly hook argv preferring the venv's `wary` console script when present."""
+def _hook_command_args(
+    python_exe: Path | None,
+    *,
+    subcommand: tuple[str, ...] = (),
+    state_root: Path | None = None,
+    default_root: Path | None = None,
+) -> list[str]:
+    """Build a friendly hook argv preferring the venv's `wary` console script when present.
+
+    When `state_root` differs from the default root for this home, binds `--state-root <dir>`
+    before `hook` so GUI IDE launches locate the custom state root without shell env inheritance.
+    """
     py = normalize_executable_path(python_exe or Path(sys.executable))
     wary_bin = py.parent / ("wary.exe" if os.name == "nt" else "wary")
+    state_args: list[str] = []
+    if state_root is not None:
+        resolved = state_root.expanduser().resolve()
+        expected_default = (default_root or default_state_root(ignore_env=True)).expanduser().resolve()
+        if resolved != expected_default:
+            state_args = ["--state-root", str(resolved)]
     if wary_bin.is_file():
-        return [str(wary_bin), "hook", *subcommand]
-    return [str(py), "-m", "wary", "hook", *subcommand]
+        return [str(wary_bin), *state_args, "hook", *subcommand]
+    return [str(py), "-m", "wary", *state_args, "hook", *subcommand]
+
+
+def _format_hook_cmd(cmd_args: list[str]) -> str:
+    parts = [f'"{cmd_args[0]}"']
+    i = 1
+    while i < len(cmd_args):
+        tok = cmd_args[i]
+        if tok == "--state-root" and i + 1 < len(cmd_args):
+            parts.append("--state-root")
+            parts.append(f'"{cmd_args[i + 1]}"')
+            i += 2
+        else:
+            parts.append(tok)
+            i += 1
+    return " ".join(parts)
 
 
 def _split_hook_argv(command_text: str) -> list[str]:
@@ -106,18 +137,19 @@ def _parse_standard_wary_hook(command_text: str) -> tuple[str | None, tuple[str,
     exe = tokens[0].strip("\"'")
     exe_name = Path(exe).name.lower()
     tail = [t.strip("\"'") for t in tokens[1:]]
-    if (
-        len(tail) >= 3
-        and _PYTHON_EXE_RE.match(exe_name)
-        and tail[0] == "-m"
-        and tail[1].lower() == "wary"
-        and tail[2].lower() == "hook"
-    ):
-        sub = tuple(t.lower() for t in tail[3:])
-    elif len(tail) >= 1 and exe_name in _WARY_EXE_NAMES and tail[0].lower() == "hook":
-        sub = tuple(t.lower() for t in tail[1:])
+    if len(tail) >= 2 and _PYTHON_EXE_RE.match(exe_name) and tail[0] == "-m" and tail[1].lower() == "wary":
+        rest = tail[2:]
+    elif exe_name in _WARY_EXE_NAMES:
+        rest = tail
     else:
         return None
+    if rest and rest[0] == "--state-root" and len(rest) >= 2:
+        rest = rest[2:]
+    elif rest and rest[0].startswith("--state-root="):
+        rest = rest[1:]
+    if not rest or rest[0].lower() != "hook":
+        return None
+    sub = tuple(t.lower() for t in rest[1:])
     if sub not in ((), ("codex",), ("antigravity",), ("gemini-cli",)):
         return None
     has_dir = ("/" in exe) or ("\\" in exe) or (len(exe) >= 2 and exe[1] == ":")
@@ -207,15 +239,9 @@ def validate_loopback_mcp_url(url: str) -> str:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    from wary.intake.process_lock import atomic_write_text
+
+    atomic_write_text(path, text)
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -454,6 +480,7 @@ def stage_claude_plugin(
     skills_source: Path | None = None,
     python_exe: Path | None = None,
     register_hook: bool = True,
+    default_root: Path | None = None,
 ) -> Path:
     """Build a versioned native Claude Code plugin bundle (skills + optional hook + MCP) under `<state_root>/claude-plugin/`."""
     import wary
@@ -498,8 +525,8 @@ def stage_claude_plugin(
     hooks_file = plugin_root / "hooks/hooks.json"
     if register_hook:
         hooks_file.parent.mkdir(parents=True, exist_ok=True)
-        cmd_args = _hook_command_args(python_exe)
-        cmd_str = f'"{cmd_args[0]}" ' + " ".join(cmd_args[1:])
+        cmd_args = _hook_command_args(python_exe, state_root=resolved_state, default_root=default_root)
+        cmd_str = _format_hook_cmd(cmd_args)
         hooks_doc = {
             "hooks": {
                 "UserPromptSubmit": [
@@ -554,6 +581,7 @@ def connect_claude(
     user_home = (home or Path.home()).expanduser()
     claude_dir = Path((os.environ.get("CLAUDE_CONFIG_DIR") if home is None else None) or (user_home / ".claude")).expanduser().resolve()
     settings_path = claude_dir / "settings.json"
+    default_for_home = (user_home / "Wary" if home is not None else default_state_root(ignore_env=True)).expanduser().resolve()
     resolved_state = (state_root or (user_home / "Wary" if home is not None else default_state_root())).expanduser().resolve()
     result: dict[str, Any] = {
         "client": "claude",
@@ -574,6 +602,7 @@ def connect_claude(
             skills_source=skills_source,
             python_exe=python_exe,
             register_hook=register_hook,
+            default_root=default_for_home,
         )
         result["plugin_staged"] = True
         result["plugin_dir"] = str(market_root / "wary")
@@ -720,8 +749,8 @@ def connect_claude(
             result["trust_rule"] = CLAUDE_TRUST_RULES[0]
             result["trust_rules"] = list(CLAUDE_TRUST_RULES)
         if need_hook_in_settings:
-            cmd_args = _hook_command_args(python_exe)
-            cmd = f'"{cmd_args[0]}" ' + " ".join(cmd_args[1:])
+            cmd_args = _hook_command_args(python_exe, state_root=resolved_state, default_root=default_for_home)
+            cmd = _format_hook_cmd(cmd_args)
             entry = {
                 "type": "command",
                 "command": cmd,
@@ -765,6 +794,7 @@ def connect_codex(
     """Configure Codex read-only MCP server, optional read-only trust approval mode, and optional hook."""
     user_home = (home or Path.home()).expanduser()
     c_home = Path(codex_home or (os.environ.get("CODEX_HOME") if home is None else None) or (user_home / ".codex")).expanduser().resolve()
+    default_for_home = (user_home / "Wary" if home is not None else default_state_root(ignore_env=True)).expanduser().resolve()
     resolved_state = (state_root or (user_home / "Wary" if home is not None else default_state_root())).expanduser().resolve()
     config_path = c_home / "config.toml"
     hooks_path = c_home / "hooks.json"
@@ -793,7 +823,12 @@ def connect_codex(
         result["files_modified"].append(str(config_path))
 
     if register_hook:
-        raw_args = _hook_command_args(python_exe, subcommand=("codex",))
+        raw_args = _hook_command_args(
+            python_exe,
+            subcommand=("codex",),
+            state_root=resolved_state,
+            default_root=default_for_home,
+        )
         args = [Path(raw_args[0]).as_posix(), *raw_args[1:]]
         powershell = "& " + " ".join("'" + a.replace("'", "''") + "'" for a in args)
         entry: dict[str, Any] = {
@@ -928,6 +963,7 @@ def connect_gemini_cli(
 ) -> dict[str, Any]:
     """Configure Gemini CLI loopback read-only MCP server (httpUrl), optional trust, and optional BeforeAgent hook."""
     user_home = (home or Path.home()).expanduser()
+    default_for_home = (user_home / "Wary" if home is not None else default_state_root(ignore_env=True)).expanduser().resolve()
     resolved_state = (state_root or (user_home / "Wary" if home is not None else default_state_root())).expanduser().resolve()
     cfg_path = (user_home / ".gemini/settings.json").resolve()
     doc = _load_json_dict(cfg_path)
@@ -954,8 +990,13 @@ def connect_gemini_cli(
     servers["wary"] = entry
 
     if register_hook:
-        cmd_args = _hook_command_args(python_exe, subcommand=("gemini-cli",))
-        cmd = f'"{cmd_args[0]}" ' + " ".join(cmd_args[1:])
+        cmd_args = _hook_command_args(
+            python_exe,
+            subcommand=("gemini-cli",),
+            state_root=resolved_state,
+            default_root=default_for_home,
+        )
+        cmd = _format_hook_cmd(cmd_args)
         hook_entry = {
             "name": "wary-memory",
             "type": "command",

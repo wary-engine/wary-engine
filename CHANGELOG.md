@@ -4,6 +4,17 @@ All notable public changes to **Wary Engine** are recorded here. Wary Engine fol
 
 Full release artifacts and per-file SHA-256 manifests (`PACKAGE-SHA256.json`) are published on [GitHub Releases](https://github.com/wary-engine/wary-engine/releases).
 
+## [v1.0.0-alpha.55] (`1.0.0a55`) - 2026-12-20
+
+- **Core saved links & hybrid passage search (`V1-C3`):** Graduated saved links and hybrid `search_passages` (`12` core read-only MCP tools) into core V1 with fail-closed screening, publication and group-boundary enforcement, and temporal supersession filtering.
+- **Re-judged hub-guarded 1-hop recall & supersession follow:** Enabled bounded 1-hop `NODE_HOP` expansion by default with hub guards, re-judging, explicit `replaces` supersession follow and `suspended_by` suppression, historical `before` replay, and separator-folded `resolve_nodes` matching with bounded `near_matches`.
+- **Deep traversal & hybrid entity resolution (`V1X-07`):** Added `traverse_graph` under `--tool-profile full`, `resolve_nodes(mode="hybrid", center_node_uuid=...)` with adaptive vector widening, and opt-in walk telemetry/hook flags while keeping the default core Turn-1 footprint compact.
+- **One-way read-only OKF & Markdown export (`V1X-10`):** Added `wary export --format okf|markdown` aligned with the OKF v0.3 strict schema and Obsidian-safe filename controls.
+- **Local LLM discovery & Official MCP Registry manifest (`V1-D1`):** Added automatic loopback OpenAI-compatible runtime discovery with capability probes (`wary setup --status` / `--probe-local`) and generated release-pinned `server.json` with PyPI `mcp-name` parity.
+- **Recall, scrub & hook hardening:** Exposed `graph_watermark` in `get_status`, unified headless `codex_exec` exclusion, normalized `EntityCatalog` aliases, bounded Stage-4 scrub post-check batching, preserved `LITERAL_ONLY_KINDS` and URLs in folds, added `--strict-scrub` forwarding, namespaced Cypher publication subqueries, fixed `search_claims` vector-index fallback cache eviction and `graph_health` zero-alias Cypher clause ordering, and ensured all four client hooks fail open cleanly and honor `WARY_HOOK_ENABLED=0`.
+- **Backup, locking, scale & cross-platform hardening:** Added per-path cross-process locking with durable atomic writes (`fsync` + Windows retry), consistent lock ordering across backup/restore/reset/projection with archive-before-wipe and chunked Neo4j 5.26 transaction batching, indexed Cypher `UNION` rewrites and stripped embedding payloads on link/claim reads, tiled cosine fallback, `WeakKeyDictionary` driver caches, UTF-8/quoting hardening in generated Windows and POSIX scripts, leading `wary --state-root` forwarding and client-connect state-root binding, `tokenizers >= 1.0` compatibility, and loopback Origin/Host/token hardening on the chat-export bridge.
+- **Upgrade notes:** Stop any running `wary serve` process before upgrading the wheel on Windows, then run `wary setup --install-skills` and `wary connect --register-hook` to refresh bundled skills and hooks.
+
 ## [v1.0.0-alpha.54] (`1.0.0a54`) - 2026-12-18
 
 - **Antigravity MCP config alignment:** `wary connect --client antigravity` now writes the active `~/.gemini/config/mcp_config.json` path (clearing any legacy `url` key beside `serverUrl`), and client detection recognizes `.gemini/antigravity`, `.gemini/antigravity-cli`, `.gemini/antigravity-ide`, and `.gemini/config` without false-matching `gemini-cli`.

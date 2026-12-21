@@ -892,23 +892,35 @@ def summarize(text: str, context: str, client=None, *, repair=None,
     if repair is not None:
         payload["previous_attempt"] = repair
         instructions += REPAIR_INSTRUCTIONS
-    response = _model_client(client).responses.create(
-        model=_scrub_model(),
-        instructions=instructions,
-        input=json.dumps(payload),
-    )
-    return _completed_text(response)
+    owned = client is None
+    active = _model_client(client)
+    try:
+        response = active.responses.create(
+            model=_scrub_model(),
+            instructions=instructions,
+            input=json.dumps(payload),
+        )
+        return _completed_text(response)
+    finally:
+        if owned and hasattr(active, "close"):
+            active.close()
 
 
 def review_note(text: str, context: str, note: str, client=None) -> dict:
-    response = _model_client(client).responses.create(
-        model=_scrub_model(),
-        instructions=REVIEW_INSTRUCTIONS,
-        input=json.dumps({"session_metadata": context, "session": text, "proposed_note": note}),
-        text={"format": {"type": "json_schema", "name": "scrub_review",
-                         "strict": True, "schema": REVIEW_SCHEMA}},
-    )
-    verdict = json.loads(_completed_text(response))
+    owned = client is None
+    active = _model_client(client)
+    try:
+        response = active.responses.create(
+            model=_scrub_model(),
+            instructions=REVIEW_INSTRUCTIONS,
+            input=json.dumps({"session_metadata": context, "session": text, "proposed_note": note}),
+            text={"format": {"type": "json_schema", "name": "scrub_review",
+                             "strict": True, "schema": REVIEW_SCHEMA}},
+        )
+        verdict = json.loads(_completed_text(response))
+    finally:
+        if owned and hasattr(active, "close"):
+            active.close()
     if (not isinstance(verdict, dict) or set(verdict) != {"approved", "issues", "feedback"}
             or type(verdict["approved"]) is not bool
             or not isinstance(verdict["issues"], list)
@@ -1561,6 +1573,41 @@ POST_CHECK_SCHEMA = {
 }
 
 
+def _excerpt_cited_message(text: str, quotes: list[str], max_chars: int = 1600) -> str:
+    """Deterministically excerpt a cited masked message, keeping context around redactions and quotes."""
+    if len(text) <= 1200:
+        return text
+    windows: list[tuple[int, int]] = []
+    for m in REDACTED_PLACEHOLDER_RE.finditer(text):
+        windows.append((max(0, m.start() - 400), min(len(text), m.end() + 400)))
+    for q in quotes:
+        if not isinstance(q, str) or not q:
+            continue
+        idx = text.find(q)
+        if idx >= 0:
+            windows.append((max(0, idx - 400), min(len(text), idx + len(q) + 400)))
+    if not windows:
+        return _excerpt_redacted_text(text, max_chars)
+    windows.sort(key=lambda w: w[0])
+    merged: list[list[int]] = []
+    for s, e in windows:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    parts: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        if s > cursor:
+            parts.append("...")
+        parts.append(text[s:e])
+        cursor = e
+    out = "".join(parts)
+    if len(out) > max_chars:
+        out = out[:max_chars - 3] + "..."
+    return out
+
+
 def _excerpt_redacted_text(text: str, max_chars: int = 2000) -> str:
     """Keep masked trigger turns bounded in Stage-4 packets while preserving context around `[REDACTED_*]`."""
     if len(text) <= max_chars:
@@ -1665,22 +1712,46 @@ def build_post_check_packet(
     }
     if omitted_redacted:
         scrub_summary["redacted_messages_omitted"] = omitted_redacted
+    # Collect quotes cited per message for the excerpter.
+    quotes_by_n: dict[int, list[str]] = {}
+    for r in artifact.get("records") or []:
+        for e in (r.get("evidence") or []) + (r.get("ended_evidence") or []) + [x for ad in (r.get("adoption") or []) for x in (ad.get("evidence") or [])]:
+            if isinstance(e, dict) and e.get("message") in by_n and isinstance(e.get("quote"), str):
+                quotes_by_n.setdefault(e["message"], []).append(e["quote"])
+
+    redacted_budget = 12000
+    redacted_payload: list[dict] = []
+    for n in shown_redacted:
+        text = _excerpt_redacted_text(str(by_n[n].get("text") or ""))
+        entry = {"n": n, "at": str(by_n[n].get("at") or ""), "role": by_n[n].get("role"), "text": text}
+        redacted_payload.append(entry)
+    # Enforce total budget on redacted_masked_messages; record any budget-trimmed count visibly.
+    total = sum(len(json.dumps(e, ensure_ascii=False)) for e in redacted_payload)
+    budget_dropped_redacted = 0
+    while redacted_payload and total > redacted_budget:
+        total -= len(json.dumps(redacted_payload.pop(), ensure_ascii=False))
+        budget_dropped_redacted += 1
+    if omitted_redacted or budget_dropped_redacted:
+        scrub_summary["redacted_messages_omitted"] = omitted_redacted + budget_dropped_redacted
+
+    cited_budget = 24000
+    cited_payload: list[dict] = []
+    for n in cited_nums:
+        text = _excerpt_cited_message(str(by_n[n].get("text") or ""), quotes_by_n.get(n) or [])
+        cited_payload.append({"n": n, "at": str(by_n[n].get("at") or ""), "role": by_n[n].get("role"), "text": text})
+    total = sum(len(json.dumps(e, ensure_ascii=False)) for e in cited_payload)
+    budget_dropped_cited = 0
+    while cited_payload and total > cited_budget:
+        total -= len(json.dumps(cited_payload.pop(), ensure_ascii=False))
+        budget_dropped_cited += 1
+    if budget_dropped_cited:
+        scrub_summary["cited_messages_omitted"] = budget_dropped_cited
+
     payload = {
         "session_metadata": source_meta or {},
         "scrub_summary": scrub_summary,
-        "redacted_masked_messages": [
-            {
-                "n": n,
-                "at": str(by_n[n].get("at") or ""),
-                "role": by_n[n].get("role"),
-                "text": _excerpt_redacted_text(str(by_n[n].get("text") or "")),
-            }
-            for n in shown_redacted
-        ],
-        "cited_masked_messages": [
-            {"n": n, "at": str(by_n[n].get("at") or ""), "role": by_n[n].get("role"), "text": by_n[n].get("text")}
-            for n in cited_nums
-        ],
+        "redacted_masked_messages": redacted_payload,
+        "cited_masked_messages": cited_payload,
         "extracted_records": compact_records,
     }
     prompt = f"{POST_CHECK_INSTRUCTIONS}\n\nINPUT:\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
@@ -2037,43 +2108,26 @@ def apply_post_check(
     return out
 
 
-def review_extracted_records(
+POST_CHECK_BATCH_SIZE = 20
+
+
+def _run_stage4_review_loop(
     artifact: dict,
     messages: list[dict],
     screen_list: ScreenList,
     *,
-    orig_messages: list[dict] | None = None,
-    client=None,
-    send_cloud: bool = False,
-    allow_extraction_route: bool = False,
-    provider: str | None = None,
-    model: str | None = None,
-    source_meta: dict | None = None,
-    scrub_meta: dict | None = None,
+    orig_messages: list[dict] | None,
+    client,
+    active_model: str,
+    route,
+    send_cloud: bool,
+    allow_extraction_route: bool,
+    source_meta: dict | None,
+    scrub_meta: dict | None,
 ) -> tuple[dict, dict]:
-    """Run Stage-4 post-extraction sanity review with repair retries across local, seat, or BYOM routes.
-
-    Stage-4 receives ONLY already-masked messages and extracted records (verified deterministically
-    clean against `screen_list` before dispatch). When `client` is None, dispatches through
-    `api_billing.post_responses` so `local`, `claude-seat`, `codex-seat`, `antigravity`, and
-    OpenAI-compatible BYOM providers all work uniformly with budget enforcement.
-    """
     prompt_text, schema = build_post_check_packet(
         artifact, messages, source_meta=source_meta, scrub_meta=scrub_meta, screen_list=screen_list,
     )
-
-    active_model = (model or "").strip()
-    if not active_model:
-        explicit_scrub = (_env("SCRUB_MODEL") or os.environ.get("SCRUB_MODEL") or "").strip()
-        qualified_extract = (_env("QUALIFIED_EXTRACTION_MODEL") or "").strip() if allow_extraction_route else ""
-        active_model = explicit_scrub or qualified_extract or _scrub_model(provider=provider)
-
-    route = None
-    if client is None:
-        route = api_billing.check_route(active_model, provider=provider)
-        if route != "local" and not (send_cloud or allow_extraction_route):
-            raise ValueError("cloud scrub post-check requires --send-cloud")
-
     repair_note = ""
     for attempt in range(1, MAX_REPAIR_ATTEMPTS + 1):
         payload = prompt_text if not repair_note else f"{prompt_text}\n\nPREVIOUS_VALIDATION_ERROR:\n{repair_note}"
@@ -2096,8 +2150,8 @@ def review_extracted_records(
                                     "strict": True, "schema": schema}},
             }
             response = api_billing.post_responses(body, provider=route)
-        review_doc = json.loads(_completed_text(response))
         try:
+            review_doc = json.loads(_completed_text(response))
             updated = apply_post_check(
                 artifact, review_doc, messages, screen_list, orig_messages=orig_messages,
             )
@@ -2106,6 +2160,75 @@ def review_extracted_records(
         except ValueError as exc:
             repair_note = f"Attempt {attempt} rejected: {exc}"
     raise ValueError(f"scrub post-check failed validation after {MAX_REPAIR_ATTEMPTS} attempts: {repair_note}")
+
+
+def review_extracted_records(
+    artifact: dict,
+    messages: list[dict],
+    screen_list: ScreenList,
+    *,
+    orig_messages: list[dict] | None = None,
+    client=None,
+    send_cloud: bool = False,
+    allow_extraction_route: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
+    source_meta: dict | None = None,
+    scrub_meta: dict | None = None,
+) -> tuple[dict, dict]:
+    """Run Stage-4 post-extraction sanity review with repair retries across local, seat, or BYOM routes.
+
+    Stage-4 receives ONLY already-masked messages and extracted records (verified deterministically
+    clean against `screen_list` before dispatch). When `client` is None, dispatches through
+    `api_billing.post_responses` so `local`, `claude-seat`, `codex-seat`, `antigravity`, and
+    OpenAI-compatible BYOM providers all work uniformly with budget enforcement.
+    """
+    active_model = (model or "").strip()
+    if not active_model:
+        explicit_scrub = (_env("SCRUB_MODEL") or os.environ.get("SCRUB_MODEL") or "").strip()
+        qualified_extract = (_env("QUALIFIED_EXTRACTION_MODEL") or "").strip() if allow_extraction_route else ""
+        active_model = explicit_scrub or qualified_extract or _scrub_model(provider=provider)
+
+    route = None
+    if client is None:
+        route = api_billing.check_route(active_model, provider=provider)
+        if route != "local" and not (send_cloud or allow_extraction_route):
+            raise ValueError("cloud scrub post-check requires --send-cloud")
+
+    records = artifact.get("records") or []
+    if len(records) <= POST_CHECK_BATCH_SIZE:
+        return _run_stage4_review_loop(
+            artifact, messages, screen_list,
+            orig_messages=orig_messages, client=client, active_model=active_model,
+            route=route, send_cloud=send_cloud, allow_extraction_route=allow_extraction_route,
+            source_meta=source_meta, scrub_meta=scrub_meta,
+        )
+
+    batches = [records[i:i + POST_CHECK_BATCH_SIZE] for i in range(0, len(records), POST_CHECK_BATCH_SIZE)]
+    merged_decisions: list[dict] = []
+    session_note = None
+    note_safety_check = None
+    for idx, batch_records in enumerate(batches):
+        batch_artifact = dict(artifact, records=batch_records)
+        _, batch_review = _run_stage4_review_loop(
+            batch_artifact, messages, screen_list,
+            orig_messages=orig_messages, client=client, active_model=active_model,
+            route=route, send_cloud=send_cloud, allow_extraction_route=allow_extraction_route,
+            source_meta=source_meta, scrub_meta=scrub_meta,
+        )
+        if idx == 0:
+            session_note = batch_review.get("session_note")
+            note_safety_check = batch_review.get("note_safety_check")
+        merged_decisions.extend(batch_review.get("decisions") or [])
+
+    merged_review_doc = {
+        "session_note": session_note,
+        "note_safety_check": note_safety_check,
+        "decisions": merged_decisions,
+    }
+    updated = apply_post_check(artifact, merged_review_doc, messages, screen_list, orig_messages=orig_messages)
+    clean_review = sanitize_review_doc(merged_review_doc, screen_list)
+    return updated, clean_review
 
 
 METRIC_STATUSES = ("clean", "summarized", "retry_required")

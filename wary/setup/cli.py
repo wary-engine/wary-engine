@@ -122,6 +122,63 @@ def _find_kit_root(explicit: Path | None = None, *, state_root: Path | None = No
     return None
 
 
+_DISALLOWED_YAML_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def _safe_loopback_http_api_url(raw_url: str, yaml_mod: Any) -> str | None:
+    """Validate a discovered local LLM `api_base` before writing into `config/wary.yaml`."""
+    api_base = str(raw_url or "").strip()
+    if not api_base or _DISALLOWED_YAML_CTRL_RE.search(api_base) or any(ch.isspace() for ch in api_base):
+        return None
+    from urllib.parse import urlsplit
+
+    parsed_api = urlsplit(api_base)
+    host = (parsed_api.hostname or "").strip().lower()
+    if parsed_api.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if parsed_api.username or parsed_api.password or parsed_api.query or parsed_api.fragment:
+        return None
+    try:
+        port = parsed_api.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    try:
+        loaded = yaml_mod.safe_load(f"api_url: {api_base}\n")
+    except Exception:
+        return None
+    if not isinstance(loaded, dict) or type(loaded.get("api_url")) is not str or loaded["api_url"] != api_base:
+        return None
+    return api_base
+
+
+def _safe_yaml_model_scalar(raw_model: str, yaml_mod: Any) -> str | None:
+    """Return a YAML-safe scalar representation for a discovered local model ID, or None if unsafe."""
+    first = str(raw_model or "").strip()
+    if not first or len(first) > 200 or _DISALLOWED_YAML_CTRL_RE.search(first):
+        return None
+    if (
+        re.fullmatch(r"[A-Za-z0-9._:/@-]{1,200}", first)
+        and first[0] not in ("@", "-", ":")
+        and not first.endswith(":")
+    ):
+        try:
+            loaded = yaml_mod.safe_load(f"model: {first}\n")
+        except Exception:
+            loaded = None
+        if isinstance(loaded, dict) and type(loaded.get("model")) is str and loaded["model"] == first:
+            return first
+    quoted = json.dumps(first, ensure_ascii=True)
+    try:
+        loaded = yaml_mod.safe_load(f"model: {quoted}\n")
+    except Exception:
+        return None
+    if isinstance(loaded, dict) and type(loaded.get("model")) is str and loaded["model"] == first:
+        return quoted
+    return None
+
+
 def _apply_recommended_routes_to_yaml(raw: str, routes: dict[str, Any]) -> str:
     """Apply zero-API device/harness defaults to a freshly initialized config/wary.yaml template.
 
@@ -136,6 +193,31 @@ def _apply_recommended_routes_to_yaml(raw: str, routes: dict[str, Any]) -> str:
             text = text.replace("# backend: http", "backend: onnx", 1)
     provider = str(routes.get("llm_provider") or "local").strip()
     role_routes = routes.get("role_routes") or {}
+    if provider == "local":
+        discovered = routes.get("discovered_local_llm")
+        if isinstance(discovered, dict):
+            safe_api = _safe_loopback_http_api_url(str(discovered.get("api_base") or ""), yaml)
+            if safe_api:
+                text = re.sub(
+                    r"(?m)^(\s*api_url:\s*)http://127\.0\.0\.1:18082/v1(\s*)$",
+                    lambda m: f"{m.group(1)}{safe_api}{m.group(2)}",
+                    text,
+                    count=1,
+                )
+            raw_chat = discovered.get("chat_models") or discovered.get("models") or []
+            models = [str(m).strip() for m in raw_chat if isinstance(m, str) and m.strip()]
+            loaded_set = {str(m).strip() for m in (discovered.get("loaded_models") or []) if isinstance(m, str) and m.strip()}
+            loaded_chat = [m for m in models if m in loaded_set]
+            chosen = loaded_chat[0] if loaded_chat else (models[0] if models else None)
+            yaml_model = _safe_yaml_model_scalar(chosen, yaml) if chosen else None
+            if yaml_model:
+                text = re.sub(
+                    r"(?m)^(\s*model:\s*)local-model(\s*)$",
+                    lambda m: f"{m.group(1)}{yaml_model}{m.group(2)}",
+                    text,
+                    count=1,
+                )
+        return text
     if not owner.is_seat_provider(provider):
         return text
     text = re.sub(r"(?m)^(\s*provider:\s*)local(\s*)$", rf"\g<1>{provider}\g<2>", text, count=1)
@@ -190,10 +272,10 @@ def _init_state_root(
                 routes = recommended_routes
             else:
                 gpu = detect_gpu()
-                local_ready = (
-                    detect_local_llm_runtime()["ready"]
+                local_llm_runtime = (
+                    detect_local_llm_runtime()
                     if gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
-                    else False
+                    else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
                 )
                 embed_ready = (
                     detect_local_embedding_runtime()["ready"]
@@ -203,8 +285,9 @@ def _init_state_root(
                 routes = recommend_routes(
                     gpu,
                     detect_clients(),
-                    local_runtime_ready=local_ready,
+                    local_runtime_ready=local_llm_runtime["ready"],
                     local_embedding_ready=embed_ready,
+                    local_llm_runtime=local_llm_runtime,
                 )
             config_dst.write_text(
                 _apply_recommended_routes_to_yaml(raw, routes),
@@ -669,18 +752,102 @@ def _set_cpu_onnx_in_yaml(config_path: Path) -> bool:
     """Enable embedder.local.backend: onnx in config/wary.yaml without clobbering user settings."""
     if not config_path.is_file():
         return False
-    text = config_path.read_text(encoding="utf-8")
-    if "backend: onnx" in text:
+    import yaml
+
+    text = config_path.read_bytes().decode("utf-8")
+    try:
+        parsed = yaml.safe_load(text) or {}
+    except Exception:
+        parsed = {}
+    if isinstance(parsed, dict):
+        emb = parsed.get("embedder")
+        loc = emb.get("local") if isinstance(emb, dict) else None
+        if isinstance(loc, dict) and str(loc.get("backend") or "").strip().lower() == "onnx":
+            return False
+
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    emb_idx = None
+    emb_indent = 0
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("embedder:") and not stripped.startswith("#"):
+            emb_idx = idx
+            emb_indent = len(line) - len(stripped)
+            break
+    if emb_idx is None:
         return False
-    if "# backend: http" in text:
-        updated = text.replace("# backend: http", "backend: onnx", 1)
-    elif "\r\n  local:\r\n" in text:
-        updated = text.replace("\r\n  local:\r\n", "\r\n  local:\r\n    backend: onnx\r\n", 1)
-    elif "\n  local:\n" in text:
-        updated = text.replace("\n  local:\n", "\n  local:\n    backend: onnx\n", 1)
+
+    # Find the end of the `embedder:` section and the `local:` subsection inside it.
+    emb_end = len(lines)
+    local_idx = None
+    local_indent = 0
+    for idx in range(emb_idx + 1, len(lines)):
+        line = lines[idx]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent <= emb_indent:
+            emb_end = idx
+            break
+        if local_idx is None and stripped.startswith("local:"):
+            local_idx = idx
+            local_indent = indent
+
+    if local_idx is None:
+        return False
+
+    direct_indent: int | None = None
+    backend_idx: int | None = None
+    comment_backend_idx: int | None = None
+    comment_backend_indent: int | None = None
+    for idx in range(local_idx + 1, emb_end):
+        line = lines[idx]
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        indent = len(line) - len(stripped)
+        if not stripped.startswith("#"):
+            if indent <= local_indent:
+                break
+            if direct_indent is None:
+                direct_indent = indent
+            if indent == direct_indent and re.match(r"^backend\s*:", stripped):
+                backend_idx = idx
+                break
+        elif indent > local_indent and re.match(r"^#\s*backend\s*:", stripped):
+            if comment_backend_idx is None and (direct_indent is None or indent == direct_indent):
+                comment_backend_idx = idx
+                comment_backend_indent = indent
+
+    eff_indent = (
+        direct_indent
+        if direct_indent is not None
+        else (comment_backend_indent if comment_backend_indent is not None else local_indent + 2)
+    )
+    child_indent = " " * eff_indent
+
+    if backend_idx is not None:
+        lines[backend_idx] = f"{child_indent}backend: onnx"
+    elif comment_backend_idx is not None and (direct_indent is None or comment_backend_indent == direct_indent):
+        lines[comment_backend_idx] = f"{child_indent}backend: onnx"
     else:
+        lines.insert(local_idx + 1, f"{child_indent}backend: onnx")
+
+    updated = newline.join(lines) + (newline if text.endswith(("\n", "\r")) else "")
+    try:
+        verify = yaml.safe_load(updated)
+    except yaml.YAMLError:
         return False
-    config_path.write_text(updated, encoding="utf-8")
+    if not (
+        isinstance(verify, dict)
+        and isinstance(verify.get("embedder"), dict)
+        and isinstance(verify["embedder"].get("local"), dict)
+        and str(verify["embedder"]["local"].get("backend") or "").strip().lower() == "onnx"
+    ):
+        return False
+    config_path.write_text(updated, encoding="utf-8", newline="")
     return True
 
 
@@ -701,18 +868,23 @@ def _probe_seat_auth(detected_clients: list[str]) -> dict[str, Any]:
     return seat_auth
 
 
-def collect_status(*, state_root: Path | None = None, kit_root: Path | None = None) -> dict[str, Any]:
+def collect_status(
+    *,
+    state_root: Path | None = None,
+    kit_root: Path | None = None,
+    probe_local: bool = False,
+) -> dict[str, Any]:
     root = (state_root or default_state_root()).expanduser().resolve()
     detected_clients = detect_clients()
     gpu = detect_gpu()
     local_llm_runtime = (
         detect_local_llm_runtime()
-        if gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
+        if probe_local or gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
         else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
     )
     local_embedding_runtime = (
         detect_local_embedding_runtime()
-        if gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
+        if probe_local or gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
         else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
     )
     seat_auth = _probe_seat_auth(detected_clients)
@@ -722,6 +894,7 @@ def collect_status(*, state_root: Path | None = None, kit_root: Path | None = No
         seat_auth=seat_auth,
         local_runtime_ready=local_llm_runtime["ready"],
         local_embedding_ready=local_embedding_runtime["ready"],
+        local_llm_runtime=local_llm_runtime,
     )
     neo4j = discover_neo4j(state_root=root)
     dev_runtime_present = is_dev_runtime_root(root)
@@ -776,6 +949,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Cross-platform Wary Engine host discovery, state initialization, skill linking, CPU ONNX fallback, and MCP trust setup.",
     )
     parser.add_argument("--status", action="store_true", help="Inspect OS, GPU, Neo4j, detected clients, and state root (read-only)")
+    parser.add_argument("--probe-local", action="store_true", help="Probe loopback local LLM/embedding servers (:18082, Ollama :11434, LM Studio :1234, llama-server :8080) even without a detected GPU")
     parser.add_argument("--init", action="store_true", help="Initialize private state directory, config/wary.yaml, .env, data/screen.txt, durable kit/, and CLI PATH shim")
     parser.add_argument("--no-path", action="store_true", help="Skip registering `<state_root>/bin` on user PATH during --init")
     parser.add_argument("--screen", action="store_true", help="Optional local terminal fallback to review/add confidential screening rules in data/screen.txt")
@@ -811,7 +985,7 @@ def main(argv: list[str] | None = None) -> int:
     ))
 
     if args.status or not any_action:
-        report = collect_status(state_root=state_root, kit_root=kit_root)
+        report = collect_status(state_root=state_root, kit_root=kit_root, probe_local=args.probe_local)
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -819,6 +993,36 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  state_root:       {report['state_root']}")
             print(f"  detected_clients: {', '.join(report['detected_clients']) or 'none'} (auto={report['auto_selected_client'] or 'prompt'})")
             print(f"  gpu:              {', '.join(report['gpu']['gpus']) or 'none'} -> {report['gpu']['recommendation']}")
+            llm_rt = report.get("local_llm_runtime")
+            if isinstance(llm_rt, dict) and llm_rt.get("probed"):
+                servers = llm_rt.get("discovered_servers") or []
+                if servers:
+                    formatted: list[str] = []
+                    for srv in servers:
+                        kind = srv.get("kind") or "local"
+                        api_base = srv.get("api_base") or srv.get("url") or ""
+                        status = str(srv.get("status") or "ready")
+                        status_tag = f" ({status})" if status != "ready" else ""
+                        chat_models = [str(m) for m in (srv.get("chat_models") or []) if m]
+                        embed_models = [str(m) for m in (srv.get("embedding_models") or []) if m]
+                        models = chat_models or [str(m) for m in (srv.get("models") or []) if m]
+                        if status == "embedding_only" and embed_models:
+                            shown = ", ".join(embed_models[:4])
+                            if len(embed_models) > 4:
+                                shown += f" (+{len(embed_models) - 4} more)"
+                            formatted.append(f"{kind} {api_base}{status_tag} [embed: {shown}]")
+                        elif models:
+                            shown = ", ".join(models[:4])
+                            if len(models) > 4:
+                                shown += f" (+{len(models) - 4} more)"
+                            formatted.append(f"{kind} {api_base}{status_tag} [models: {shown}]")
+                        else:
+                            formatted.append(f"{kind} {api_base}{status_tag}")
+                    print(f"  local_llm:        {'; '.join(formatted)}")
+                elif llm_rt.get("endpoints"):
+                    print(f"  local_llm:        {', '.join(llm_rt['endpoints'])}")
+                else:
+                    print("  local_llm:        none responding (:18082, :11434, :1234, :8080)")
             rec = report["recommended_routes"]
             print(
                 f"  routes:           {rec['profile']} "
@@ -852,12 +1056,12 @@ def main(argv: list[str] | None = None) -> int:
         gpu = detect_gpu()
         local_llm_runtime = (
             detect_local_llm_runtime()
-            if gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
+            if args.probe_local or gpu.get("has_suitable_gpu") or owner.env("LOCAL_LLM_URL")
             else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
         )
         local_embedding_runtime = (
             detect_local_embedding_runtime()
-            if gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
+            if args.probe_local or gpu.get("has_suitable_gpu") or owner.env("LOCAL_EMBEDDING_URL")
             else {"ready": False, "endpoints": [], "configured_url": None, "probed": False}
         )
         rec_routes = recommend_routes(
@@ -866,6 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
             seat_auth=seat_auth,
             local_runtime_ready=local_llm_runtime["ready"],
             local_embedding_ready=local_embedding_runtime["ready"],
+            local_llm_runtime=local_llm_runtime,
         )
         summary["recommended_routes"] = rec_routes
         summary["initialized_files"] = _init_state_root(state_root, kit_root, recommended_routes=rec_routes)

@@ -53,9 +53,9 @@ from wary.extract import runtime_profile
 from wary.recall import selection_representation
 from wary.recall import hook_query_planner as _query_planner
 from wary.recall.hook_query_planner import plan_queries
-from wary.recall.hook_queries import SEARCHES, ANNOTATION_SEARCHES, QUERY_CHARACTERS, MENTION_CHARS, TASK_QUERIES, TASK_CONTEXT, PROJECT_SCOPE, WIDE_SEARCH, WIDE_TURNS, WIDE_TURN_FLOOR, WIDE_CANDIDATES, _turn_pattern, TURN, LINK, WINDOWS_FOLDERS, SELECTED, PARSER_LABELS, _expand_standing_entries, _load_standing_files, _tiers, _DEFAULT_STANDING_FILES, STANDING_FILES, TIERS, _plain, standing_in, clip_query, search_text, parser_sections, own_words, mention_text, search_order, annotation_queries, pairs_previous, long_prompt, closing_query, conversation_turns, opening, closing, task_queries, project_queries, widen, queries, workspace_tokens, _content_tokens
-from wary.recall.hook_render import RECORDS, CHARACTERS, EVIDENCE_GROUPS, PASSAGE_FLOOR_LOGIT, PASSAGE_FLOOR, PASSAGE_EXCERPT, PASSAGE_JUDGE_TEXT, ARTIFACT_FLOOR_LOGIT, ARTIFACT_FLOOR, _tier_headings, TIER_HEADINGS, OPEN, CLOSE, PREAMBLE, LATER, relation_phrase, assertion_leaves, assertion_candidates, sibling_note, structural_route, typed_edge_facet, judge_line, render_record, evidence_ref, group_key, member_line, join_group, hold_group, kept_log, wrap, EXCERPT, render_episode, render_passage, artifact_author, artifact_claim, artifact_chat, render_artifact, shared_evidence_refs, render, package, passage_log, artifact_log, artifacts_over, artifact_candidate, passages_over, passage_candidate, recall_candidate, source_recall_log, UNAVAILABLE
-from wary.recall.hook_retrieve import CANDIDATES, GROUP_ASSERTIONS, FLOOR_LOGIT, FLOOR, matches, call, retrieval_branches, unsupported_setting, retrieve, KEPT_NODES, KEPT_NODES_SECONDS, edge_nodes, kept_nodes, NODE_HOP, NODE_HOP_KINDS, SUBJECT_SEARCH, RANKED_SUBJECT_SEARCH, SUBJECT_NODES, SUBJECT_CLAIM_BATCH, SUBJECT_SECONDS, SUBJECT_RECALL_SECONDS, DISCOURSE_WORDS, GENERIC_MENTIONS, literal_mention_matches, subject_properties, subject_candidates, subject_snapshot, selected_subject_continuations, node_claims, node_hop, search_all, SOURCE_RECALL_WINDOWS, SOURCE_RECALL_SECONDS, SOURCE_RECALL_EXCERPT, RECALL_QUESTION, RECOMMENDATION_TARGET, RECOMMENDATION_CUE, RECALL_AT_END, recall_subject, recall_excerpt, recall_windows, format_error
+from wary.recall.hook_queries import SEARCHES, ANNOTATION_SEARCHES, QUERY_CHARACTERS, MENTION_CHARS, TASK_QUERIES, TASK_CONTEXT, PROJECT_SCOPE, WIDE_SEARCH, WIDE_TURNS, WIDE_TURN_FLOOR, WIDE_CANDIDATES, QUIET_CONFIRMATION_PREGATE, is_quiet_confirmation, _turn_pattern, TURN, LINK, WINDOWS_FOLDERS, SELECTED, PARSER_LABELS, _expand_standing_entries, _load_standing_files, _tiers, _DEFAULT_STANDING_FILES, STANDING_FILES, TIERS, _plain, standing_in, clip_query, search_text, parser_sections, own_words, mention_text, search_order, annotation_queries, pairs_previous, long_prompt, closing_query, conversation_turns, opening, closing, task_queries, project_queries, widen, queries, workspace_tokens, _content_tokens
+from wary.recall.hook_render import RECORDS, CHARACTERS, EVIDENCE_GROUPS, PASSAGE_FLOOR_LOGIT, PASSAGE_FLOOR, PASSAGE_EXCERPT, PASSAGE_JUDGE_TEXT, ARTIFACT_FLOOR_LOGIT, ARTIFACT_FLOOR, _tier_headings, TIER_HEADINGS, OPEN, CLOSE, PREAMBLE, LATER, relation_phrase, assertion_leaves, assertion_candidates, sibling_note, neutral_placement_enabled, neutral_placement_note, structural_route, typed_edge_facet, judge_line, render_record, evidence_ref, group_key, member_line, join_group, hold_group, kept_log, wrap, EXCERPT, render_episode, render_passage, artifact_author, artifact_claim, artifact_chat, render_artifact, shared_evidence_refs, render, package, passage_log, artifact_log, artifacts_over, artifact_candidate, passages_over, passage_candidate, recall_candidate, source_recall_log, UNAVAILABLE
+from wary.recall.hook_retrieve import CANDIDATES, GROUP_ASSERTIONS, FLOOR_LOGIT, FLOOR, matches, call, retrieval_branches, unsupported_setting, retrieve, KEPT_NODES, KEPT_NODES_SECONDS, edge_nodes, kept_nodes, NODE_HOP, NODE_HOP_KINDS, hook_incoming_members_enabled, SUBJECT_SEARCH, RANKED_SUBJECT_SEARCH, SUBJECT_NODES, SUBJECT_CLAIM_BATCH, SUBJECT_SECONDS, SUBJECT_RECALL_SECONDS, DISCOURSE_WORDS, GENERIC_MENTIONS, literal_mention_matches, subject_properties, subject_candidates, subject_snapshot, selected_subject_continuations, node_claims, node_hop, search_all, SOURCE_RECALL_WINDOWS, SOURCE_RECALL_SECONDS, SOURCE_RECALL_EXCERPT, RECALL_QUESTION, RECOMMENDATION_TARGET, RECOMMENDATION_CUE, RECALL_AT_END, recall_subject, recall_excerpt, recall_windows, format_error
 from wary.recall.hook_select import JUDGE_URL, JUDGE_MODEL, BATCH_WAIT, _BATCH_OBSERVED, HOOK_JUDGE, JUDGE_CANDIDATES, JUDGE_CONTEXT, JUDGE_PROMPT, JUDGE_BROAD_FLOOR_LOGIT, JUDGE_BROAD_FLOOR, JUDGE_TWO_QUESTION, DIRECT_KINDS, CONTEXT_KINDS, PROJECT_LOCAL_KINDS, AMBIENT_EXCLUDED_KINDS, LITERAL_ONLY_KINDS, SUBJECT_POOL_CAP, SOURCE_RECALL_JUDGE, _judge_system, JUDGE_SYSTEM_TWO_QUESTION, JUDGE_SYSTEM, source_sha256, label_identity, judge_exposure, judge_records, same_uncompacted_session, ambient_pool, unshown, assistant_only_reactions, is_unrelated_project_local, _bound_judge_prompt
 
 # Local cross-encoder relevance thresholds and judge-first scheduling allowances.
@@ -105,6 +105,18 @@ def assemble(url: str, prompt: str, previous: str | None = None, deadline: float
                                passages, artifacts, project, session_id=session_id, compacted_since=compacted_since,
                                visible_since=visible_since, cwd=cwd)
     start = time.perf_counter()
+    recall_requested = bool(RECALL_QUESTION.search(own_words(prompt)[:JUDGE_CONTEXT]))
+    if not recall_requested and is_quiet_confirmation(prompt):
+        result = dict(url=url, query_basis='prompt', queries=[], previous_used=False,
+                      selection='floor', quiet_pregate=True, floor_logit=FLOOR_LOGIT,
+                      limits=dict(searches=SEARCHES, records=RECORDS, characters=CHARACTERS),
+                      recent_limit=recent, episode_limit=episodes, passage_limit=passages,
+                      passage_floor_logit=PASSAGE_FLOOR_LOGIT,
+                      **(dict(artifact_limit=artifacts, artifact_floor_logit=ARTIFACT_FLOOR_LOGIT) if artifacts else {}))
+        if selection_representation.mode() == 'qualified':
+            result['selection_representation'] = 'qualified-1'
+        return dict(result, status='no-match', context='', searches=[], recent=[], episodes=[],
+                    kept=[], omitted=[], branch_coverage=[], seconds=time.perf_counter() - start)
     contextual = _queries.continuation_query(prompt, conversation, previous)
     texts = [contextual] if contextual else queries(prompt, previous)
     result = dict(url=url, query_basis='conversation' if contextual else 'prompt', queries=texts,
@@ -185,7 +197,8 @@ def scoring_passage(c: dict) -> str:
         adopter = owner.display_name_for_role(entry.get('by'))
         head += f", {entry['stance']} by {adopter}" + ('' if entry.get('reviewed') else ' (unreviewed)') + (
             ' (later clarification)' if entry.get('origin') == 'later_clarification' else '')
-    return f"{head}: {c.get('statement')}"
+    from wary.recall import supersession
+    return f"{head}: {c.get('statement')}" + supersession.rerank_suffix(c.get('relations'))
 
 
 def scorer(into: dict) -> None:
@@ -255,7 +268,7 @@ def assemble_judged(url: str, prompt: str, previous: str | None, deadline: float
                      conversation=conversation, before=before, shown=shown, fallback=fallback,
                      passages=passages, artifacts=artifacts, project=project, session_id=session_id,
                      compacted_since=compacted_since, visible_since=visible_since, cwd=cwd)
-    if mode != 'process' or not fallback or not prompt.strip() or not runtime_profile.local():
+    if mode != 'process' or not fallback or not prompt.strip() or is_quiet_confirmation(prompt) or not runtime_profile.local():
         return _assemble_judged(**arguments)
     started = time.perf_counter()
     try:
@@ -312,8 +325,26 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
     current_words = own_words(prompt)
     recall_turn = current_words[:JUDGE_CONTEXT]
     recall_requested = bool(RECALL_QUESTION.search(recall_turn))
+    if not recall_requested and is_quiet_confirmation(prompt):
+        result = dict(url=url, queries=[], previous_used=False, selection='judge',
+                      query_basis='prompt', quiet_pregate=True,
+                      limits=dict(searches=SEARCHES, candidates=JUDGE_CANDIDATES, records=RECORDS,
+                                  characters=CHARACTERS),
+                      recent_limit=recent, episode_limit=0, passage_limit=passages,
+                      passage_floor_logit=PASSAGE_FLOOR_LOGIT,
+                      **(dict(artifact_limit=artifacts, artifact_floor_logit=ARTIFACT_FLOOR_LOGIT) if artifacts else {}))
+        if selection_representation.mode() == 'qualified':
+            result['selection_representation'] = 'qualified-1'
+        if selection_representation.order_mode() == 'verdict':
+            result['selection_order'] = 'verdict'
+        if judge_first:
+            result.update(judge_first_deadline=deadline, judge_first_window=JUDGE_FIRST_WINDOW)
+        return dict(result, status='no-match', context='', searches=[], recent=[], episodes=[],
+                    kept=[], omitted=[], branch_coverage=[], seconds=time.perf_counter() - start)
     texts = queries(prompt, previous, conversation, recall_requested=recall_requested)
     from_task = texts != queries(prompt, previous, recall_requested=recall_requested)  # built from conversation (TASK_CONTEXT)
+    # Preserve the literal primary turn query for artifact/passage search before query planning splits/reorders texts.
+    attachment_query = texts[0] if texts else None
     query_planner_receipt = None
     if texts and not api_selector and not recall_requested and HOOK_QUERY_PLANNER:
         planner_budget = max(2.0, min(12.0, deadline * 0.2))
@@ -375,7 +406,7 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
         return dict(result, status='no-match', context='', searches=[], kept=[], omitted=[],
                     seconds=time.perf_counter() - start)
     found = dict(searches=[], recent=[], episodes=[], passages=[],
-                 branch_coverage=retrieval_branches(texts, 0, passages, artifacts))
+                 branch_coverage=retrieval_branches(texts, 0, passages, artifacts, attachment_query=attachment_query))
     retrieval_failure = None
     subject = dict(status='not run')
     subject_found = []
@@ -421,7 +452,8 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
             broad_call = asyncio.wait_for(retrieve(url, texts, recent=recent, limit=JUDGE_CANDIDATES, before=before,
                                                    rerank=not api_selector, passages=passages, artifacts=artifacts,
                                                    progress=found, projects=projects, concurrent=wide,
-                                                   exclude_kinds=sorted(AMBIENT_EXCLUDED_KINDS), retry_claims=not api_selector),
+                                                   exclude_kinds=sorted(AMBIENT_EXCLUDED_KINDS), retry_claims=not api_selector,
+                                                   attachment_query=attachment_query),
                                           retrieval_budget)
             if SUBJECT_SEARCH and subject_budget > 0.1:
                 async def routes():
@@ -497,7 +529,7 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
     candidates, withheld, pool_info = ambient_pool(
         found, subject_found, shown, session_id, compacted_since, pool, offered,
         visible_since=visible_since, recall_requested=recall_requested,
-        context_tokens=active_context_tokens)
+        context_tokens=active_context_tokens, before=before)
     # The pool keeps one search-channel row per ID and may withhold overlapping source messages.
     # Reattach their witnesses only when the candidate states exactly the same fact.
     retained = {c['record']: c for c in candidates}
@@ -607,24 +639,71 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
         return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
                     error=error,
                     context=UNAVAILABLE, kept=[], omitted=repeats, seconds=time.perf_counter() - start)
-    hop = dict(status='disabled') if not NODE_HOP else {}
-    if NODE_HOP and before:
-        hop = dict(status='withheld for historical cutoff')
-    if NODE_HOP and verdict.get('tier') and not before:
-        # The fallback's reserve is not held back here: it exists for a judge failure, and the judge has answered.
-        # Holding it back left the hop about 0.2 s on live turns and it timed out (receipts of 2026-11-13, 19:21 to
-        # 19:44 UTC); the hop is two reads and no model call.
-        hop = node_hop(url, prompt, conversation, verdict, candidates, shown,
-                       deadline - (time.perf_counter() - start))
-        offered_now = {c['record'] for c in candidates}
-        hop_claims = hop.pop('kept', None) or []
-        if named:
-            hop_claims = named_scope.filter_claims(named, hop_claims, repeats)
-        for c in hop_claims:
-            if c['record'] not in offered_now:
-                candidates.append(c)
-                verdict['kept'].append(c)
-        verdict['tier'].update(hop.pop('tier', None) or {})
+    hop = dict(status='disabled') if not NODE_HOP else dict(status='no direct record')
+    if NODE_HOP and verdict.get('tier'):
+        # Pass-2 re-judged NODE_HOP: runs only when Pass 1 produced a direct hit.
+        # Every hopped candidate is bounded, mega-hub-guarded, and re-judged via judge_records
+        # so unjudged hub dumps can never enter context; failures fail open and preserve Pass 1.
+        hop = node_hop(
+            url, prompt, conversation, verdict, candidates, shown,
+            deadline - (time.perf_counter() - start),
+            before=before,
+            context_tokens=active_context_tokens,
+            session_id=session_id,
+            compacted_since=compacted_since,
+            visible_since=visible_since,
+            recall_requested=recall_requested,
+        )
+        hop_candidates = hop.pop('candidates', None) or []
+        if hop_candidates and named:
+            hop_candidates = named_scope.filter_claims(named, hop_candidates, repeats)
+        if hop_candidates:
+            hop_remaining = deadline - (time.perf_counter() - start)
+            if hop_remaining < 1.0:
+                hop['status'] = 'budget exhausted'
+                hop['pass2_offered'] = [c['record'] for c in hop_candidates]
+                hop['pass2_kept'] = []
+            else:
+                pass2_start = time.perf_counter()
+                token = _BATCH_OBSERVED.set(batch_observed)
+                try:
+                    pass2 = judge_records(prompt, conversation, hop_candidates, hop_remaining)
+                except BaseException as exc:  # noqa: BLE001 - Pass-2 failure must never cost Pass-1 its memory
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    hop['status'] = 'failed'
+                    hop['error'] = f'pass2 judge {format_error(exc)}'[:300]
+                    hop['pass2_offered'] = [c['record'] for c in hop_candidates]
+                    hop['pass2_kept'] = []
+                    hop['pass2_judge_seconds'] = round(time.perf_counter() - pass2_start, 3)
+                else:
+                    hop_kept = list(pass2.get('kept') or [])
+                    hop_tiers = dict(pass2.get('tier') or {})
+                    offered_now = {c['record'] for c in candidates}
+                    chosen_now = {c['record'] for c in verdict['kept']}
+                    added = []
+                    for c in hop_kept:
+                        rec = c.get('record')
+                        if not rec or rec in chosen_now:
+                            continue
+                        if rec not in offered_now:
+                            candidates.append(c)
+                            offered_now.add(rec)
+                        verdict['kept'].append(c)
+                        chosen_now.add(rec)
+                        added.append(rec)
+                        judged_tier = hop_tiers.get(rec)
+                        verdict['tier'][rec] = judged_tier if judged_tier in ('direct', 'similar') else 'similar'
+                    pass2_elapsed = time.perf_counter() - pass2_start
+                    hop['pass2_offered'] = [c['record'] for c in hop_candidates]
+                    hop['pass2_kept'] = added
+                    hop['pass2_judge_seconds'] = round(pass2_elapsed, 3)
+                    hop['status'] = 'added' if added else 'judge skipped all'
+                    hop['seconds'] = round(float(hop.get('seconds') or 0.0) + pass2_elapsed, 3)
+                finally:
+                    _BATCH_OBSERVED.reset(token)
+        elif hop.get('status') == 'candidates_ready':
+            hop['status'] = 'nothing new on those nodes'
     chosen = {c['record'] for c in verdict['kept']}
     sources = [w for w in sources if recall_candidate(w)['record'] in chosen]
     supplied = [c['passage'] for c in offered if c['record'] in chosen and 'passage' in c]

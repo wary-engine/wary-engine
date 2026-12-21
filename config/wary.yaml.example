@@ -25,7 +25,7 @@ server:
   transport: http
   host: 127.0.0.1
   port: 18090
-  # tool_profile: core  # core (default, 11 typed read tools) | full (+5 legacy Graphiti read tools); override via WARY_MCP_TOOL_PROFILE or --tool-profile
+  # tool_profile: core  # core (default, 12 typed read tools with links enabled) | full (+traverse_graph and 5 legacy Graphiti read tools = 18); override via WARY_MCP_TOOL_PROFILE or --tool-profile
 llm:
   # Recommended default: local loopback inference (zero API spend, zero data
   # egress). Select openai for both llm.provider and embedder.provider for Cloud-Only, or add a BYOM
@@ -52,6 +52,7 @@ llm:
   #   selector: model-id
   #   librarian: model-id
   #   scrub: model-id
+  #   links: model-id
   # Guided setup records each role it qualified under role_routes. Each list
   # accepts only models authorized for that role. Prefer qualified local
   # models, then signed-in Codex (codex-seat) or Claude Code (claude-seat), then an API-key provider. For example:
@@ -172,6 +173,16 @@ database:
 graphiti:
   group_id: ${GRAPHITI_GROUP_ID}
   user_id: ${USER_ID:local_user}
+
+# Saved links & article-passage indexing (recommended defaults; set fetch: false for fully offline mode).
+links:
+  enabled: true
+  fetch: true
+  # Optional extra hosts or URL path prefixes never fetched (private/loopback/intranet IPs are always blocked):
+  # exclude_hosts:
+  #   - intranet.example.com
+  # exclude_paths:
+  #   - /private-org/
 
 # Optional foreground hook contention policy (when sharing one local GPU pool with batch work):
 # hook:

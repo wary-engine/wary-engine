@@ -211,8 +211,13 @@ def _live_pid(pid) -> bool:
     return _alive(pid)
 
 
-def _inherited(*, pool: str | None = None, lock_path: Path | str | None = None) -> bool:
-    """A parent passed its lease for this pool and still holds it: token matches label and lock is live."""
+def _inherited(*, pool: str | None = None, lock_path: Path | str | None = None, resource: str | None = None) -> bool:
+    """A parent passed its lease for this pool and still holds it: token matches label and lock is live.
+
+    An inherited exclusive lease (no `GPU_LEASE_RESOURCE`) satisfies exclusive and lane requests on the pool.
+    An inherited shared-lane lease (`GPU_LEASE_RESOURCE=<lane>`) satisfies its own lane and delegated default
+    child requests (`resource=None`), never a different shared lane.
+    """
     token = _inherited_token()
     if not token:
         return False
@@ -225,9 +230,11 @@ def _inherited(*, pool: str | None = None, lock_path: Path | str | None = None) 
     if pool is not None and target_pool != inherited_pool:
         return False
     base = pool_lock_path(target_pool, lock_path=lock_path)
-    resource = _owner_cfg.env('GPU_LEASE_RESOURCE')
+    inherited_resource = (_owner_cfg.env('GPU_LEASE_RESOURCE') or '').strip() or None
+    if resource is not None and inherited_resource is not None and inherited_resource != resource:
+        return False
     try:
-        path = _resource_path(resource, lock_path=base) if resource else base
+        path = _resource_path(inherited_resource, lock_path=base) if inherited_resource else base
     except ValueError:
         return False
     if _label(path).get('token') != token:
@@ -763,25 +770,60 @@ def owner(
     key = _lock_key(lock)
     cells = _thread_cells()
     cell = cells.get(key)
-    if (cell is not None and cell['depth'] > 0) or _inherited(pool=norm_pool):
-        with _exclusive_owner(who, wait, priority=priority, check_wait=check_wait, pool=norm_pool, lock=lock) as token:
-            yield token
-        return
     if resource is not None:
         resource = _validate_slug(resource, kind='GPU co-resident resource')
     shared = resource is not None and (allow_lanes or co_resident_enabled())
-    wait = float(_owner_cfg.env('GPU_WAIT') or '0') if wait is None else wait
+    held_active = cell is not None and cell['depth'] > 0
+    held_resource = cell.get('resource') if held_active else None
     if not shared:
-        # Preserve the existing priority queue and cooperative handoff semantics.
-        # _try_lease takes the exclusive admission gate for each attempt.
+        if held_active:
+            if held_resource is not None:
+                raise Busy(
+                    f'Cannot acquire exclusive GPU lease on pool {norm_pool!r} while thread holds shared lane {held_resource!r}'
+                )
+            with _exclusive_owner(who, wait, priority=priority, check_wait=check_wait, pool=norm_pool, lock=lock) as token:
+                yield token
+            return
+        # Preserve the existing priority queue, delegated child-lease inheritance, and cooperative handoff semantics.
         with _exclusive_owner(who, wait, priority=priority, check_wait=check_wait, pool=norm_pool, lock=lock) as token:
             yield token
         return
+
+    # Shared lane request: an already-held exclusive lease or same-lane lease satisfies it.
+    if held_active and (held_resource is None or held_resource == resource):
+        cell['depth'] += 1
+        try:
+            yield cell['token']
+        finally:
+            cell['depth'] = max(0, cell['depth'] - 1)
+        return
+    if not held_active and _inherited(pool=norm_pool, resource=resource):
+        with _exclusive_owner(who, wait, priority=priority, check_wait=check_wait, pool=norm_pool, lock=lock,
+                              inherited_resource=resource) as token:
+            yield token
+        return
+
+    wait = float(_owner_cfg.env('GPU_WAIT') or '0') if wait is None else wait
     deadline = time.monotonic() + wait
     waiter_marker = None
     if priority and wait > 0 and blocking_holder_info(resource, pool=norm_pool, allow_lanes=allow_lanes) is not None:
         waiter_marker = _register_waiter(wait, lock=lock)
     try:
+        if not priority:
+            yield_until = None
+            batch_yield = _max_batch_yield()
+            while priority_waiting(lock_path=lock):
+                if check_wait is not None:
+                    check_wait()
+                now = time.monotonic()
+                if yield_until is None:
+                    yield_until = now + batch_yield
+                if now >= yield_until:
+                    break
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise Busy(f'GPU in use: priority waiter queued on pool {norm_pool!r}; waited {wait:g} s')
+                time.sleep(min(POLL, remaining, max(0.0, yield_until - now)))
         with admitted(lock.with_name(lock.name + '.admission'), shared=True,
                       deadline=deadline, check_wait=check_wait):
             with admitted(_resource_path(resource, lock_path=lock), shared=False, deadline=deadline,
@@ -799,6 +841,7 @@ def owner(
                 stream.truncate()
                 stream.write(json.dumps(payload).encode())
                 stream.flush()
+                prev_cell = cells.get(key)
                 cell = {'depth': 1, 'token': token, 'resource': resource, 'pool': norm_pool}
                 cells[key] = cell
                 try:
@@ -806,7 +849,10 @@ def owner(
                 finally:
                     cell['depth'] = 0
                     if cells.get(key) is cell:
-                        cells.pop(key, None)
+                        if prev_cell is not None and prev_cell.get('depth', 0) > 0:
+                            cells[key] = prev_cell
+                        else:
+                            cells.pop(key, None)
                     stream.seek(0)
                     stream.truncate()
                     stream.flush()
@@ -832,26 +878,27 @@ def _exclusive_owner(
     check_wait: Callable[[], None] | None = None,
     pool: str = 'default',
     lock: Path | None = None,
+    inherited_resource: str | None = None,
 ):
     """Hold a pool exclusively for the block. A queued caller can raise from check_wait to cancel acquisition."""
     lock = lock if lock is not None else pool_lock_path(pool)
     key = _lock_key(lock)
     cells = _thread_cells()
     cell = cells.get(key)
-    if cell is not None and cell['depth'] > 0:  # this thread already holds this pool
+    if cell is not None and cell['depth'] > 0 and cell.get('resource') is None:  # this thread already holds exclusive pool
         cell['depth'] += 1
         try:
             yield cell['token']
         finally:
             cell['depth'] = max(0, cell['depth'] - 1)
         return
-    if _inherited(pool=pool):
+    if _inherited(pool=pool, resource=inherited_resource):
         inherited_token = _inherited_token()
         start = datetime.now().astimezone()
         cell = {
             'depth': 1,
             'token': inherited_token,
-            'resource': _owner_cfg.env('GPU_LEASE_RESOURCE'),
+            'resource': (_owner_cfg.env('GPU_LEASE_RESOURCE') or '').strip() or None,
             'pool': pool,
         }
         cells[key] = cell

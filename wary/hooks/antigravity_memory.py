@@ -139,6 +139,8 @@ def _claim_session_start_offer(state: Path, session: str, lines: list[str]) -> b
 
 def session_start_notice(payload: dict | None = None) -> dict:
     """Loose-ends review notice for Antigravity SessionStart (omits metadata to avoid proto_utils panic)."""
+    if os.environ.get('WARY_HOOK_ENABLED', '').strip().lower() in ('off', '0', 'false', 'no'):
+        return {}
     if os.environ.get('WARY_LOOSE_ENDS_HOOK', '').strip().lower() in ('off', '0', 'false', 'no'):
         return {}
     if _session_start_is_worker(payload):
@@ -330,20 +332,23 @@ def _current_step_id(payload: dict, dedup_token: str) -> str | None:
 
 
 def run(*, session_holder: dict | None = None) -> None:
+    def _emit_stdout(text: str) -> None:
+        if session_holder is not None:
+            session_holder['emitted'] = True
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
     raw = sys.stdin.buffer.read().decode('utf-8')
     if not raw.strip():
-        sys.stdout.write('{}')
-        sys.stdout.flush()
+        _emit_stdout('{}')
         return
     payload = json.loads(raw)
     hook_event = payload.get('hookEventName') or payload.get('hook_event_name') or ''
     if hook_event == 'SessionStart':
-        sys.stdout.write(json.dumps(session_start_notice(payload)))
-        sys.stdout.flush()
+        _emit_stdout(json.dumps(session_start_notice(payload)))
         return
     if hook_event != 'PreInvocation':
-        sys.stdout.write('{}')
-        sys.stdout.flush()
+        _emit_stdout('{}')
         return
     session = str(payload.get('conversationId') or payload.get('session_id') or '')
     if session_holder is not None and session:
@@ -352,13 +357,11 @@ def run(*, session_holder: dict | None = None) -> None:
     prompt = antigravity_user_text(raw_input) or raw_input.strip()
     transcript = payload.get('transcriptPath') or payload.get('transcript_path')
     if not session or not prompt:
-        sys.stdout.write('{}')
-        sys.stdout.flush()
+        _emit_stdout('{}')
         return
     should_run, dedup_token = inspect_antigravity_transcript(transcript, prompt, raw_input=raw_input)
     if not should_run:
-        sys.stdout.write('{}')
-        sys.stdout.flush()
+        _emit_stdout('{}')
         return
     prompt_id = _current_step_id(payload, dedup_token)
     normalized_event = {
@@ -375,20 +378,27 @@ def run(*, session_holder: dict | None = None) -> None:
     state = {'emitted': False}
 
     def wrapped_report(record: dict, log: Path) -> None:
-        state['emitted'] = True
         report(record, log)
+        state['emitted'] = True
+        if session_holder is not None:
+            session_holder['emitted'] = True
 
     main(reporter=wrapped_report, event=normalized_event, dedup_token=dedup_token)
     if not state['emitted']:
-        sys.stdout.write('{}')
-        sys.stdout.flush()
+        _emit_stdout('{}')
 
 
 def failed(exc: Exception, *, session: str | None = None) -> dict:
     """Record a minimal prompt-free unavailable receipt when Antigravity PreInvocation fails early."""
     error = failure_notice(exc)
     from wary.hooks import wary_prompt
-    if isinstance(session, str) and wary_prompt.SESSION_ID.fullmatch(session):
+    explicit_disabled = False
+    if isinstance(exc, wary_prompt.DisabledHookError) and bool(error):
+        try:
+            explicit_disabled = error == str(wary_prompt.read_switch().get('disabled_notice') or '').strip()
+        except Exception:  # noqa: BLE001
+            explicit_disabled = False
+    if not explicit_disabled and isinstance(session, str) and wary_prompt.SESSION_ID.fullmatch(session):
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
         record = dict(at=stamp, status='unavailable', selection='preflight-failure',
                       diagnostics_full=False, hook_input={'session_id': session}, kept=[])
@@ -420,12 +430,15 @@ def cli(argv: list[str] | None = None) -> int:
     if any(arg in ('-h', '--help') for arg in args):
         print('usage: wary hook antigravity\n\nRead an Antigravity PreInvocation/SessionStart hook JSON payload from stdin.')
         return 0
-    holder: dict = {'session': None}
+    holder: dict = {'session': None, 'emitted': False}
     try:
         run(session_holder=holder)
     except Exception as exc:  # noqa: BLE001
-        sys.stdout.write(json.dumps(failed(exc, session=holder.get('session'))))
-        sys.stdout.flush()
+        if not holder.get('emitted') and not getattr(sys.stdout, 'wrote', False):
+            sys.stdout.write(json.dumps(failed(exc, session=holder.get('session'))))
+            sys.stdout.flush()
+        else:
+            print(f'wary hook antigravity post-emit error ({type(exc).__name__}).', file=sys.stderr)
     return 0
 
 

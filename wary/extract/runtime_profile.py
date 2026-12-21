@@ -409,6 +409,20 @@ def embedding_init_lock(uri, database, read_only):
     return locked(registry_dir.with_suffix('.init.lock'), timeout=0)
 
 
+async def _ensure_wary_indexes(driver, *, embedding_dim: int | None = None) -> None:
+    """Ensure Wary-specific Neo4j range indexes (and optional vector index) exist alongside Graphiti's indexes."""
+    exec_query = getattr(driver, 'execute_query', None)
+    if not callable(exec_query):
+        return
+    from wary.graph.backup import WARY_RANGE_INDEXES, claim_fact_embedding_vector_index
+
+    statements = list(WARY_RANGE_INDEXES)
+    if isinstance(embedding_dim, int) and embedding_dim > 0:
+        statements.append(claim_fact_embedding_vector_index(embedding_dim))
+    for cypher in statements:
+        await exec_query(cypher)
+
+
 async def _await_writer_indexes(client):
     # Graphiti's Neo4j driver starts this build from its constructor in an active event loop.
     # Await it before writing the registry. A second concurrent build races on fresh databases.
@@ -417,6 +431,9 @@ async def _await_writer_indexes(client):
         await client.build_indices_and_constraints()
     else:
         await build
+    emb_cfg = getattr(getattr(client, 'embedder', None), 'config', None)
+    emb_dim = getattr(emb_cfg, 'embedding_dim', None)
+    await _ensure_wary_indexes(client.driver, embedding_dim=emb_dim if isinstance(emb_dim, int) and emb_dim > 0 else None)
 
 
 async def initialize_local(service, *, read_only=False, allow_empty_rebuild=False, require_reranker=True):
@@ -569,6 +586,7 @@ async def initialize_empty_local_embedding_registry(
                 await init_task
             else:
                 await driver.build_indices_and_constraints()
+            await _ensure_wary_indexes(driver, embedding_dim=embedding_dim)
         finally:
             await driver.close()
         # Wait briefly for newly created Neo4j indexes to reach ONLINE before recording the registry.

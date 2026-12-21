@@ -959,7 +959,8 @@ def logged_run(
     # Read-only legacy SQLite receipt fallback when an optional local tracking store exists on disk (legacy mode only).
     database = ROOT / 'data/mlflow/tracking.db'
     if mode == LEGACY_CONTEXT and database.is_file():
-        with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+        from contextlib import closing
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
             runs = db.execute("SELECT r.run_uuid,r.artifact_uri FROM runs r JOIN tags t ON t.run_uuid=r.run_uuid "
                               "WHERE t.key='run_dir' AND t.value=? AND r.status IN ('FINISHED','FAILED') "
                               "ORDER BY r.start_time DESC", (str(run_dir),)).fetchall()
@@ -979,7 +980,8 @@ def logged_run(
 
 def reconcile_ledger(name, run_dir, results):
     """A kill can fall between raw-response save and cost append. Restore that cost once, never reset spend."""
-    with api_billing.concurrent_budget.locked(LEDGER.with_suffix(LEDGER.suffix + '.identity.lock')):
+    from wary.extract import calls as _calls
+    with api_billing.concurrent_budget.locked(LEDGER.with_name(LEDGER.name + '.lock')):
         rows = [json.loads(l) for l in LEDGER.read_text(encoding='utf-8').splitlines() if l.strip()] if LEDGER.exists() else []
         for result in results:
             if result.get('dispatch_state') == 'not-sent':
@@ -996,9 +998,7 @@ def reconcile_ledger(name, run_dir, results):
             call = json.loads((run_dir / 'calls' / f"{result['i']:04d}.json").read_text(encoding='utf-8'))
             entry = dict(run=name, call=result['i'], dollars=result['dollars'],
                          service_tier=(call.get('response') or {}).get('service_tier'))
-            LEDGER.parent.mkdir(parents=True, exist_ok=True)
-            with LEDGER.open('a', encoding='utf-8', newline='\n') as stream:
-                stream.write(json.dumps(entry) + '\n')
+            _calls.append_ledger_row(LEDGER, entry, already_locked=True)
             rows.append(entry)
 
 

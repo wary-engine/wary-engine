@@ -23,9 +23,132 @@ else:
     from wary.intake import owner
 
 MAX_BATCH = 50
+NEAR_MATCH_LIMIT = 5
+NEAR_MATCH_CYPHER_POOL = 50
 _WORD_RE = re.compile(r'\w+')
+_FOLD_SEP_RE = re.compile(r'[\s\-_]+')
+_CYPHER_FOLD_SEPS = ("' '", "'-'", "'_'", "'\\t'", "'\\n'", "'\\r'", "'\\u00a0'")
 _DATE_ONLY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _MAX_CATALOG_ENTRIES = 16
+
+
+def _fold_lookup_key(text: str) -> str:
+    """Fold whitespace, hyphens, and underscores on lowercased stripped text for fallback lookup."""
+    if not isinstance(text, str):
+        return ''
+    return _FOLD_SEP_RE.sub('', text.strip().lower())
+
+
+def _is_valid_folded_key(folded: str) -> bool:
+    return len(folded) >= 3 and any(ch.isalnum() for ch in folded)
+
+
+def _cypher_fold_expr(expr: str) -> str:
+    """Cypher equivalent of `_fold_lookup_key` stripping spaces, hyphens, underscores, tabs, CR/LF, and NBSP."""
+    out = f'toLower({expr})'
+    for sep in _CYPHER_FOLD_SEPS:
+        out = f"replace({out}, {sep}, '')"
+    return out
+
+
+def _matches_word_boundary(entity: dict, pattern: re.Pattern) -> bool:
+    en = entity['name']
+    if isinstance(en, str) and pattern.search(en):
+        return True
+    for alias in entity['aliases']:
+        if isinstance(alias, str) and pattern.search(alias):
+            return True
+    for term in entity.get('url_terms', ()):
+        if isinstance(term, str) and pattern.search(term):
+            return True
+    return False
+
+
+def _rank_near_match_rows(rows, req_stripped: str, req_low: str, req_folded: str,
+                          limit: int = NEAR_MATCH_LIMIT) -> list[dict]:
+    """Deterministically rank non-catalog Cypher near-match candidate rows with EntityCatalog parity."""
+    if limit <= 0 or not _is_valid_folded_key(req_folded) or not rows:
+        return []
+    pattern: re.Pattern | None = None
+    allow_folded_contains = len(req_folded) >= 5
+    hits: list[tuple[int, int, str, str, dict, list[str]]] = []
+    seen_uuids: set[str] = set()
+
+    for row in rows:
+        uid = row.get('uuid')
+        if isinstance(uid, str):
+            if uid in seen_uuids:
+                continue
+            seen_uuids.add(uid)
+        en = row.get('name')
+        aliases = [a for a in (row.get('aliases') or []) if isinstance(a, str)]
+        low_name = en.lower() if isinstance(en, str) else ''
+        low_aliases = [a.lower() for a in aliases]
+        if len(req_folded) == 3:
+            in_name = req_low in low_name
+            in_alias = False
+            if low_aliases:
+                for a in low_aliases:
+                    if req_low in a:
+                        in_alias = True
+                        break
+            if not in_name and not in_alias:
+                continue
+            if pattern is None:
+                pattern = _mention_pattern(req_stripped)
+            if in_name and isinstance(en, str) and pattern.search(en):
+                rank, basis = 0, ['word_boundary']
+            elif in_alias and any(pattern.search(a) for a in aliases):
+                rank, basis = 1, ['word_boundary']
+            else:
+                continue
+        else:
+            folded_name = _fold_lookup_key(en) if isinstance(en, str) else ''
+            folded_aliases = [fa for a in aliases if (fa := _fold_lookup_key(a))]
+            if low_name.startswith(req_low):
+                rank, basis = 0, ['substring']
+            elif folded_name.startswith(req_folded):
+                rank, basis = 0, ['folded_substring']
+            elif low_aliases and any(a.startswith(req_low) for a in low_aliases):
+                rank, basis = 1, ['substring']
+            elif folded_aliases and any(fa.startswith(req_folded) for fa in folded_aliases):
+                rank, basis = 1, ['folded_substring']
+            else:
+                exact_in = (req_low in low_name) or (bool(low_aliases) and any(req_low in a for a in low_aliases))
+                if exact_in:
+                    if pattern is None:
+                        pattern = _mention_pattern(req_stripped)
+                    wb = (isinstance(en, str) and bool(pattern.search(en))) or any(pattern.search(a) for a in aliases)
+                    if wb:
+                        rank, basis = 1, ['word_boundary']
+                    else:
+                        rank, basis = 2, ['substring']
+                elif allow_folded_contains and (
+                    req_folded in folded_name or (bool(folded_aliases) and any(req_folded in fa for fa in folded_aliases))
+                ):
+                    rank, basis = 2, ['folded_substring']
+                else:
+                    continue
+        labels = list(row.get('labels') or [])
+        name_str = en if isinstance(en, str) else ''
+        uuid_str = uid if isinstance(uid, str) else ''
+        hits.append((
+            rank,
+            len(name_str),
+            name_str,
+            uuid_str,
+            dict(
+                uuid=uid,
+                name=en,
+                labels=labels,
+                types=sorted(x for x in labels if x != 'Entity'),
+                aliases=list(row.get('aliases') or []),
+            ),
+            basis,
+        ))
+
+    hits.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [dict(cand, match_basis=basis) for _, _, _, _, cand, basis in hits[:limit]]
 
 
 def normalize_before(before: str | None) -> str | None:
@@ -67,9 +190,9 @@ def _side_citation(episode, edge):
 
 def _published_artifact_episode(alias, group='$group'):
     return (owner.schema_text(f"{alias}.wary_source_kind='artifact' AND {alias}.wary_screen_status IS NULL AND {alias}.wary_body_sha256 IS NOT NULL "
-            f"AND EXISTS {{ MATCH (pubPart:ArtifactPassage {{group_id:{group}}})-[:PASSAGE_OF {{group_id:{group}}}]->"
-            f"(pubDoc:Artifact {{group_id:{group},wary_contract:'wary-artifact'}}) WHERE pubPart.episode={alias}.uuid AND "
-            f"pubPart.work=pubDoc.uuid AND pubPart.revision={alias}.wary_revision AND {alias}.wary_source_ref='document:' + pubDoc.wary_document_id }}"))
+            f"AND EXISTS {{ MATCH (_wary_pub_part:ArtifactPassage {{group_id:{group}}})-[:PASSAGE_OF {{group_id:{group}}}]->"
+            f"(_wary_pub_doc:Artifact {{group_id:{group},wary_contract:'wary-artifact'}}) WHERE _wary_pub_part.episode={alias}.uuid AND "
+            f"_wary_pub_part.work=_wary_pub_doc.uuid AND _wary_pub_part.revision={alias}.wary_revision AND {alias}.wary_source_ref='document:' + _wary_pub_doc.wary_document_id }}"))
 
 
 def published_artifact_episode_for_passage(passage_alias, episode_alias, group='$group'):
@@ -80,9 +203,9 @@ def published_artifact_episode_for_passage(passage_alias, episode_alias, group='
         f"AND {episode_alias}.wary_screen_status IS NULL AND {episode_alias}.wary_body_sha256 IS NOT NULL "
         f"AND {passage_alias}.revision={episode_alias}.wary_revision "
         f"AND EXISTS {{ MATCH ({passage_alias})-[:PASSAGE_OF {{group_id:{group}}}]->"
-        f"(pubDoc:Artifact {{group_id:{group},wary_contract:'wary-artifact'}}) "
-        f"WHERE {passage_alias}.work=pubDoc.uuid "
-        f"AND {episode_alias}.wary_source_ref='document:' + pubDoc.wary_document_id }}"
+        f"(_wary_pub_doc:Artifact {{group_id:{group},wary_contract:'wary-artifact'}}) "
+        f"WHERE {passage_alias}.work=_wary_pub_doc.uuid "
+        f"AND {episode_alias}.wary_source_ref='document:' + _wary_pub_doc.wary_document_id }}"
     )
     return owner.schema_text(
         f"({episode_alias}.group_id={group} AND (({episode_alias}.wary_committed = true AND {screened}) "
@@ -107,18 +230,18 @@ def published_episode(alias, group='$group'):
     citation = (
         f"(({screened} OR {side_guard}) AND "
         + owner.schema_text(
-            f"EXISTS {{ MATCH (:Entity {{group_id: {group}}})-[witness:RELATES_TO {{group_id: {group},wary_committed:true}}]->"
-            f"(:Entity {{group_id: {group}}}) WHERE {alias}.uuid IN witness.episodes AND "
-            f"({screened} OR {_side_citation(alias, 'witness')}) }}"
+            f"EXISTS {{ MATCH (:Entity {{group_id: {group}}})-[_wary_pub_witness:RELATES_TO {{group_id: {group},wary_committed:true}}]->"
+            f"(:Entity {{group_id: {group}}}) WHERE {alias}.uuid IN _wary_pub_witness.episodes AND "
+            f"({screened} OR {_side_citation(alias, '_wary_pub_witness')}) }}"
         )
         + ")"
     )
     artifact = _published_artifact_episode(alias, group)
     email = (owner.schema_text(f"{alias}.wary_source_kind='email' AND {alias}.wary_contract='wary-email' AND {alias}.wary_screen_status IS NULL "
              f"AND {alias}.wary_body_hash IS NOT NULL AND EXISTS {{ MATCH ({alias})-[:MENTIONS {{group_id:{group}}}]->"
-             f"(mail:Email {{group_id:{group},wary_contract:'wary-email'}})-[sent:RELATES_TO {{group_id:{group},wary_contract:'wary-email'}}]-"
-             f"(:Entity {{group_id: {group}}}) WHERE mail.wary_email_key={alias}.wary_email_key AND sent.name IN ['SENT','TO','CC','QUOTES'] "
-             f"AND sent.wary_email_key=mail.wary_email_key AND {alias}.uuid IN sent.episodes AND coalesce(sent.wary_committed,true) }}"))
+             f"(_wary_pub_mail:Email {{group_id:{group},wary_contract:'wary-email'}})-[_wary_pub_sent:RELATES_TO {{group_id:{group},wary_contract:'wary-email'}}]-"
+             f"(:Entity {{group_id: {group}}}) WHERE _wary_pub_mail.wary_email_key={alias}.wary_email_key AND _wary_pub_sent.name IN ['SENT','TO','CC','QUOTES'] "
+             f"AND _wary_pub_sent.wary_email_key=_wary_pub_mail.wary_email_key AND {alias}.uuid IN _wary_pub_sent.episodes AND coalesce(_wary_pub_sent.wary_committed,true) }}"))
     return (owner.schema_text(f"({alias}.group_id={group} AND NOT ("
             f"coalesce({alias}.wary_source_ref,'') STARTS WITH 'document:context-account/') "
             f"AND CASE WHEN {alias}.wary_committed IS NOT NULL "
@@ -129,27 +252,27 @@ def published_edge(alias, group='$group'):
     """Legacy relations require a screened episode's reciprocal citation. Explicit false is final."""
     return (owner.schema_text(f"({alias}.group_id = {group} AND startNode({alias}).group_id = {group} "
             f"AND endNode({alias}).group_id = {group} AND ({alias}.wary_committed = true OR "
-            f"({alias}.wary_committed IS NULL AND EXISTS {{ MATCH (vouched:Episodic {{group_id:{group},wary_committed:true}}) "
-            f"WHERE vouched.wary_screen_status = 'screen_passed' AND {alias}.uuid IN vouched.entity_edges }})) "
-            f"AND NOT EXISTS {{ UNWIND coalesce({alias}.episodes, []) AS cited WITH cited WHERE NOT EXISTS {{ "
-            f"MATCH (w:Episodic {{group_id:{group},uuid:cited}}) WHERE (w.wary_screen_status IN ['screen_passed','sanitized_note'] "
-            f"AND coalesce(w.wary_committed,true)) OR {_side_citation('w', alias)} "
-            f"OR ({_published_artifact_episode('w', group)}) }} RETURN cited }})"))
+            f"({alias}.wary_committed IS NULL AND EXISTS {{ MATCH (_wary_pub_vouched:Episodic {{group_id:{group},wary_committed:true}}) "
+            f"WHERE _wary_pub_vouched.wary_screen_status = 'screen_passed' AND {alias}.uuid IN _wary_pub_vouched.entity_edges }})) "
+            f"AND NOT EXISTS {{ UNWIND coalesce({alias}.episodes, []) AS _wary_pub_cited WITH _wary_pub_cited WHERE NOT EXISTS {{ "
+            f"MATCH (_wary_pub_w:Episodic {{group_id:{group},uuid:_wary_pub_cited}}) WHERE (_wary_pub_w.wary_screen_status IN ['screen_passed','sanitized_note'] "
+            f"AND coalesce(_wary_pub_w.wary_committed,true)) OR {_side_citation('_wary_pub_w', alias)} "
+            f"OR ({_published_artifact_episode('_wary_pub_w', group)}) }} RETURN _wary_pub_cited }})"))
 
 
 def published_node(alias, group='$group'):
     """A staged entity becomes discoverable through a published edge or a published source mention."""
-    return (owner.schema_text(f"({alias}.group_id = {group} AND (EXISTS {{ MATCH ({alias})-[link:RELATES_TO {{group_id:{group},"
-            f"wary_committed:true}}]-(peer:Entity {{group_id: {group}}}) WHERE {published_edge('link', group)} }} "
-            f"OR EXISTS {{ MATCH (ep:Episodic)-[pubMention:MENTIONS {{group_id:{group}}}]->"
-            f"({alias}) WHERE coalesce(pubMention.wary_committed,true) AND ") + published_episode('ep', group) + owner.schema_text(" } OR "
-            f"({alias}:Artifact AND {alias}.wary_contract='wary-artifact' AND EXISTS {{ MATCH (pass:ArtifactPassage "
-            f"{{group_id:{group}}})-[:PASSAGE_OF {{group_id:{group}}}]->({alias}) MATCH (revision:Episodic "
-            f"{{group_id:{group},uuid:pass.episode}}) WHERE revision.wary_source_kind='artifact' AND "
-            f"revision.wary_source_ref='document:' + {alias}.wary_document_id AND revision.wary_body_sha256 IS NOT NULL AND "
-            f"revision.wary_revision=pass.revision AND pass.work={alias}.uuid AND "
-            f"((revision.wary_committed IS NULL AND revision.wary_screen_status IS NULL) OR "
-            f"(revision.wary_committed=true AND revision.wary_screen_status IN ['screen_passed','sanitized_note'])) }})))"))
+    return (owner.schema_text(f"({alias}.group_id = {group} AND (EXISTS {{ MATCH ({alias})-[_wary_pub_link:RELATES_TO {{group_id:{group},"
+            f"wary_committed:true}}]-(_wary_pub_peer:Entity {{group_id: {group}}}) WHERE {published_edge('_wary_pub_link', group)} }} "
+            f"OR EXISTS {{ MATCH (_wary_pub_ep:Episodic)-[_wary_pub_mention:MENTIONS {{group_id:{group}}}]->"
+            f"({alias}) WHERE coalesce(_wary_pub_mention.wary_committed,true) AND ") + published_episode('_wary_pub_ep', group) + owner.schema_text(" } OR "
+            f"({alias}:Artifact AND {alias}.wary_contract='wary-artifact' AND EXISTS {{ MATCH (_wary_pub_pass:ArtifactPassage "
+            f"{{group_id:{group}}})-[:PASSAGE_OF {{group_id:{group}}}]->({alias}) MATCH (_wary_pub_rev:Episodic "
+            f"{{group_id:{group},uuid:_wary_pub_pass.episode}}) WHERE _wary_pub_rev.wary_source_kind='artifact' AND "
+            f"_wary_pub_rev.wary_source_ref='document:' + {alias}.wary_document_id AND _wary_pub_rev.wary_body_sha256 IS NOT NULL AND "
+            f"_wary_pub_rev.wary_revision=_wary_pub_pass.revision AND _wary_pub_pass.work={alias}.uuid AND "
+            f"((_wary_pub_rev.wary_committed IS NULL AND _wary_pub_rev.wary_screen_status IS NULL) OR "
+            f"(_wary_pub_rev.wary_committed=true AND _wary_pub_rev.wary_screen_status IN ['screen_passed','sanitized_note'])) }})))"))
 
 DEFAULT_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT')
 ORDERING = 'source valid_at DESC, nulls last, edge UUID ASC; not authority or relevance'
@@ -310,26 +433,58 @@ def _watermark_from_rows(rows) -> tuple[int, int, int] | None:
     return (int(ec), int(ep), int(rc))
 
 
+def _clean_catalog_aliases(name: object, raw_aliases: object) -> list[str]:
+    """Normalize and deduplicate entity aliases for in-memory catalog indexing."""
+    if not isinstance(raw_aliases, (list, tuple, set)):
+        return []
+    norm_name = ' '.join(name.strip().split()).lower() if isinstance(name, str) else ''
+    cleaned_aliases: list[str] = []
+    seen: dict[str, int] = {}
+    for item in raw_aliases:
+        if not isinstance(item, str):
+            continue
+        cleaned = ' '.join(item.strip().split())
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low == norm_name:
+            continue
+        pos = seen.get(low)
+        if pos is None:
+            seen[low] = len(cleaned_aliases)
+            cleaned_aliases.append(cleaned)
+        elif cleaned_aliases[pos] == low and cleaned != low:
+            cleaned_aliases[pos] = cleaned
+    return cleaned_aliases
+
+
 class EntityCatalog:
     """Immutable in-memory index over all published Entity nodes for one group.
 
-    Supports O(1) exact name/alias lookups (`resolve_nodes`), rarest-token inverted-index
-    word-boundary mention matching (`resolve_mentions`), zero-query Project/Topic filtering
-    (`projects`), and fast substring search (`search_substring`).
+    Supports O(1) exact and separator-folded name/alias lookups (`resolve_nodes`, with
+    bounded `near_matches` on miss), rarest-token inverted-index word-boundary mention
+    matching (`resolve_mentions`), zero-query Project/Topic filtering (`projects`),
+    and fast substring search (`search_substring`).
     """
 
-    __slots__ = ('entities', 'by_exact', 'projects', '_by_token', '_symbol_entries', '_search_rows')
+    __slots__ = ('entities', 'by_exact', 'by_folded', 'by_uuid', 'projects', '_by_token', '_symbol_entries', '_search_rows', '_folded_blobs')
 
-    def __init__(self, entities: list[dict], by_exact: dict[str, list[int]], projects: list[dict],
+    def __init__(self, entities: list[dict], by_exact: dict[str, list[int]],
+                 by_folded: dict[str, list[int]], by_uuid: dict[str, int],
+                 projects: list[dict],
                  by_token: dict[str, list[tuple[int, str, str, str]]],
                  symbol_entries: list[tuple[int, str, str, str]],
-                 search_rows: list[tuple[int, str, tuple[str, ...]]]):
+                 search_rows: list[tuple[int, str, tuple[str, ...], str, tuple[str, ...]]],
+                 folded_blobs: tuple[str, ...]):
         self.entities = entities
         self.by_exact = by_exact
+        self.by_folded = by_folded
+        self.by_uuid = by_uuid
         self.projects = projects
         self._by_token = by_token
         self._symbol_entries = symbol_entries
         self._search_rows = search_rows
+        self._folded_blobs = folded_blobs
 
     @classmethod
     def from_rows(cls, rows) -> 'EntityCatalog':
@@ -337,8 +492,11 @@ class EntityCatalog:
 
         entities: list[dict] = []
         by_exact: dict[str, list[int]] = {}
+        by_folded: dict[str, list[int]] = {}
+        by_uuid: dict[str, int] = {}
         projects: list[dict] = []
-        search_rows: list[tuple[int, str, tuple[str, ...]]] = []
+        search_rows: list[tuple[int, str, tuple[str, ...], str, tuple[str, ...]]] = []
+        folded_blobs: list[str] = []
         raw_entries: list[tuple[int, str, str, str, tuple[str, ...]]] = []
         df: Counter[str] = Counter()
 
@@ -346,22 +504,35 @@ class EntityCatalog:
             uid = _row_field(row, 'uuid')
             name = _row_field(row, 'name')
             labels = list(_row_field(row, 'labels') or [])
-            aliases = list(_row_field(row, 'aliases') or [])
+            aliases = _clean_catalog_aliases(name, _row_field(row, 'aliases'))
             attrs = _attributes(row) if isinstance(row, dict) else _attributes(dict(row))
             idx = len(entities)
             seen_exact: set[str] = set()
+            seen_folded: set[str] = set()
             low_name = name.lower() if isinstance(name, str) else ''
+            folded_name = _fold_lookup_key(name) if isinstance(name, str) else ''
+            if folded_name == low_name:
+                folded_name = low_name
             if isinstance(name, str):
                 seen_exact.add(low_name)
                 by_exact.setdefault(low_name, []).append(idx)
+                if _is_valid_folded_key(folded_name):
+                    seen_folded.add(folded_name)
+                    by_folded.setdefault(folded_name, []).append(idx)
             low_aliases: list[str] = []
+            folded_aliases: list[str] = []
             for a in aliases:
-                if isinstance(a, str):
-                    al = a.lower()
-                    low_aliases.append(al)
-                    if al not in seen_exact:
-                        seen_exact.add(al)
-                        by_exact.setdefault(al, []).append(idx)
+                al = a.lower()
+                low_aliases.append(al)
+                if al not in seen_exact:
+                    seen_exact.add(al)
+                    by_exact.setdefault(al, []).append(idx)
+                fa = _fold_lookup_key(a)
+                if fa:
+                    folded_aliases.append(fa)
+                if _is_valid_folded_key(fa) and fa not in seen_folded:
+                    seen_folded.add(fa)
+                    by_folded.setdefault(fa, []).append(idx)
 
             # Deterministic URL/domain/stem indexing (zero LLM calls; does not mutate stored aliases).
             url_sources = [v for k in (owner.prop('url'), 'url') if isinstance((v := attrs.get(k)), str) and v]
@@ -377,14 +548,32 @@ class EntityCatalog:
                         by_exact.setdefault(tl, []).append(idx)
                         url_terms.append(term)
                         low_aliases.append(tl)
+                        ft = _fold_lookup_key(term)
+                        if ft:
+                            folded_aliases.append(ft)
+                        if _is_valid_folded_key(ft) and ft not in seen_folded:
+                            seen_folded.add(ft)
+                            by_folded.setdefault(ft, []).append(idx)
             entities.append(dict(
                 uuid=uid, name=name, labels=labels, aliases=aliases,
                 url_terms=tuple(url_terms), attributes=attrs,
             ))
-            search_rows.append((idx, low_name, tuple(low_aliases)))
+            if isinstance(uid, str) and uid:
+                by_uuid[uid] = idx
+            deduped_folded_aliases = tuple(dict.fromkeys(folded_aliases))
+            search_rows.append((
+                idx,
+                low_name,
+                tuple(low_aliases),
+                folded_name,
+                deduped_folded_aliases,
+            ))
+            folded_blobs.append(
+                folded_name if not deduped_folded_aliases else '\x00'.join((folded_name, *deduped_folded_aliases))
+            )
 
             if ('Project' in labels or 'Topic' in labels) and isinstance(uid, str) and uid and isinstance(name, str) and name:
-                projects.append(dict(uuid=uid, name=name, aliases=[a for a in aliases if isinstance(a, str)]))
+                projects.append(dict(uuid=uid, name=name, aliases=list(aliases)))
 
             for stored, basis in [(name, 'name'), *[(a, 'alias') for a in aliases], *[(u, 'alias') for u in url_terms]]:
                 if not isinstance(stored, str) or not stored.strip():
@@ -405,7 +594,173 @@ class EntityCatalog:
                 rarest = min(toks, key=lambda t: (df[t], -len(t), t))
                 by_token.setdefault(rarest, []).append(entry)
 
-        return cls(entities, by_exact, projects, by_token, symbol_entries, search_rows)
+        return cls(entities, by_exact, by_folded, by_uuid, projects, by_token, symbol_entries, search_rows, tuple(folded_blobs))
+
+    def _near_matches(self, req: str, limit: int = NEAR_MATCH_LIMIT) -> list[dict]:
+        req_stripped = req.strip()
+        req_folded = _fold_lookup_key(req_stripped)
+        if limit <= 0 or not _is_valid_folded_key(req_folded):
+            return []
+        req_low = req_stripped.lower()
+        same_req = req_folded == req_low
+        pattern: re.Pattern | None = None
+        top: list[tuple[tuple[int, int, str, str], dict, list[str]]] = []
+        worst_rank = 3
+        worst_len = 0
+        entities = self.entities
+        search_rows = self._search_rows
+        folded_blobs = self._folded_blobs
+
+        if len(req_folded) == 3:
+            for idx, blob in enumerate(folded_blobs):
+                if req_folded not in blob:
+                    continue
+                e = entities[idx]
+                en = e['name']
+                name_str = en if isinstance(en, str) else ''
+                len_name = len(name_str)
+                if worst_rank == 0 and len_name > worst_len:
+                    continue
+                _, low_name, low_aliases, _folded_name, _folded_aliases = search_rows[idx]
+                in_name = req_low in low_name
+                in_alias = False
+                if not in_name:
+                    if worst_rank == 0 or (worst_rank == 1 and len_name > worst_len) or not low_aliases:
+                        continue
+                    for a in low_aliases:
+                        if req_low in a:
+                            in_alias = True
+                            break
+                    if not in_alias:
+                        continue
+                if pattern is None:
+                    pattern = _mention_pattern(req_stripped)
+                if in_name and isinstance(en, str) and pattern.search(en):
+                    rank = 0
+                elif worst_rank > 0 and not (worst_rank == 1 and len_name > worst_len):
+                    if not in_alias and low_aliases:
+                        for a in low_aliases:
+                            if req_low in a:
+                                in_alias = True
+                                break
+                    if not in_alias:
+                        continue
+                    matched_alias = False
+                    for a in e['aliases']:
+                        if isinstance(a, str) and pattern.search(a):
+                            matched_alias = True
+                            break
+                    if not matched_alias:
+                        for u in e.get('url_terms', ()):
+                            if isinstance(u, str) and pattern.search(u):
+                                matched_alias = True
+                                break
+                    if not matched_alias:
+                        continue
+                    rank = 1
+                else:
+                    continue
+                uuid_str = e['uuid'] if isinstance(e['uuid'], str) else ''
+                key = (rank, len_name, name_str, uuid_str)
+                if len(top) < limit:
+                    top.append((key, e, ['word_boundary']))
+                    if len(top) == limit:
+                        top.sort(key=lambda item: item[0])
+                        worst_rank, worst_len = top[-1][0][0], top[-1][0][1]
+                elif key < top[-1][0]:
+                    top[-1] = (key, e, ['word_boundary'])
+                    top.sort(key=lambda item: item[0])
+                    worst_rank, worst_len = top[-1][0][0], top[-1][0][1]
+        else:
+            allow_folded_contains = len(req_folded) >= 5
+            for idx, blob in enumerate(folded_blobs):
+                if req_folded not in blob:
+                    continue
+                e = entities[idx]
+                en = e['name']
+                name_str = en if isinstance(en, str) else ''
+                len_name = len(name_str)
+                if worst_rank == 0 and len_name > worst_len:
+                    continue
+                _, low_name, low_aliases, folded_name, folded_aliases = search_rows[idx]
+                if low_name.startswith(req_low):
+                    rank, basis = 0, ['substring']
+                elif (not same_req or folded_name is not low_name) and folded_name.startswith(req_folded):
+                    rank, basis = 0, ['folded_substring']
+                elif worst_rank == 0 or (worst_rank == 1 and len_name > worst_len):
+                    continue
+                else:
+                    alias_exact_prefix = False
+                    if low_aliases:
+                        for a in low_aliases:
+                            if a.startswith(req_low):
+                                alias_exact_prefix = True
+                                break
+                    if alias_exact_prefix:
+                        rank, basis = 1, ['substring']
+                    else:
+                        alias_folded_prefix = False
+                        if folded_aliases:
+                            for fa in folded_aliases:
+                                if fa.startswith(req_folded):
+                                    alias_folded_prefix = True
+                                    break
+                        if alias_folded_prefix:
+                            rank, basis = 1, ['folded_substring']
+                        else:
+                            exact_in = req_low in low_name
+                            if not exact_in and low_aliases:
+                                for a in low_aliases:
+                                    if req_low in a:
+                                        exact_in = True
+                                        break
+                            if exact_in:
+                                if pattern is None:
+                                    pattern = _mention_pattern(req_stripped)
+                                if _matches_word_boundary(e, pattern):
+                                    rank, basis = 1, ['word_boundary']
+                                elif worst_rank >= 2 and not (worst_rank == 2 and len_name > worst_len):
+                                    rank, basis = 2, ['substring']
+                                else:
+                                    continue
+                            elif allow_folded_contains and worst_rank >= 2 and not (worst_rank == 2 and len_name > worst_len):
+                                folded_in = (not same_req or folded_name is not low_name) and (req_folded in folded_name)
+                                if not folded_in and folded_aliases:
+                                    for fa in folded_aliases:
+                                        if req_folded in fa:
+                                            folded_in = True
+                                            break
+                                if folded_in:
+                                    rank, basis = 2, ['folded_substring']
+                                else:
+                                    continue
+                            else:
+                                continue
+                uuid_str = e['uuid'] if isinstance(e['uuid'], str) else ''
+                key = (rank, len_name, name_str, uuid_str)
+                if len(top) < limit:
+                    top.append((key, e, basis))
+                    if len(top) == limit:
+                        top.sort(key=lambda item: item[0])
+                        worst_rank, worst_len = top[-1][0][0], top[-1][0][1]
+                elif key < top[-1][0]:
+                    top[-1] = (key, e, basis)
+                    top.sort(key=lambda item: item[0])
+                    worst_rank, worst_len = top[-1][0][0], top[-1][0][1]
+
+        if len(top) < limit:
+            top.sort(key=lambda item: item[0])
+        return [
+            dict(
+                uuid=e['uuid'],
+                name=e['name'],
+                labels=list(e['labels']),
+                types=sorted(x for x in e['labels'] if x != 'Entity'),
+                aliases=list(e['aliases']),
+                match_basis=basis,
+            )
+            for _, e, basis in top
+        ]
 
     def resolve_nodes(self, requested: list[str]) -> list[dict]:
         results = []
@@ -434,9 +789,36 @@ class EntityCatalog:
                     types=sorted(x for x in e['labels'] if x != 'Entity'),
                     match_basis=(['name'] if name_match else []) + (['alias'] if matched_aliases else []),
                 ))
+            if not matches:
+                req_folded = _fold_lookup_key(name)
+                if _is_valid_folded_key(req_folded):
+                    for idx in self.by_folded.get(req_folded, ()):
+                        e = self.entities[idx]
+                        en = e['name']
+                        aliases = e['aliases']
+                        url_terms = e.get('url_terms', ())
+                        folded_name_match = isinstance(en, str) and _fold_lookup_key(en) == req_folded
+                        matched_folded_aliases = list(dict.fromkeys([
+                            *(a for a in aliases if isinstance(a, str) and _fold_lookup_key(a) == req_folded),
+                            *(u for u in url_terms if isinstance(u, str) and _fold_lookup_key(u) == req_folded),
+                        ]))
+                        if not folded_name_match and not matched_folded_aliases:
+                            continue
+                        matches.append(dict(
+                            uuid=e['uuid'],
+                            name=en,
+                            labels=list(e['labels']),
+                            aliases=list(aliases),
+                            matched_aliases=matched_folded_aliases,
+                            attributes=dict(e['attributes']),
+                            types=sorted(x for x in e['labels'] if x != 'Entity'),
+                            match_basis=(['folded_name'] if folded_name_match else []) + (['folded_alias'] if matched_folded_aliases else []),
+                        ))
             matches.sort(key=lambda m: (m['name'] or '', m['uuid'] or ''))
+            near_matches = [] if matches else self._near_matches(name)
             results.append(dict(requested=name, matches=matches, match_count=len(matches),
-                                ambiguous=len(matches) > 1, truncated=False))
+                                ambiguous=len(matches) > 1, truncated=False,
+                                near_matches=near_matches))
         return results
 
     def resolve_mentions(self, requested: list[str]) -> list[dict]:
@@ -480,7 +862,7 @@ class EntityCatalog:
     def search_substring(self, q: str, limit: int = 51) -> list[dict]:
         ql = q.lower()
         hits = []
-        for idx, low_name, low_aliases in self._search_rows:
+        for idx, low_name, low_aliases, _folded_name, _folded_aliases in self._search_rows:
             if ql == low_name:
                 rank = 0
             elif ql in low_aliases:
@@ -736,7 +1118,7 @@ async def resolve_nodes(driver, group, names):
     requested = _batch(names, 'names')
     if supports_catalog(driver):
         catalog = await catalog_for_group(driver, group)
-        results = catalog.resolve_nodes(requested)
+        results = await asyncio.to_thread(catalog.resolve_nodes, requested)
     else:
         rows, _, _ = await driver.execute_query(
             owner.schema_text('UNWIND $names AS requested MATCH (n:Entity {group_id: $group}) '
@@ -748,22 +1130,172 @@ async def resolve_nodes(driver, group, names):
             'toLower(n.name) = toLower(requested) AS name_match, '
             '[a IN coalesce(n.wary_aliases, []) WHERE toLower(a) = toLower(requested)] AS matched_aliases '
             'ORDER BY requested, name, uuid'), group=group, names=requested, routing_='r')
+        exact_by_req: dict[str, list[dict]] = {name: [] for name in requested}
+        for row in rows:
+            req = row['requested']
+            if req not in exact_by_req:
+                continue
+            candidate = {k: row[k] for k in ('uuid', 'name', 'labels', 'aliases', 'matched_aliases')}
+            candidate['attributes'] = _attributes(row)
+            candidate['types'] = sorted(x for x in row['labels'] if x != 'Entity')
+            candidate['match_basis'] = (['name'] if row['name_match'] else []) + (['alias'] if row['matched_aliases'] else [])
+            exact_by_req[req].append(candidate)
+
+        fold_name_cypher = _cypher_fold_expr('n.name')
+        fold_alias_cypher = _cypher_fold_expr('a')
+        miss_meta: dict[str, tuple[str, str, str]] = {}
+        folded_keys_list: list[str] = []
+        seen_fk: set[str] = set()
+        for name in requested:
+            if exact_by_req[name]:
+                continue
+            req_stripped = name.strip()
+            req_low = req_stripped.lower()
+            req_folded = _fold_lookup_key(req_stripped)
+            miss_meta[name] = (req_stripped, req_low, req_folded)
+            if _is_valid_folded_key(req_folded) and req_folded not in seen_fk:
+                seen_fk.add(req_folded)
+                folded_keys_list.append(req_folded)
+
+        folded_by_key: dict[str, list[dict]] = {}
+        if folded_keys_list:
+            folded_rows, _, _ = await driver.execute_query(
+                owner.schema_text(
+                    'UNWIND $folded_keys AS folded '
+                    'MATCH (n:Entity {group_id: $group}) '
+                    f'WHERE ({fold_name_cypher} = folded OR '
+                    f'any(a IN coalesce(n.wary_aliases, []) WHERE {fold_alias_cypher} = folded)) AND '
+                ) + published_node('n') + owner.schema_text(
+                    ' RETURN folded, n.uuid AS uuid, n.name AS name, labels(n) AS labels, '
+                    'coalesce(n.wary_aliases, []) AS aliases, '
+                ) + PROPERTY_COLUMNS + owner.schema_text(
+                    f', {fold_name_cypher} = folded AS folded_name_match, '
+                    f'[a IN coalesce(n.wary_aliases, []) WHERE {fold_alias_cypher} = folded] AS matched_aliases '
+                    'ORDER BY folded, name, uuid'
+                ),
+                group=group, folded_keys=folded_keys_list, routing_='r',
+            )
+            for row in folded_rows:
+                fk = row.get('folded')
+                if not isinstance(fk, str):
+                    continue
+                matched_aliases = list(dict.fromkeys(row.get('matched_aliases') or []))
+                folded_name_match = bool(row.get('folded_name_match'))
+                if not folded_name_match and not matched_aliases:
+                    continue
+                labels = list(row.get('labels') or [])
+                folded_by_key.setdefault(fk, []).append(dict(
+                    uuid=row['uuid'],
+                    name=row['name'],
+                    labels=labels,
+                    aliases=list(row.get('aliases') or []),
+                    matched_aliases=matched_aliases,
+                    attributes=_attributes(row),
+                    types=sorted(x for x in labels if x != 'Entity'),
+                    match_basis=(['folded_name'] if folded_name_match else []) + (['folded_alias'] if matched_aliases else []),
+                ))
+            for bucket in folded_by_key.values():
+                bucket.sort(key=lambda m: (m['name'] or '', m['uuid'] or ''))
+
+        near_cache: dict[tuple[str, str], list[dict]] = {}
         results = []
         for name in requested:
-            matches = []
-            for row in rows:
-                if row['requested'] != name:
-                    continue
-                candidate = {k: row[k] for k in ('uuid', 'name', 'labels', 'aliases', 'matched_aliases')}
-                candidate['attributes'] = _attributes(row)
-                candidate['types'] = sorted(x for x in row['labels'] if x != 'Entity')
-                candidate['match_basis'] = (['name'] if row['name_match'] else []) + (['alias'] if row['matched_aliases'] else [])
-                matches.append(candidate)
+            matches = exact_by_req[name]
+            near_matches: list[dict] = []
+            if not matches:
+                req_stripped, req_low, req_folded = miss_meta[name]
+                if _is_valid_folded_key(req_folded):
+                    folded_hits = folded_by_key.get(req_folded)
+                    if folded_hits:
+                        matches = [
+                            dict(
+                                m,
+                                labels=list(m['labels']),
+                                aliases=list(m['aliases']),
+                                matched_aliases=list(m['matched_aliases']),
+                                attributes=dict(m['attributes']),
+                                types=list(m['types']),
+                                match_basis=list(m['match_basis']),
+                            )
+                            for m in folded_hits
+                        ]
+                    else:
+                        cache_key = (req_low, req_folded)
+                        if cache_key not in near_cache:
+                            if len(req_folded) == 3:
+                                near_rows, _, _ = await driver.execute_query(
+                                    owner.schema_text(
+                                        'MATCH (n:Entity {group_id: $group}) '
+                                        'WHERE (toLower(n.name) CONTAINS $req_low '
+                                        'OR any(a IN coalesce(n.wary_aliases, []) WHERE toLower(a) CONTAINS $req_low)) '
+                                        'AND '
+                                    ) + published_node('n') + owner.schema_text(
+                                        ' WITH n, '
+                                        'CASE WHEN toLower(n.name) CONTAINS $req_low THEN 0 ELSE 1 END AS pre_rank '
+                                        'ORDER BY pre_rank ASC, size(coalesce(n.name, "")) ASC, n.name ASC, n.uuid ASC '
+                                        'LIMIT $pool '
+                                        'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, '
+                                        'coalesce(n.wary_aliases, []) AS aliases'
+                                    ),
+                                    group=group,
+                                    req_low=req_low,
+                                    pool=NEAR_MATCH_CYPHER_POOL,
+                                    routing_='r',
+                                )
+                            else:
+                                near_rows, _, _ = await driver.execute_query(
+                                    owner.schema_text(
+                                        'MATCH (n:Entity {group_id: $group}) '
+                                        'WHERE (toLower(n.name) CONTAINS $req_low '
+                                        'OR any(a IN coalesce(n.wary_aliases, []) WHERE toLower(a) CONTAINS $req_low) '
+                                        f'OR {fold_name_cypher} STARTS WITH $folded '
+                                        f'OR any(a IN coalesce(n.wary_aliases, []) WHERE {fold_alias_cypher} STARTS WITH $folded) '
+                                        'OR ($allow_folded_contains AND ('
+                                        f'{fold_name_cypher} CONTAINS $folded '
+                                        f'OR any(a IN coalesce(n.wary_aliases, []) WHERE {fold_alias_cypher} CONTAINS $folded)))) '
+                                        'AND '
+                                    ) + published_node('n') + owner.schema_text(
+                                        ' WITH n, '
+                                        'CASE '
+                                        'WHEN toLower(n.name) STARTS WITH $req_low THEN 0 '
+                                        f'WHEN {fold_name_cypher} STARTS WITH $folded THEN 0 '
+                                        'WHEN any(a IN coalesce(n.wary_aliases, []) WHERE toLower(a) STARTS WITH $req_low) THEN 1 '
+                                        f'WHEN any(a IN coalesce(n.wary_aliases, []) WHERE {fold_alias_cypher} STARTS WITH $folded) THEN 1 '
+                                        'WHEN toLower(n.name) CONTAINS $req_low OR any(a IN coalesce(n.wary_aliases, []) WHERE toLower(a) CONTAINS $req_low) THEN 2 '
+                                        'ELSE 3 END AS rank '
+                                        'ORDER BY rank ASC, size(coalesce(n.name, "")) ASC, n.name ASC, n.uuid ASC '
+                                        'LIMIT $pool '
+                                        'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, '
+                                        'coalesce(n.wary_aliases, []) AS aliases'
+                                    ),
+                                    group=group,
+                                    req_low=req_low,
+                                    folded=req_folded,
+                                    allow_folded_contains=len(req_folded) >= 5,
+                                    pool=NEAR_MATCH_CYPHER_POOL,
+                                    routing_='r',
+                                )
+                            near_cache[cache_key] = _rank_near_match_rows(
+                                near_rows, req_stripped, req_low, req_folded, limit=NEAR_MATCH_LIMIT,
+                            )
+                        near_matches = [
+                            dict(
+                                n,
+                                labels=list(n['labels']),
+                                types=list(n['types']),
+                                aliases=list(n['aliases']),
+                                match_basis=list(n['match_basis']),
+                            )
+                            for n in near_cache[cache_key]
+                        ]
             results.append(dict(requested=name, matches=matches, match_count=len(matches),
-                                ambiguous=len(matches) > 1, truncated=False))
+                                ambiguous=len(matches) > 1, truncated=False,
+                                near_matches=near_matches))
     return dict(group=group, results=results, requested_count=len(names), unique_request_count=len(requested),
-                batch_limit=MAX_BATCH, scope='case-insensitive whole stored name or alias equality',
-                limitations=['Matching is not session referent binding; no candidate is automatically selected.'])
+                batch_limit=MAX_BATCH,
+                scope='case-insensitive whole stored name/alias equality with space/hyphen/underscore fallback and bounded near_matches on miss',
+                limitations=['Matching is not session referent binding; no candidate is automatically selected.',
+                             'near_matches are bounded lexical suggestions on miss, not resolved matches.'])
 
 
 async def resolve_mentions(driver, group, texts):
@@ -886,20 +1418,31 @@ async def get_node_links(driver, group, node_uuids, *, before=None, include_inco
                 type='PART_OF', edge_uuid=row['edge_uuid'],
                 to_node=dict(uuid=row['to_uuid'], name=row['to_name'], labels=row['to_labels']),
                 contract=owner.contract('project'), navigation_direction='incoming'))
-    structural, _, _ = await driver.execute_query(
-        owner.schema_text('MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->'
-        '(b:Entity {group_id: $group}) '
-        'WHERE (a.uuid IN $uuids OR b.uuid IN $uuids) AND NOT a:Person AND NOT b:Person AND e.group_id = $group AND e.name = $kind '
-        'AND e.wary_contract = $contract '
+    _struct_cols = owner.schema_text(
         'RETURN a.uuid AS from_uuid, a.name AS from_name, labels(a) AS from_labels, e.uuid AS edge_uuid, '
         'b.uuid AS to_uuid, b.name AS to_name, labels(b) AS to_labels, e.fact AS fact, '
         'e.wary_review AS review, e.wary_reviewer AS reviewer, e.wary_operation_id AS operation_id, '
         'e.wary_operation_digest AS operation_digest, '
         'e.wary_committed AS committed, e.wary_current AS current, e.wary_source_time_known AS source_time_known, '
         'e.invalid_at AS invalid_at, '
-        'e.wary_uncertainty AS uncertainty, e.wary_evidence AS evidence '
-        'ORDER BY from_uuid, to_uuid, edge_uuid'), group=group, uuids=requested,
+        'e.wary_uncertainty AS uncertainty, e.wary_evidence AS evidence'
+    )
+    _struct_filter = owner.schema_text(
+        'AND NOT a:Person AND NOT b:Person AND e.group_id = $group AND e.name = $kind '
+        'AND e.wary_contract = $contract '
+    )
+    structural, _, _ = await driver.execute_query(
+        'MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity {group_id: $group}) '
+        'WHERE a.uuid IN $uuids ' + _struct_filter + _struct_cols + ' '
+        'UNION '
+        'MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity {group_id: $group}) '
+        'WHERE b.uuid IN $uuids ' + _struct_filter + _struct_cols,
+        group=group, uuids=requested,
         kind='PART_OF', contract=owner.contract('concept-correspondence-1'), routing_='r')
+    structural = sorted(
+        structural,
+        key=lambda r: (str(r.get('from_uuid') or ''), str(r.get('to_uuid') or ''), str(r.get('edge_uuid') or '')),
+    )
     anomalies, excluded = [], []
     for row in structural:
         if row.get('committed') is False or row.get('current') is False:
@@ -964,9 +1507,15 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
                           history=False, before=None, group_assertions=False, after=None,
                           include_outgoing=False):
     from wary.graph import records
-    from wary.recall import canonical_search
+    from wary.recall import canonical_search, supersession
     from graphiti_core.edges import get_entity_edge_from_record
     from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
+
+    def _edge_return_no_embedding(provider) -> str:
+        return get_entity_edge_return_query(provider).replace(
+            'properties(e) AS attributes',
+            'e{.*, fact_embedding: null} AS attributes',
+        )
 
     requested = _batch(node_uuids, 'node UUIDs')
     try:
@@ -1009,16 +1558,50 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
             results.append(dict(result, eligible_leaf_count=None, returned_unit_count=0, truncated=False,
                                 **({'assertions': []} if group_assertions else {'claims': []})))
             continue
+        claim_kinds = [kind for kind in selected if kind != 'PART_OF']
         rows, _, _ = await driver.execute_query(
             'MATCH (:Entity)-[e:RELATES_TO]->(subject:Entity {group_id: $group, uuid: $subject_uuid}) WHERE ' +
             canonical_search.eligibility(history=history) +
             ' AND e.name IN $kinds RETURN ' +
-            get_entity_edge_return_query(driver.provider) +
+            _edge_return_no_embedding(driver.provider) +
             ' ORDER BY CASE WHEN e.valid_at IS NULL THEN 1 ELSE 0 END ASC, e.valid_at DESC, e.uuid ASC',
             group=group, contracts=list(records.SERVED), kind=None,
-            kinds=[kind for kind in selected if kind != 'PART_OF'], history=history,
+            kinds=claim_kinds, history=history,
             before=before, subject_uuid=uid, routing_='r')
         leaves = [records.claim(get_entity_edge_from_record(row, driver.provider)) for row in rows]
+        if not history:
+            leaves = [leaf for leaf in leaves if not supersession.is_actively_superseded(leaf.get('relations'), before=before)]
+            if not group_assertions and claim_kinds:
+                replaced_rows, _, _ = await driver.execute_query(
+                    'MATCH (:Entity)-[e:RELATES_TO]->(subject:Entity {group_id: $group, uuid: $subject_uuid}) WHERE '
+                    + canonical_search.superseded_probe_eligibility()
+                    + owner.schema_text(' RETURN e.wary_logical_id AS logical, e.wary_relations AS relations'),
+                    group=group, contracts=list(records.SERVED), before=before, subject_uuid=uid, routing_='r',
+                )
+                if replaced_rows:
+                    seeds = [(_row_field(row, 'logical'), _row_field(row, 'relations')) for row in replaced_rows]
+                    existing_logicals = {leaf.get('logical') for leaf in leaves if leaf.get('logical')}
+                    existing_uuids = {leaf.get('uuid') for leaf in leaves if leaf.get('uuid')}
+                    followed_edges, _ = await canonical_search.resolve_replacement_chain(
+                        driver,
+                        group,
+                        seeds,
+                        contracts=records.SERVED,
+                        kinds=claim_kinds,
+                        before=before,
+                        existing_logicals=existing_logicals,
+                        existing_uuids=existing_uuids,
+                    )
+                    if followed_edges:
+                        for edge in followed_edges:
+                            leaf = records.claim(edge)
+                            leaf['superseded_match'] = True
+                            leaves.append(leaf)
+                        leaves.sort(key=lambda item: (
+                            (dt := supersession.parse_instant(item.get('valid_at'))) is None,
+                            -dt.timestamp() if dt is not None else 0.0,
+                            str(item.get('uuid') or ''),
+                        ))
         if not leaves and 'PART_OF' in selected and 'Project' in found[uid]['labels']:
             # An incoming project placement names the member and cites that member's
             # record. Retrieve its native evidence; the placement summary is not a quote.
@@ -1032,7 +1615,7 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
                 'AND w.group_id = $group AND w.wary_committed = true AND w.wary_current = true AND w.invalid_at IS NULL '
                 'AND ($before IS NULL OR w.valid_at < datetime($before)) '
                 'WITH e, member, collect(w) AS witnesses WHERE size(witnesses) = 1 '
-                'WITH e, member, witnesses[0] AS w RETURN ') + get_entity_edge_return_query(driver.provider) +
+                'WITH e, member, witnesses[0] AS w RETURN ') + _edge_return_no_embedding(driver.provider) +
                 owner.schema_text(', member.uuid AS member_uuid, w.uuid AS witness_uuid, w.wary_evidence AS witness_evidence, '
                 'coalesce(w.wary_source_ref, w.wary_world_source) AS witness_source '
                 'ORDER BY e.valid_at DESC, e.uuid ASC'),
@@ -1049,13 +1632,15 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
                 'MATCH (subject:Entity {group_id: $group, uuid: $subject_uuid})-[e:RELATES_TO]->(:Entity) WHERE ' +
                 canonical_search.eligibility(history=history) +
                 ' AND e.name IN $kinds RETURN ' +
-                get_entity_edge_return_query(driver.provider) +
+                _edge_return_no_embedding(driver.provider) +
                 ' ORDER BY CASE WHEN e.valid_at IS NULL THEN 1 ELSE 0 END ASC, e.valid_at DESC, e.uuid ASC',
                 group=group, contracts=list(records.SERVED), kind=None,
                 kinds=[*selected, 'PART_OF'] if kinds is None else selected, history=history,
                 before=before, subject_uuid=uid, routing_='r')
             for row in out_rows:
                 leaf = records.claim(get_entity_edge_from_record(row, driver.provider))
+                if not history and supersession.is_actively_superseded(leaf.get('relations'), before=before):
+                    continue
                 leaf['direction'] = 'outgoing'
                 leaves.append(leaf)
             if not leaves:

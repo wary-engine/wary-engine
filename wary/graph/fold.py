@@ -102,6 +102,73 @@ def rel_key(r: dict) -> str:
     return r['props'].get('uuid') or f"{r['type']}|{r['start']}|{r['end']}"
 
 
+def _active_structural_bridge_key(
+    row: dict,
+    remap: dict[str, str],
+    *,
+    group: str | None = None,
+) -> tuple[str, str, str, str] | None:
+    """Return `(contract, predicate, remapped_start, remapped_end)` for active structural bridges in `group`, else None."""
+    if row.get('type') != 'RELATES_TO':
+        return None
+    props = row.get('props') or {}
+    target_group = GROUP if group is None else group
+    if props.get('group_id') != target_group:
+        return None
+    bridge_contract = owner.contract('librarian-bridge')
+    if props.get(owner.prop('contract')) != bridge_contract:
+        return None
+    if props.get('invalid_at') is not None:
+        return None
+    raw_cur = props.get(owner.prop('current'))
+    if (True if raw_cur is None else raw_cur) is not True:
+        return None
+    predicate = props.get('name')
+    if not isinstance(predicate, str) or not predicate:
+        return None
+    start = remap.get(row['start'], row['start'])
+    end = remap.get(row['end'], row['end'])
+    return (bridge_contract, predicate, start, end)
+
+
+def _duplicate_structural_bridge_problems(
+    moved_rels: list[dict],
+    survivor_rels: list[dict],
+    remap: dict[str, str],
+    *,
+    group: str | None = None,
+) -> list[str]:
+    """Detect active structural bridges in `group` that would collide on `(contract, predicate, start, end)` after merge."""
+    target_group = GROUP if group is None else group
+    moved_keys = {rel_key(r) for r in moved_rels}
+    seen: dict[tuple[str, str, str, str], str] = {}
+    problems: list[str] = []
+    # Unchanged survivor relationships first (exclude edges already in moved_rels so shared edges are checked once).
+    for r in sorted(survivor_rels, key=lambda row: (row.get('type', ''), rel_key(row))):
+        rk = rel_key(r)
+        if rk in moved_keys:
+            continue
+        bkey = _active_structural_bridge_key(r, remap, group=target_group)
+        if bkey is not None and bkey not in seen:
+            seen[bkey] = rk
+    for r in sorted(moved_rels, key=lambda row: (row.get('type', ''), rel_key(row))):
+        bkey = _active_structural_bridge_key(r, remap, group=target_group)
+        if bkey is None:
+            continue
+        _, predicate, start, end = bkey
+        if start == end:
+            continue  # Self-loops are already refused by the dedicated self-loop guard.
+        rk = rel_key(r)
+        prior = seen.get(bkey)
+        if prior is not None and prior != rk:
+            problems.append(
+                f"duplicate active structural bridge ({predicate}) on {start} -> {end} after merge: {prior} and {rk}"
+            )
+        else:
+            seen[bkey] = rk
+    return problems
+
+
 def read_touched(s, node_ids: list[str]) -> tuple[list[dict], list[dict]]:
     nodes = [enc(r.data()) for r in s.run('MATCH (n:Entity {group_id: $g}) WHERE n.uuid IN $u ' + NODE, g=GROUP, u=node_ids, temporal=T)]
     rels = [enc(r.data()) for r in s.run('MATCH (a)-[r]->(b) WHERE (a:Entity AND a.uuid IN $u) OR (b:Entity AND b.uuid IN $u) ' + REL,
@@ -219,7 +286,7 @@ def plan_groups(groups, read, source, problems, **extra):
     if twice:
         problems.append(f'nodes retired by two names: {sorted(twice)}')
     nodes, rels = read(retire_all)
-    survivors, _ = read(sorted(g['survivor'] for g in groups if g['survivor_exists']))
+    survivors, survivor_rels = read(sorted(g['survivor'] for g in groups if g['survivor_exists']))
     retired_self = set((extra.get('correspondence') or {}).get('retired_self_part_of_uuids') or ())
     remap = {u: g['survivor'] for g in groups for u in g['retire']}
     for r in rels:
@@ -228,6 +295,7 @@ def plan_groups(groups, read, source, problems, **extra):
                     and r['props'].get('name') == 'PART_OF' and r['props'].get(owner.prop('contract')) == owner.contract('project')):
                 continue
             problems.append(f"{rel_key(r)} ({r['type']}, {r['props'].get('name')}) would join a node to itself: {r['start']} -> {r['end']}")
+    problems.extend(_duplicate_structural_bridge_problems(rels, survivor_rels, remap, group=GROUP))
     plan = dict(kind='named-thing-fold', group=GROUP, observed_at=datetime.now(timezone.utc).isoformat(), source=source, groups=groups,
                 before=dict(nodes={n['uuid']: dig(n) for n in nodes}, relationships={rel_key(r): dig(r) for r in rels},
                             survivors={n['uuid']: dig(n) for n in survivors}),
@@ -837,7 +905,7 @@ def retained_property_updates(plan, survivors, retired_nodes):
                 graph_write.attributes(group['label'], domain)
                 graph_write.attribute_evidence(domain, incoming)
             for key, value in incoming.items():
-                if key in skip or key in {owner.prop('scope'), owner.prop('contract'), owner.prop('url')} or value is None:
+                if key in skip or key in {owner.prop('scope'), owner.prop('contract'), owner.prop('url'), owner.prop('url_variants')} or value is None:
                     continue
                 prior = combined.get(key)
                 if key in (owner.prop('attribute_evidence'), owner.prop('entity_bindings')):
@@ -874,6 +942,99 @@ def retained_property_updates(plan, survivors, retired_nodes):
             if key not in skip and combined[key] != original.get(key):
                 updates.append(dict(uuid=group['survivor'], property=key, before_present=key in original,
                                     before_value=original.get(key), after_value=combined[key]))
+    return updates
+
+
+def _parse_url_variants(raw) -> list[dict]:
+    if raw is None or raw == '':
+        return []
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise ValueError('not a list')
+        out = []
+        for item in parsed:
+            if not isinstance(item, dict) or not isinstance(item.get('url'), str) or not item['url'].strip():
+                raise ValueError('invalid url_variants entry')
+            out.append(item)
+        return out
+    except (TypeError, ValueError) as exc:
+        raise rc.Refused(owner.schema_text('refused: malformed existing wary_url_variants')) from exc
+
+
+def _url_property_updates(group: dict, survivor_node: dict, retired_by_uuid: dict[str, dict]) -> list[dict]:
+    """Preserve canonical wary_url and deduplicated wary_url_variants across merged nodes.
+
+    When the survivor lacks wary_url, promote the first non-empty retired URL in deterministic
+    sorted-UUID order and keep every distinct original URL with its source UUID/name.
+    """
+    url_prop = owner.prop('url')
+    variants_prop = owner.prop('url_variants')
+    props = survivor_node['props']
+    raw_survivor_url = props.get(url_prop)
+    survivor_url = raw_survivor_url if isinstance(raw_survivor_url, str) and raw_survivor_url.strip() else None
+
+    prior_variants_raw = props.get(variants_prop)
+    old_variants = _parse_url_variants(prior_variants_raw)
+
+    combined: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def add_variant(item: dict) -> None:
+        url = item['url']
+        if url not in seen_urls:
+            seen_urls.add(url)
+            combined.append(item)
+
+    for item in old_variants:
+        add_variant(item)
+
+    if survivor_url is not None:
+        add_variant(dict(node_uuid=survivor_node['uuid'], name=props.get('name'), url=survivor_url))
+
+    retired_had_variants = False
+    promoted_url: str | None = None
+    for uid in sorted(group['retire']):
+        node = retired_by_uuid.get(uid)
+        if node is None:
+            continue
+        nprops = node['props']
+        nurl = nprops.get(url_prop)
+        has_nurl = isinstance(nurl, str) and bool(nurl.strip())
+        if has_nurl and survivor_url is None and promoted_url is None:
+            promoted_url = nurl
+        retired_variants = _parse_url_variants(nprops.get(variants_prop))
+        if retired_variants:
+            retired_had_variants = True
+            for item in retired_variants:
+                if survivor_url is None and promoted_url is None:
+                    promoted_url = item['url']
+                add_variant(item)
+        if has_nurl:
+            add_variant(dict(node_uuid=uid, name=nprops.get('name'), url=nurl))
+
+    updates: list[dict] = []
+    url_promoted = survivor_url is None and promoted_url is not None
+    if url_promoted:
+        updates.append(dict(
+            uuid=group['survivor'],
+            property=url_prop,
+            before_present=url_prop in props and raw_survivor_url is not None,
+            before_value=raw_survivor_url,
+            after_value=promoted_url,
+        ))
+
+    should_write_variants = bool(combined) and (
+        len(combined) > 1 or url_promoted or retired_had_variants or bool(old_variants)
+    )
+    if should_write_variants and combined != old_variants:
+        updates.append(dict(
+            uuid=group['survivor'],
+            property=variants_prop,
+            before_present=variants_prop in props and prior_variants_raw is not None,
+            before_value=prior_variants_raw,
+            after_value=json.dumps(combined, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+        ))
     return updates
 
 
@@ -933,29 +1094,7 @@ def concept_property_updates(plan, survivors, retired_nodes=()):
         if props.get(owner.prop('scope')) != 'shared':
             updates.append(dict(uuid=group['survivor'], property=owner.prop('scope'), before_present=True,
                                 before_value=props.get(owner.prop('scope')), after_value='shared'))
-        # Product URLs can encode distinct variants. Keep the selected survivor's
-        # canonical wary_url and expose every original URL with its source UUID/name.
-        variants = []
-        for node in [*survivors, *retired_nodes]:
-            if node['uuid'] not in {group['survivor'], *group['retire']}:
-                continue
-            url = node['props'].get(owner.prop('url'))
-            if isinstance(url, str) and url.strip():
-                item = dict(node_uuid=node['uuid'], name=node['props'].get('name'), url=url)
-                if item not in variants:
-                    variants.append(item)
-        if len({item['url'] for item in variants}) > 1:
-            prior = props.get(owner.prop('url_variants'))
-            try:
-                old_variants = json.loads(prior) if prior else []
-                if not isinstance(old_variants, list):
-                    raise ValueError('not a list')
-            except (TypeError, ValueError) as exc:
-                raise rc.Refused(owner.schema_text('refused: malformed existing wary_url_variants')) from exc
-            combined = old_variants + [item for item in variants if item not in old_variants]
-            updates.append(dict(uuid=group['survivor'], property=owner.prop('url_variants'), before_present=prior is not None,
-                                before_value=prior, after_value=json.dumps(combined, ensure_ascii=False,
-                                    sort_keys=True, separators=(',', ':'))))
+        updates.extend(_url_property_updates(group, nodes[group['survivor']], retired))
     return updates + retained_property_updates(plan, survivors, retired_nodes)
 
 
@@ -1039,6 +1178,9 @@ def prepare_changes(plan, nodes, old, survivors_before, survivor_rels):
         if 'source_uuid' in props:
             props['source_uuid'], props['target_uuid'] = start, end
         new.append(dict(r, start=start, end=end, props=props))
+    bridge_conflicts = _duplicate_structural_bridge_problems(old, survivor_rels, remap, group=plan.get('group', GROUP))
+    if bridge_conflicts:
+        raise rc.Refused('refused: ' + '; '.join(bridge_conflicts))
     new.extend(plan.get('new_structural_relationships', []))
     # Duplicate identities must refuse before the transaction or receipt.
     fingerprints(new_nodes, new)

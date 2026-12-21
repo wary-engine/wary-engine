@@ -22,6 +22,7 @@ from wary.extract import api_billing
 from wary.extract import model_receipts
 from wary.intake import owner
 from wary.recall import selection_representation
+from wary.recall import supersession
 from wary.recall.hook_queries import PROJECT_SCOPE, TASK_CONTEXT, TASK_QUERIES, _content_tokens, _override
 from wary.recall.hook_render import EVIDENCE_GROUPS, assertion_leaves, judge_line, typed_edge_facet
 from wary.recall.hook_retrieve import GENERIC_PROJECT_WORDS as _GENERIC_PROJECT_WORDS, RANKED_SUBJECT_SEARCH
@@ -676,7 +677,8 @@ def _dispatch_judge(prompt, conversation, candidates, timeout, route, qualificat
                     attempt['gpu_batch_wait_budget'] = wait
                 lease_ctx = gpu.inference_owner(attempt['url'], HOOK_JUDGE, wait=wait, priority=True, resource=eff_lane, pool=eff_pool, model=model)
             reservation = api_billing._zero_cost_reservation(dict(model=model, input=body['messages']), refusal=BudgetRefusal) if route else nullcontext()
-            fg_pool = adm['pool'] if adm['pool'] != 'default' else None
+            adm_pool = adm.get('pool', 'default') if isinstance(adm, dict) else 'default'
+            fg_pool = adm_pool if adm_pool != 'default' else None
             with gpu.foreground_intent(HOOK_JUDGE, pool=fg_pool, ttl_seconds=max(30.0, float(timeout) + 15.0)), lease_ctx, reservation:
                 left = timeout - (time.perf_counter() - start)
                 if left < 0.5:
@@ -808,7 +810,8 @@ def same_uncompacted_session(c: dict, session_id: str | None, compacted_since: s
 
 def ambient_pool(found, subject_found, shown, session_id, compacted_since, limit, offered, *,
                  visible_since: str = '', recall_requested: bool = False,
-                 context_tokens: frozenset[str] = frozenset()):
+                 context_tokens: frozenset[str] = frozenset(),
+                 before: str | None = None, history: bool = False):
     """Apply ambient eligibility once across routes, before allocating slots. Keep per-query scores for fallback."""
     ranked_subject_search = _override('RANKED_SUBJECT_SEARCH', RANKED_SUBJECT_SEARCH)
     broad_floor = _override('JUDGE_BROAD_FLOOR', JUDGE_BROAD_FLOOR)
@@ -839,6 +842,8 @@ def ambient_pool(found, subject_found, shown, session_id, compacted_since, limit
             if same_uncompacted_session(leaf, session_id, compacted_since,
                                         visible_since=visible_since, recall_requested=recall_requested):
                 omit(leaf, 'current uncompacted session')
+            elif not history and supersession.is_actively_superseded(leaf.get('relations'), before=before):
+                omit(leaf, 'superseded or suspended record')
             elif leaf.get('contract') != owner.contract('observation') and (
                     kind in AMBIENT_EXCLUDED_KINDS or (kind in LITERAL_ONLY_KINDS and not literal)):
                 omit(leaf, 'non-governing kind')
@@ -963,18 +968,50 @@ def ambient_pool(found, subject_found, shown, session_id, compacted_since, limit
         for dup in ordered[1:]:
             duplicates.add(dup['record'])
             omit(dup, 'duplicate statement', representative=rep['record'])
+    def _is_literal_only(c: dict) -> bool:
+        leaves = assertion_leaves(c)
+        return bool(leaves) and all(
+            leaf.get('kind') in LITERAL_ONLY_KINDS
+            and leaf.get('contract') != owner.contract('observation')
+            for leaf in leaves
+        )
+
     broad = [c for c in broad if c['record'] not in duplicates]
-    subject_only = sorted((c for r,c in subject.items() if r not in duplicates),
-                          key=lambda c: (0 if c.get('kind') in DIRECT_KINDS else 1 if c.get('kind') in CONTEXT_KINDS else 2,
-                                         score_key(c)))
+    subject_only = sorted(
+        (c for r, c in subject.items() if r not in duplicates),
+        key=lambda c: (
+            0 if c.get('kind') in DIRECT_KINDS
+            else 1 if c.get('kind') in CONTEXT_KINDS
+            else 3 if _is_literal_only(c)
+            else 2,
+            score_key(c),
+        ),
+    )
+    broad_primary = [c for c in broad if not _is_literal_only(c)]
+    broad_literal = [c for c in broad if _is_literal_only(c)]
+    subject_primary = [c for c in subject_only if not _is_literal_only(c)]
+    subject_literal = [c for c in subject_only if _is_literal_only(c)]
     if len(offered) > limit:
         prioritized = sorted(offered, key=lambda c: 'source_window' not in c)
         for extra in prioritized[limit:]:
             omit(extra, 'candidate limit')
         offered = prioritized[:limit]
     def allocate(slots):
-        literal = subject_only[:min(SUBJECT_POOL_CAP, slots)]
-        return broad[:slots - len(literal)] + literal
+        if slots <= 0:
+            return []
+        subject_budget = min(SUBJECT_POOL_CAP, slots)
+        reserved_subject = subject_primary[:subject_budget]
+        chosen_broad = broad_primary[:slots - len(reserved_subject)]
+        remaining = slots - len(chosen_broad) - len(reserved_subject)
+        extra_broad_literal = broad_literal[:remaining] if remaining > 0 else []
+        remaining -= len(extra_broad_literal)
+        extra_subject_budget = subject_budget - len(reserved_subject)
+        extra_subject_literal = (
+            subject_literal[:min(extra_subject_budget, remaining)]
+            if remaining > 0 and extra_subject_budget > 0
+            else []
+        )
+        return chosen_broad + reserved_subject + extra_broad_literal + extra_subject_literal
 
     selected = allocate(limit - len(offered))
     ids = {c['record'] for c in selected}

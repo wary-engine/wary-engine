@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 
@@ -29,7 +30,27 @@ STATE_NAMES = ('projection', 'registry', 'ingestion')
 
 
 def redirected(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(path, 'is_junction', lambda: False)())
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, 'is_junction', None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            pass
+    if os.name == 'nt':
+        try:
+            st = os.lstat(path)
+            tag = getattr(st, 'st_reparse_tag', 0)
+            if tag in (
+                getattr(stat, 'IO_REPARSE_TAG_SYMLINK', 0xA000000C),
+                getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003),
+            ):
+                return True
+        except OSError:
+            return False
+    return False
 
 
 def sha(path: Path) -> str:
@@ -347,6 +368,7 @@ def _admin(home: Path, args: list[str], *, log: Path, neo4j_conf: Path | None = 
         raise ValueError('unsupported shell metacharacter in native admin arguments')
     env = dict(os.environ, NEO4J_HOME=str(home), NEO4J_CONF=str(conf_directory(home, neo4j_conf)))
     result = subprocess.run([str(executable), *args], env=env, capture_output=True, text=True,
+                            encoding='utf-8', errors='replace',
                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(result.stdout + '\n' + result.stderr, encoding='utf-8')

@@ -1693,6 +1693,68 @@ def schedule_config(scope: str) -> dict[str, object]:
     return dict(entry) if isinstance(entry, dict) else {}
 
 
+def _parse_bool_flag(raw: object, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in ('1', 'true', 'yes', 'on'):
+        return True
+    if text in ('0', 'false', 'no', 'off'):
+        return False
+    return default
+
+
+def _parse_string_list(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [part.strip() for part in re.split(r'[,\n;]+', raw) if part.strip()]
+        return tuple(dict.fromkeys(items))
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(part).strip() for part in raw if str(part).strip()]
+        return tuple(dict.fromkeys(items))
+    return ()
+
+
+def links_config(config: dict | None = None) -> dict:
+    """Return the `links` section from configuration (always a dict)."""
+    cfg = load_config() if config is None else config
+    section = cfg.get('links')
+    return dict(section) if isinstance(section, dict) else {}
+
+
+def links_enabled(config: dict | None = None) -> bool:
+    """True when saved-link extraction and passage search are enabled (recommended default: True)."""
+    env_val = env('LINKS_ENABLED')
+    if env_val is not None:
+        return _parse_bool_flag(env_val, True)
+    return _parse_bool_flag(links_config(config).get('enabled'), True)
+
+
+def links_fetch_enabled(config: dict | None = None) -> bool:
+    """True when outbound HTTP fetching of saved URLs is enabled (recommended default: True; False for offline mode)."""
+    env_val = env('LINKS_FETCH')
+    if env_val is not None:
+        return _parse_bool_flag(env_val, True)
+    return _parse_bool_flag(links_config(config).get('fetch'), True)
+
+
+def links_exclude_hosts(config: dict | None = None) -> tuple[str, ...]:
+    """Optional extra hosts (exact or subdomain) excluded from link fetching and reading."""
+    cfg_hosts = _parse_string_list(links_config(config).get('exclude_hosts'))
+    env_hosts = _parse_string_list(env('LINKS_EXCLUDE_HOSTS'))
+    return tuple(dict.fromkeys(h.lower().lstrip('.') for h in (*cfg_hosts, *env_hosts) if h.strip()))
+
+
+def links_exclude_paths(config: dict | None = None) -> tuple[str, ...]:
+    """Optional extra URL path prefixes excluded from link fetching and reading."""
+    cfg_paths = _parse_string_list(links_config(config).get('exclude_paths'))
+    env_paths = _parse_string_list(env('LINKS_EXCLUDE_PATHS'))
+    return tuple(dict.fromkeys(p.lower() for p in (*cfg_paths, *env_paths) if p.strip()))
+
+
 def optional_extensions_dir() -> Path | None:
     """Optional external extension directory configured via `WARY_EXTENSIONS_DIR` or `extensions.dir`."""
     raw = env('EXTENSIONS_DIR')

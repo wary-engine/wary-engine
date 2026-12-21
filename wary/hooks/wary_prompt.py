@@ -87,9 +87,7 @@ TURN_STAMP = re.compile(r'\d{8}T\d{12}Z')
 
 def save_switch(switch: dict) -> None:
     """Replace the switch whole, so a reader never sees half of it."""
-    temp = SWITCH.with_name(SWITCH.name + '.tmp')
-    temp.write_text(json.dumps(switch, indent=1), encoding='utf-8')
-    os.replace(temp, SWITCH)
+    _load_module('process_lock').atomic_write_text(SWITCH, json.dumps(switch, indent=1))
 
 
 def switch_lock():
@@ -755,45 +753,71 @@ def compacted_at(session: str, transcript: str | None) -> str:
     cache = MEMORY / 'turns' / session / 'compacted.cache'
     try:
         size = Path(transcript).stat().st_size if transcript else 0
-        state = json.loads(cache.read_text(encoding='utf-8')) if cache.exists() else {}
-    except (OSError, ValueError):
-        return ''
-    valid_cache = state.get('v') == COMPACTION_CACHE_VERSION and state.get('size', 0) <= size
-    latest, scanned = (state.get('latest', ''), int(state.get('scanned', 0))) if valid_cache else ('', 0)
-    if not transcript or size <= scanned:
-        return latest
-    try:
-        with Path(transcript).open('rb') as stream:
-            start = max(scanned, size - SCAN)
-            stream.seek(start)
-            data = stream.read(size - start)
     except OSError:
-        return latest
-    end = data.rfind(b'\n') + 1  # a last line still being written is read on the next prompt
-    first = data.find(b'\n') + 1 if start > scanned else 0
-    for line in data[first:end].split(b'\n'):
-        if not any(marker in line for marker in COMPACTION):
-            continue
+        return ''
+    state: dict = {}
+    cache_corrupt = False
+    if cache.exists():
         try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        is_compaction = (
-            entry.get('subtype') == 'compact_boundary'
-            or entry.get('type') == 'compacted'
-            or (entry.get('type') == 'CHECKPOINT' and entry.get('source', 'SYSTEM') == 'SYSTEM')
-        )
-        raw_stamp = entry.get('timestamp') or entry.get('created_at')
-        if is_compaction and isinstance(raw_stamp, str) and raw_stamp:  # not a quote of one
+            loaded = json.loads(cache.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                state = loaded
+            else:
+                cache_corrupt = True
+        except (OSError, ValueError):
+            cache_corrupt = True
+    cached_size = state.get('size', 0)
+    cached_scanned = state.get('scanned', 0)
+    cached_latest = state.get('latest', '')
+    valid_cache = (
+        not cache_corrupt
+        and state.get('v') == COMPACTION_CACHE_VERSION
+        and isinstance(cached_size, int) and not isinstance(cached_size, bool)
+        and isinstance(cached_scanned, int) and not isinstance(cached_scanned, bool)
+        and isinstance(cached_latest, str)
+        and 0 <= cached_scanned <= cached_size <= size
+    )
+    latest, scanned = (cached_latest, cached_scanned) if valid_cache else ('', 0)
+    if not transcript or (size <= scanned and not cache_corrupt):
+        return latest
+    start = scanned
+    end = 0
+    if size > scanned:
+        try:
+            with Path(transcript).open('rb') as stream:
+                start = max(scanned, size - SCAN)
+                stream.seek(start)
+                data = stream.read(size - start)
+        except OSError:
+            return latest
+        end = data.rfind(b'\n') + 1  # a last line still being written is read on the next prompt
+        first = data.find(b'\n') + 1 if start > scanned else 0
+        for line in data[first:end].split(b'\n'):
+            if not any(marker in line for marker in COMPACTION):
+                continue
             try:
-                stamp = datetime.fromisoformat(raw_stamp.replace('Z', '+00:00'))
+                entry = json.loads(line)
             except ValueError:
                 continue
-            latest = max(latest, stamp.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
+            if not isinstance(entry, dict):
+                continue
+            is_compaction = (
+                entry.get('subtype') == 'compact_boundary'
+                or entry.get('type') == 'compacted'
+                or (entry.get('type') == 'CHECKPOINT' and entry.get('source', 'SYSTEM') == 'SYSTEM')
+            )
+            raw_stamp = entry.get('timestamp') or entry.get('created_at')
+            if is_compaction and isinstance(raw_stamp, str) and raw_stamp:  # not a quote of one
+                try:
+                    stamp = datetime.fromisoformat(raw_stamp.replace('Z', '+00:00'))
+                except ValueError:
+                    continue
+                latest = max(latest, stamp.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
     try:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(dict(v=COMPACTION_CACHE_VERSION, size=size, scanned=start + end, latest=latest)),
-                         encoding='utf-8')
+        _load_module('process_lock').atomic_write_text(
+            cache,
+            json.dumps(dict(v=COMPACTION_CACHE_VERSION, size=size, scanned=start + end, latest=latest)),
+        )
     except OSError:
         pass  # only the saving is lost
     return latest
@@ -839,20 +863,35 @@ def _recent_entry(stamp: str, record: dict) -> dict:
     return entry
 
 
+def _valid_recent_entry(row: object) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get('at'), str):
+        return False
+    for key in ('kept', 'covered'):
+        if key in row:
+            val = row[key]
+            if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+                return False
+    return True
+
+
 def recent_turns(folder: Path) -> list[dict]:
     cache = folder / 'recent.cache'
     try:
-        return json.loads(cache.read_text(encoding='utf-8'))[-RECENT_TURNS:]
+        loaded = json.loads(cache.read_text(encoding='utf-8'))
+        if isinstance(loaded, list) and all(_valid_recent_entry(row) for row in loaded):
+            return loaded[-RECENT_TURNS:]
     except (OSError, ValueError):
-        records = []
-    # Seed a bounded history from existing receipts the first time an installation uses the index.
+        pass
+    records = []
+    # Seed a bounded history from existing receipts when the index is absent or corrupted.
     logs = (p for p in folder.glob('*.json') if TURN_STAMP.fullmatch(p.stem))
     for log in sorted(heapq.nlargest(RECENT_TURNS, logs)):
         try:
             record = json.loads(log.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
-        records.append(_recent_entry(log.stem, record))
+        if isinstance(record, dict):
+            records.append(_recent_entry(log.stem, record))
     return records
 
 
@@ -900,6 +939,7 @@ _RECEIPT_KEY_ORDER = (
     'at',
     'status',
     'selection',
+    'quiet_pregate',
     'hook_seconds',
     'seconds',
     'diagnostics_full',
@@ -940,7 +980,7 @@ def write_receipt(record: dict, log: Path, days: int) -> None:
     if days and (record.get('diagnostics_full') or record.get('receipt_context')):
         log.with_suffix('.expires').write_text(str(time.time() + days * 86400), encoding='utf-8')
     if not record.get('diagnostics_full'):
-        minimal_keys = ('at', 'status', 'selection', 'hook_seconds', 'armed_remaining', 'diagnostics_full', 'candidates', 'judge_candidates')
+        minimal_keys = ('at', 'status', 'selection', 'quiet_pregate', 'hook_seconds', 'armed_remaining', 'diagnostics_full', 'candidates', 'judge_candidates')
         if record.get('selection') in ('unsupported-configuration', 'preflight-failure') and record.get('error'):
             minimal_keys = (*minimal_keys, 'error')
         judge = record.get('judge') or record.get('judge_attempt') or {}
@@ -961,9 +1001,17 @@ def save_operator_status(record: dict) -> None:
     path = MEMORY / 'operator-status.json'
     status = record.get('status')
     with switch_lock():
-        previous = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+        previous: dict = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    previous = loaded
+            except (OSError, ValueError):
+                previous = {}
         entry = {k: record[k] for k in ('status', 'at', 'hook_seconds', 'selection') if k in record}
-        entry.update(session=record['hook_input']['session_id'], turn=record['hook_input'].get('turn_id'),
+        hook_input = record.get('hook_input') if isinstance(record.get('hook_input'), dict) else {}
+        entry.update(session=hook_input.get('session_id', ''), turn=hook_input.get('turn_id'),
                      records=len(record.get('kept') or []),
                      source_conversations=len((record.get('source_recall') or {}).get('delivered') or []))
         metadata = dict(entry)
@@ -976,13 +1024,14 @@ def save_operator_status(record: dict) -> None:
             entry['last_context_prepared'] = metadata
         elif previous.get('last_context_prepared'):
             entry['last_context_prepared'] = previous['last_context_prepared']
-        temp = path.with_suffix('.tmp')
-        temp.write_text(json.dumps(entry), encoding='utf-8')
-        os.replace(temp, path)
+        _load_module('process_lock').atomic_write_text(path, json.dumps(entry))
 
 
-def hook_main(reporter=None, event: dict | None = None, dedup_token=None, prog: str = 'wary hook') -> None:
+def hook_main(reporter=None, event: dict | None = None, dedup_token=None, prog: str = 'wary hook', *, _emitted: list[bool] | None = None) -> None:
     global SESSION
+    enabled_override = owner.env('HOOK_ENABLED')
+    if enabled_override is not None and enabled_override.strip().lower() in ('0', 'false', 'off', 'no'):
+        return
     if event is None:
         raw = sys.stdin.buffer.read().decode('utf-8')
         event = json.loads(raw)
@@ -1073,18 +1122,23 @@ def hook_main(reporter=None, event: dict | None = None, dedup_token=None, prog: 
         if not any(row['at'] == stamp for row in recent):
             recent.append(_recent_entry(stamp, record))
         cache = out / 'recent.cache'
-        temp = cache.with_suffix('.tmp')
-        temp.write_text(json.dumps(sorted(recent, key=lambda row: row['at'])[-RECENT_TURNS:]), encoding='utf-8')
-        os.replace(temp, cache)
+        _load_module('process_lock').atomic_write_text(
+            cache,
+            json.dumps(sorted(recent, key=lambda row: row['at'])[-RECENT_TURNS:]),
+        )
         marker.touch()
         if reporter is not None:
             reporter(record, log)
+            if _emitted is not None:
+                _emitted[0] = True
         else:
             is_fault = record.get('status') == 'unavailable' or record.get('selection') == 'unsupported-configuration'
             emit(record.get('context') or '', status_line(record), context_notice=is_fault)
+            if _emitted is not None:
+                _emitted[0] = True
     try:
         save_operator_status(record)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, TypeError, AttributeError) as error:
         print(f'Could not record hook status ({type(error).__name__}).', file=sys.stderr)
     brand = 'wary'
     print(f"{brand} memory: {record['status']} in {record['hook_seconds']:.2f}s", file=sys.stderr)
@@ -1100,7 +1154,7 @@ def failure_notice(exc: Exception) -> str:
         with ERROR_LOG.open('a', encoding='utf-8') as log:
             log.write(json.dumps(entry) + '\n')
         save_operator_status(dict(entry, status='unavailable', hook_input={'session_id': SESSION}, selection=name))
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, AttributeError):
         pass
     if isinstance(exc, DisabledHookError) and str(exc).strip():
         return str(exc).strip()
@@ -1137,9 +1191,7 @@ def save_turn_feedback(session: str, stamp: str, label: str) -> None:
         feedback.mkdir(parents=True, exist_ok=True)
         name = f"{now.strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex}-turn"
         path = feedback / f'{name}.json'
-        pending = path.with_suffix('.tmp')
-        pending.write_text(json.dumps(event, indent=1), encoding='utf-8')
-        os.replace(pending, path)
+        _load_module('process_lock').atomic_write_text(path, json.dumps(event, indent=1))
     print(f'Feedback saved for this turn: {label}.')
 
 
@@ -1225,12 +1277,14 @@ def cli(argv: list[str] | None = None, prog: str = 'wary hook') -> int:
             return 0
         control(args, prog=prog)
         return 0
+    emitted = [False]
     try:
-        hook_main(prog=prog)
+        hook_main(prog=prog, _emitted=emitted)
     except Exception as exc:  # noqa: BLE001 - the user's turn must never stall on hook failures
         notice = failure_notice(exc)
         print(notice, file=sys.stderr)
-        emit(notice, notice)
+        if not emitted[0] and not getattr(sys.stdout, 'wrote', False):
+            emit(notice, notice)
     return 0
 
 

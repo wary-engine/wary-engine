@@ -203,6 +203,7 @@ def _zero_alias_query(label: str | None, url_only: bool) -> str:
             'WITH n, count(r) AS in_current, '
             'sum(CASE WHEN r.fact CONTAINS \'http://\' OR r.fact CONTAINS \'https://\' THEN 1 ELSE 0 END) AS url_edges '
             'WHERE in_current >= $min_records '
+            'WITH n, in_current, url_edges '
             'ORDER BY url_edges DESC, in_current DESC, n.name, n.uuid LIMIT $limit '
             'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, n.wary_scope AS scope, '
             'in_current AS mentions, in_current, url_edges'
@@ -490,16 +491,21 @@ async def inspect_graph_anomalies_async(
     return {'group': group, 'kind': kind, 'limit': lim, 'total_flagged': total, 'checks': results}
 
 
+GOVERNING_CONTRADICTION_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT')
+
+
 def list_contradiction_candidates(
     group: str, limit: int = 15, session=None, *, before: str | None = None,
 ) -> dict[str, Any]:
-    """Scout current, same-subject and same-kind claims that warrant source review.
+    """Scout current, same-subject claims (same-kind or cross-kind governing) that warrant source review.
 
-    The candidate filter compares differing fact strings from distinct sources.
-    It does not adjudicate their meaning, compare different subjects, or infer ties.
+    Matches same-kind pairs across all followed kinds as well as cross-kind governing pairs among
+    DECISION, CORRECTION, and REQUIREMENT on the same subject. Compares differing fact strings
+    from distinct sources; does not adjudicate meaning, compare different subjects, or infer ties.
     """
     from datetime import datetime
     from wary.graph import currency
+    from wary.recall import supersession
 
     if not isinstance(group, str) or not group.strip():
         raise ValueError('A graph group is required.')
@@ -510,39 +516,63 @@ def list_contradiction_candidates(
             raise ValueError('before must include a time zone.')
         before = cutoff.isoformat()
     # Bound both the seed scan and expansions per seed before globally ranking.
+    # In historical `before` mode, fetch headroom so Python temporal `suspended_by` filtering does not underfill `limit`.
     scan_limit = min(lim * 12, 500)
     mates_per_seed = 3
-    statement = owner.schema_text('''
-        MATCH (:Entity {group_id:$g})-[later:RELATES_TO {group_id:$g}]->(subject:Entity {group_id:$g})
+    fetch_limit = min(max(lim * 4, lim + 20), 200) if before is not None else lim
+    later_not_suspended = supersession.suspended_by_exclusion_cypher('later')
+    earlier_not_suspended = supersession.suspended_by_exclusion_cypher('earlier')
+    statement = owner.schema_text(f'''
+        MATCH (:Entity {{group_id:$g}})-[later:RELATES_TO {{group_id:$g}}]->(subject:Entity {{group_id:$g}})
         WHERE later.wary_committed = true AND later.wary_current = true
           AND later.wary_contract IN $contracts AND later.name IN $kinds
           AND later.invalid_at IS NULL AND later.valid_at IS NOT NULL
           AND ($before IS NULL OR later.valid_at < datetime($before))
+          AND ($before IS NOT NULL OR {later_not_suspended})
           AND later.wary_logical_id IS NOT NULL AND later.wary_source_ref IS NOT NULL
         WITH subject, later ORDER BY later.valid_at DESC, later.uuid LIMIT $scan_limit
-        CALL (subject, later) {
-            MATCH (:Entity {group_id:$g})-[earlier:RELATES_TO {group_id:$g}]->(subject)
+        CALL (subject, later) {{
+            MATCH (:Entity {{group_id:$g}})-[earlier:RELATES_TO {{group_id:$g}}]->(subject)
             WHERE earlier.wary_committed = true AND earlier.wary_current = true
-              AND earlier.wary_contract IN $contracts AND earlier.name = later.name
+              AND earlier.wary_contract IN $contracts
+              AND (earlier.name = later.name
+                   OR (earlier.name IN $governing_kinds AND later.name IN $governing_kinds))
               AND earlier.invalid_at IS NULL AND earlier.valid_at < later.valid_at
+              AND ($before IS NOT NULL OR {earlier_not_suspended})
               AND earlier.wary_logical_id <> later.wary_logical_id
               AND earlier.wary_source_ref <> later.wary_source_ref
               AND earlier.fact <> later.fact
             RETURN earlier ORDER BY earlier.valid_at DESC, earlier.uuid LIMIT $mates_per_seed
-        }
+        }}
         WITH subject, earlier, later
-        ORDER BY later.valid_at DESC, earlier.valid_at DESC, later.uuid, earlier.uuid LIMIT $limit
+        ORDER BY later.valid_at DESC, earlier.valid_at DESC, later.uuid, earlier.uuid LIMIT $fetch_limit
         RETURN subject.uuid AS subject_uuid, subject.name AS subject_name, later.name AS kind,
-               {uuid:earlier.uuid, logical:earlier.wary_logical_id,
-                valid_at:toString(earlier.valid_at)} AS earlier,
-               {uuid:later.uuid, logical:later.wary_logical_id,
-                valid_at:toString(later.valid_at)} AS later
+               {{uuid:earlier.uuid, logical:earlier.wary_logical_id, kind:earlier.name,
+                valid_at:toString(earlier.valid_at)}} AS earlier,
+               {{uuid:later.uuid, logical:later.wary_logical_id, kind:later.name,
+                valid_at:toString(later.valid_at)}} AS later,
+               earlier.wary_relations AS _earlier_relations,
+               later.wary_relations AS _later_relations
     ''')
     with _read_session(session) as read_sess:
         rows = read_sess.run(
             statement, g=group, contracts=SERVED_CONTRACTS, kinds=list(currency.FOLLOWED),
-            before=before, scan_limit=scan_limit, mates_per_seed=mates_per_seed, limit=lim,
+            governing_kinds=list(GOVERNING_CONTRADICTION_KINDS),
+            before=before, scan_limit=scan_limit, mates_per_seed=mates_per_seed, fetch_limit=fetch_limit,
         ).data()
-    candidates = [dict(row, candidate_id=currency.pair_id(row['earlier'], row['later'])) for row in rows[:lim]]
+    cleaned_rows = []
+    for raw_row in rows:
+        row = dict(raw_row)
+        e_rel = row.pop('_earlier_relations', None)
+        l_rel = row.pop('_later_relations', None)
+        if before is not None and (
+            supersession.is_actively_superseded(e_rel, before=before)
+            or supersession.is_actively_superseded(l_rel, before=before)
+        ):
+            continue
+        cleaned_rows.append(row)
+        if len(cleaned_rows) >= lim:
+            break
+    candidates = [dict(row, candidate_id=currency.pair_id(row['earlier'], row['later'])) for row in cleaned_rows]
     return {'group': group, 'before': before, 'limit': lim, 'scan_limit': scan_limit,
             'mates_per_seed': mates_per_seed, 'count': len(candidates), 'candidates': candidates}

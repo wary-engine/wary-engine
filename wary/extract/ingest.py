@@ -107,7 +107,8 @@ IDENTITY = WARY_PKG / 'graph/resolve_pending.py'
 EMAILS = _opt_ext('email_pass.py')
 EMAIL_PROJECTS = _opt_ext('email_project.py')
 PEOPLE = _opt_ext('people.py')
-LINKS = _opt_ext('links.py')
+CORE_LINKS = WARY_PKG / 'extract/links.py'
+LINKS = owner.optional_extension_path('links.py') or CORE_LINKS
 COPIES = _opt_ext('copies.py')
 STANDING = WARY_PKG / 'extract/layer_standing.py'
 OPEN = WARY_PKG / 'extract/layer_open.py'
@@ -120,6 +121,42 @@ ENTITY_BINDING = WARY_PKG / 'extract/entity_binding.py'
 # The modules a source's done marker checks. A marker missing an installed module (added after the source finished)
 # does not count as done, so the next run takes the source through the new module while skipping completed ones.
 MODULES = tuple(m.stem for m in (PEOPLE, EMAILS, EMAIL_PROJECTS, LINKS, WORLD, PROJECT_CONTEXT) if m.exists())
+
+
+def _links_active() -> bool:
+    return owner.links_enabled() and LINKS.exists()
+
+
+def _link_model_for(provider: str, assignment: dict | None = None) -> str | None:
+    """Resolve `LINK_MODEL` for `provider` (resolving named local providers and honoring explicit overrides)."""
+    local = owner.provider_is_local(provider)
+    cfg_name = owner._local_provider_name() if local and provider == 'local' else provider
+    settings = owner.provider_config(cfg_name) if cfg_name else {}
+    explicit = (
+        owner.env('LINK_MODEL')
+        or owner._unexpanded((settings.get('roles') or {}).get('links'))
+        or owner._unexpanded(settings.get('links_model'))
+    )
+    if explicit:
+        return explicit
+    if LINKS == CORE_LINKS:
+        return (
+            assignment['model']
+            if assignment
+            else owner.role_model('links', 'LINK_MODEL', owner.DEFAULT_API_MODEL, provider=provider)
+        )
+    return None
+
+
+def _active_modules() -> tuple[str, ...]:
+    mods = []
+    for m in (PEOPLE, EMAILS, EMAIL_PROJECTS, LINKS, WORLD, PROJECT_CONTEXT):
+        if m is LINKS:
+            if _links_active():
+                mods.append(m.stem)
+        elif m.exists():
+            mods.append(m.stem)
+    return tuple(mods)
 
 
 def _legacy_lenses_enabled(args, env: dict) -> bool:
@@ -428,7 +465,7 @@ def communicate(cmd: list, cwd: Path, env: dict, timeout: float, label: str) -> 
     """Run a stage to completion, or kill it and its children (a venv launcher on Windows starts the real interpreter as
     a child, so the whole tree goes): at `timeout`, a StageFailure of class transport; when its tree has shown no CPU,
     I/O or process change for STAGE_STALL_SECONDS, one of class stalled. Both name the stage."""
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
     deadline = time.monotonic() + timeout
     seen, last, quiet = {}, None, 0
     quiet_limit = max(1, round(STAGE_STALL_SECONDS / STAGE_WATCH_SECONDS))
@@ -653,7 +690,10 @@ def entity_layers(ref: str, d: Path, args, env: dict, dirs: dict):
                     if not sub.resolve().is_relative_to(d.resolve()) or unsaved_send(sub):
                         raise StageFailure(f'{layer}: cannot replace an unowned or sent request directory')
                     shutil.rmtree(sub)
-                run([GRAPHITI, EXTRACT, '--layer', layer, '--prepare', ref, '--output', sub], stage_env, SUBPROCESS_CWD)
+                prep_cmd = [GRAPHITI, EXTRACT, '--layer', layer, '--prepare', ref, '--output', sub]
+                if getattr(args, 'strict_scrub', False):
+                    prep_cmd.append('--strict-scrub')
+                run(prep_cmd, stage_env, SUBPROCESS_CWD)
                 run([STAGE_PYTHON, EXTRACT, '--output', sub], stage_env)
             status = json.loads((sub / 'run.json').read_text(encoding='utf-8'))['status']
             if status != 'FINISHED':
@@ -715,7 +755,7 @@ def source(ref: str, d: Path, args, env: dict, projected: dict | None = None, gr
                     or (personal_pin and personal_pin['dialogue_sha256'] != made['dialogue_sha256'])):
                 raise StageFailure('unchanged increment lacks matching dialogue/target evidence; start a new run', 'refused')
             return dict(out, next='unchanged')
-    dirs = prepare(ref, d, env)
+    dirs = prepare(ref, d, env, strict_scrub=bool(getattr(args, 'strict_scrub', False)))
     if plan and made is not None:
         prepared_path = messages_of(d, n)
         if prepared_path.exists():
@@ -1024,16 +1064,18 @@ def _extract_and_project(ref, d, args, env, projected, n, out, plan, dirs, early
                                  item=dict(r, subject=subject), where=review_queue.relative(d),
                                  receipt_id=r.get('receipt_id') or r.get('mlflow_run'),
                                  group=args.group)
-    # Optional saved links, articles and reactions (wary-link, links.py when installed): model half outside lock,
-    # from the same prepared messages and charged to this run's ledger; then this source's writes under it. Both skip
-    # what is already done, so a resumed run never pays or writes twice.
+    # Saved links, fetched page summaries, encounter labels and article passages (wary-link; disable via links.enabled: false):
+    # model half outside the writer lock from the same prepared messages and charged to this run's ledger; writes under it.
     staged, linked = None, None
-    if LINKS.exists():
+    if _links_active():
         said = run([STAGE_PYTHON, LINKS, 'stage', ref, fresh, '--run', d / 'links', *side_context_args], env)
         staged = result(said, 'links_extracted', 'links')
-        with WRITER:
-            said = run([GRAPHITI, LINKS, 'write', ref, '--run', d / 'links'], env, SUBPROCESS_CWD)
-        linked = result(said, 'links_committed', 'links')
+        if staged.get('saves', 0) > 0:
+            with WRITER:
+                said = run([GRAPHITI, LINKS, 'write', ref, '--run', d / 'links'], env, SUBPROCESS_CWD)
+            linked = result(said, 'links_committed', 'links')
+        else:
+            linked = dict(references=0, reactions=0, passages=0, refused=[], near_misses=[])
         if linked.get('held'):
             return dict(out, next='links', error=f"link records refused: {linked['refused']}"[:400])
         for r in linked['refused']:
@@ -1159,7 +1201,7 @@ def currency(d: Path, args, env: dict) -> dict:
         judged = run([STAGE_PYTHON, CURRENCY, 'judge', '--run', out, '--dollars', args.currency_dollars,
                       '--calls', args.currency_calls], env)
         said['judge'] = last_json(judged, 'currency judge')
-        said['review'] = last_json(run([sys.executable, CURRENCY, 'review', '--run', out], env), 'currency review')
+        said['review'] = last_json(run([GRAPHITI, CURRENCY, 'review', '--run', out], env, SUBPROCESS_CWD), 'currency review')
         if said['judge'].get('stopped'):
             said['status'] = 'judge_stopped'
     if args.currency == 'apply':
@@ -1286,6 +1328,9 @@ def provider_env_for(base_env: dict, provider: str, d: Path, args, route: dict) 
         STANDING_MODEL=route['standing_model'],
         OPEN_MODEL=route['open_model'],
     )
+    if _links_active():
+        routed_link_model = _link_model_for(provider)
+        updates['LINK_MODEL'] = routed_link_model or ''
     for key, value in updates.items():
         _env_set(out, key, value)
     return out
@@ -1541,7 +1586,7 @@ def batch(args, d: Path, env: dict, records) -> int:
         if not marker.exists():
             return None
         done = json.loads(marker.read_text(encoding='utf-8'))
-        if done.get('source_hash') == hashes[ref] and set(MODULES) <= set(done.get('modules', [])):
+        if done.get('source_hash') == hashes[ref] and set(_active_modules()) <= set(done.get('modules', [])):
             return done
         return None
 
@@ -1713,7 +1758,7 @@ def batch(args, d: Path, env: dict, records) -> int:
                 streak.clear()
                 stalls.clear()
                 (d / 'done').mkdir(exist_ok=True)
-                receipt = dict(ref=ref, source_hash=hashes[ref], modules=MODULES)
+                receipt = dict(ref=ref, source_hash=hashes[ref], modules=_active_modules())
                 if held := statuses[ref].get('held_for_review'):
                     receipt['held_for_review'] = held
                 write_atomic(d / 'done' / f'{name(ref)}.json', json.dumps(receipt))
@@ -2170,6 +2215,10 @@ def main(argv=None) -> int:
             child_cfg[key] = assignment['model']
             continue
         child_cfg[key] = owner.role_model(key.removesuffix('_MODEL').lower(), key, default, provider=provider)
+    if _links_active():
+        resolved_link_model = _link_model_for(provider, assignment)
+        if resolved_link_model:
+            child_cfg['LINK_MODEL'] = resolved_link_model
     for key in ('OPEN_REVIEW', 'STANDING_REVIEWER'):
         model = owner.env(key)
         if model and model.lower() not in ('0', 'none', 'off', 'false'):
@@ -2193,7 +2242,7 @@ def main(argv=None) -> int:
                       else '/chat/completions')
 
     routes = dict(profile=args.profile, extraction_provider=provider,
-                  models={k: v for k, v in child_cfg.items() if k in defaults or k in ('OPEN_REVIEW', 'STANDING_REVIEWER')},
+                  models={k: v for k, v in child_cfg.items() if k in defaults or k in ('OPEN_REVIEW', 'STANDING_REVIEWER', 'LINK_MODEL')},
                   identity=owner.role_model('identity', 'IDENTITY_MODEL', owner.DEFAULT_API_MODEL, provider=provider),
                   extraction_destination=extraction_destination(provider),
                   embedding=(

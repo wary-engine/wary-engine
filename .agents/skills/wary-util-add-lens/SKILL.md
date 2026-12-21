@@ -34,10 +34,11 @@ Author three small functions and register one `LensSpec` entry in `LENS_SPECS`:
    - Check `build_live_packet()` if the lens requires extra pre-injected context (similar to `known_projects` for `project`).
    - Check `stage_lens()` token budgets (`LOCAL_LENS_MAX_TOKENS` / `CLOUD_LENS_MAX_TOKENS`) and `merge_into_combined()`.
 
-## 2. Seam 2: Batch Wiring and Configuration
+## 2. Seam 2: Live-Ingest, Batch Wiring, and Configuration
 
-1. **`wary/extract/ingest.py`:** `_clean_lenses_for()` reads `LENS_SPECS` and `enabled_lenses()`, so batch `wary ingest` picks up registered opt-in lenses automatically. Check `ingest.py` only if the lens needs a pre-stage graph query before calling `lenses.stage_lens()`.
-2. **`config/wary.yaml.example`:** Document any new optional `llm.roles.<lens>` override or `extract.lenses` note if operators are expected to configure it.
+1. **`wary/extract/live_ingest.py`:** Add the new lens name to `SUPPORTED_LENSES` (validated separately from `LENS_SPECS` in `_parse_lenses()`). `commit()` already dispatches registered clean-room lenses via `shared_lenses.LENS_SPECS` and `materialize_lens_output()`; only add custom post-materialization metadata if your lens emits extra summary artifacts like `project_segments`.
+2. **`wary/extract/ingest.py`:** `_clean_lenses_for()` reads `LENS_SPECS` and `enabled_lenses()`, so batch `wary ingest` picks up registered opt-in lenses automatically. Check `ingest.py` only if the lens needs a pre-stage graph query before calling `lenses.stage_lens()`.
+3. **`config/wary.yaml.example`:** Document any new optional `llm.roles.<lens>` override or `extract.lenses` note if operators are expected to configure it.
 
 ## 3. Seam 3: Record Contract and Identity Isolation (Only for New Kinds or Extra Edge Fields)
 

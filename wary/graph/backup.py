@@ -55,7 +55,7 @@ if not __package__:
         _sys.path.insert(0, _pkg_parent)
 from wary.intake import owner
 from wary.graph import projection_target
-from wary.intake.process_lock import locked, relation_log_lock
+from wary.intake.process_lock import atomic_write_bytes, atomic_write_text, locked, relation_log_lock
 ROOT = owner.ROOT
 BACKUPS_ROOT = ROOT / 'data/backups'
 RETENTION_LOCK_NAME = '.retention.lock'
@@ -650,36 +650,51 @@ def write(path: Path, data: bytes, files: dict, base: Path):
 def _write_graph(path: Path, graph: dict, files: dict, base: Path):
     """Preserve json.dumps bytes without allocating its graph-sized str/bytes pair.
 
-    Export still retains the complete graph. This only bounds serialization's
-    pending chunks; one individual encoded string property can exceed a chunk.
+    Writes to a unique sibling temp file, fsyncs, and atomically replaces `path` so
+    an interrupted backup never leaves a torn `graph.json`.
     """
-    extended(path.parent).mkdir(parents=True, exist_ok=True)
+    ext_path = extended(path)
+    ext_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ext_path.with_name(f'.{path.name}.{os.getpid()}.{uuidlib.uuid4().hex[:8]}.tmp')
     digest = hashlib.sha256()
     size = 0
     pending, pending_size = [], 0
     reported = 0
     started = time.monotonic()
     _progress('write_graph', 'started', bytes=0)
-    with extended(path).open('wb') as stream:
-        for text in json.JSONEncoder(ensure_ascii=False).iterencode(graph):
-            data = text.encode('utf-8')
-            pending.append(data)
-            pending_size += len(data)
-            if pending_size >= 256 * 1024:
+    try:
+        with tmp_path.open('wb') as stream:
+            for text in json.JSONEncoder(ensure_ascii=False).iterencode(graph):
+                data = text.encode('utf-8')
+                pending.append(data)
+                pending_size += len(data)
+                if pending_size >= 256 * 1024:
+                    block = b''.join(pending)
+                    stream.write(block)
+                    digest.update(block)
+                    size += len(block)
+                    pending, pending_size = [], 0
+                    if size - reported >= 8 * 1024 * 1024:
+                        _progress('write_graph', 'writing', bytes=size,
+                                  elapsed_seconds=round(time.monotonic() - started, 3))
+                        reported = size
+            if pending:
                 block = b''.join(pending)
                 stream.write(block)
                 digest.update(block)
                 size += len(block)
-                pending, pending_size = [], 0
-                if size - reported >= 8 * 1024 * 1024:
-                    _progress('write_graph', 'writing', bytes=size,
-                              elapsed_seconds=round(time.monotonic() - started, 3))
-                    reported = size
-        if pending:
-            block = b''.join(pending)
-            stream.write(block)
-            digest.update(block)
-            size += len(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, ext_path)
+                break
+            except PermissionError:
+                if os.name != 'nt' or attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        tmp_path.unlink(missing_ok=True)
     files[path.relative_to(base).as_posix()] = dict(sha256=digest.hexdigest(), bytes=size)
     _progress('write_graph', 'complete', bytes=size, elapsed_seconds=round(time.monotonic() - started, 3))
 
@@ -696,9 +711,15 @@ def relation_log_bytes(rows: list[dict]) -> bytes:
     return ''.join(json.dumps(row) + '\n' for row in rows).encode('utf-8')
 
 
+def _relation_file_name(row: dict) -> str:
+    raw = str(row['source']).replace('\\', '/')
+    base = raw.rsplit('/', 1)[-1]
+    return f"{row['digest'][:16]}-{base}"
+
+
 def reviewed_relation(row: dict) -> tuple[str, bytes | None]:
     src = Path(row['source'])
-    name = f"{row['digest'][:16]}-{src.name}"
+    name = _relation_file_name(row)
     path = extended(src)
     if path.exists():
         raw = path.read_bytes()
@@ -927,7 +948,7 @@ def _backup_locked(group: str, out: Path, registry: Path, *, graph=None, runs=()
     _progress('validate_complete', 'started')
     require_complete(out, manifest, graph)
     _progress('validate_complete', 'complete')
-    extended(out / 'manifest.json').write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding='utf-8')
+    atomic_write_text(extended(out / 'manifest.json'), json.dumps(manifest, indent=1, ensure_ascii=False))
     _progress('backup', 'complete', nodes=len(graph['nodes']), relationships=len(graph['relationships']))
     return manifest
 
@@ -1040,9 +1061,16 @@ def require_complete(out, manifest, graph, *, schema_prefix=None):
     relation_rows = rows('relations/log.jsonl') if 'relations/log.jsonl' in files else []
     if len(relation_rows) != manifest.get('relation_rows', 0):
         raise SystemExit('incomplete backup: relation journal count differs')
+    rel_manifest = manifest.get('relation_files')
     for row in relation_rows:
-        name = f"{row['digest'][:16]}-{Path(row['source']).name}"
-        if digest(payload('relations/' + name).decode('utf-8').replace('\r\n', '\n')) != row['digest']:
+        name = _relation_file_name(row)
+        rel_key = 'relations/' + name
+        if (rel_key not in files
+                and isinstance(rel_manifest, dict)
+                and name in rel_manifest
+                and rel_manifest[name] is None):
+            continue
+        if digest(payload(rel_key).decode('utf-8').replace('\r\n', '\n')) != row['digest']:
             raise SystemExit('incomplete backup: reviewed relation decision differs from journal')
 
 
@@ -1053,7 +1081,9 @@ def graph_fingerprint(graph):
     return (graph['group'], sorted(fingerprint(dict(n, labels=sorted(n['labels']))) for n in graph['nodes']),
             sorted(fingerprint(r) for r in graph['relationships']))
 
-def load_backup(out: Path, *, restore_payloads: dict | None = None) -> tuple[dict, dict]:
+def load_backup(out: Path, *, restore_payloads: dict | None = None, already_locked: bool = False) -> tuple[dict, dict]:
+    if already_locked:
+        return _load_backup_locked(out, restore_payloads=restore_payloads)
     with locked(retention_lock_path(out)):
         return _load_backup_locked(out, restore_payloads=restore_payloads)
 
@@ -1113,17 +1143,51 @@ REQUIRED_FULLTEXT_INDEXES = (
     'edge_name_and_fact',
 )
 
+REL_WARY_LOGICAL_ID_INDEX = owner.schema_text(
+    'CREATE INDEX rel_wary_logical_id IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.wary_logical_id)'
+)
 
-def _create_graphiti_indexes(session) -> None:
-    """Create bundled Graphiti range and fulltext indexes if absent (safe on blank Neo4j DBs)."""
+WARY_RANGE_INDEXES = tuple(owner.schema_text(stmt) for stmt in (
+    'CREATE INDEX rel_wary_logical_id IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.wary_logical_id)',
+    'CREATE INDEX rel_wary_group_logical IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.wary_logical_id)',
+    'CREATE INDEX rel_wary_group_current IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.wary_current, r.wary_committed)',
+    'CREATE INDEX rel_wary_group_source IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.wary_source_ref)',
+    'CREATE INDEX ep_wary_group_source IF NOT EXISTS FOR (e:Episodic) ON (e.group_id, e.wary_source_ref)',
+    'CREATE INDEX ep_wary_group_committed IF NOT EXISTS FOR (e:Episodic) ON (e.group_id, e.wary_committed, e.wary_screen_status)',
+    'CREATE INDEX entity_wary_group_contract IF NOT EXISTS FOR (n:Entity) ON (n.group_id, n.wary_contract)',
+))
+
+
+def claim_fact_embedding_vector_index(dimensions: int) -> str:
+    dim = int(dimensions)
+    if dim <= 0:
+        raise ValueError(f'Invalid embedding dimensions: {dimensions!r}')
+    return (
+        'CREATE VECTOR INDEX claim_fact_embedding IF NOT EXISTS '
+        'FOR ()-[r:RELATES_TO]-() ON (r.fact_embedding) '
+        f"OPTIONS {{indexConfig: {{`vector.dimensions`: {dim}, `vector.similarity_function`: 'cosine'}}}}"
+    )
+
+
+def ensure_indexes(session, *, embedding_dim: int | None = None) -> None:
+    """Create bundled Graphiti range/fulltext indexes and Wary indexes if absent (safe on blank Neo4j DBs)."""
     from graphiti_core import graph_queries
     from graphiti_core.driver.driver import GraphProvider
 
-    for cypher in (
+    statements = [
         *graph_queries.get_range_indices(GraphProvider.NEO4J),
         *graph_queries.get_fulltext_indices(GraphProvider.NEO4J),
-    ):
+        *WARY_RANGE_INDEXES,
+    ]
+    if isinstance(embedding_dim, int) and embedding_dim > 0:
+        statements.append(claim_fact_embedding_vector_index(embedding_dim))
+    for cypher in statements:
         session.run(cypher).consume()
+
+
+def _create_graphiti_indexes(session, *, embedding_dim: int | None = None) -> None:
+    """Create bundled Graphiti range and fulltext indexes (plus Wary relationship indexes) if absent."""
+    ensure_indexes(session, embedding_dim=embedding_dim)
 
 
 def _await_graphiti_indexes(session, *, timeout_seconds: int = 300) -> list[str]:
@@ -1150,7 +1214,7 @@ def _await_graphiti_indexes(session, *, timeout_seconds: int = 300) -> list[str]
 def _cleanup_partial_restore(session, new: str) -> None:
     """Remove any partially written target group after an aborted batched restore."""
     try:
-        session.run('CALL ( ) { MATCH (n {group_id: $g}) DETACH DELETE n } IN TRANSACTIONS OF 2000 ROWS', g=new).consume()
+        session.run('MATCH (n {group_id: $g}) CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 2000 ROWS', g=new).consume()
     except Exception:
         try:
             session.run('MATCH (n {group_id: $g}) DETACH DELETE n', g=new).consume()
@@ -1210,7 +1274,13 @@ def _restore_locked(out: Path, new: str, registry: Path, projection: Path, *,
             for r in target['relationships']:
                 by_type.setdefault((r['type'], first[r['start']], first[r['end']]), []).append(r)
 
-            _create_graphiti_indexes(s)
+            restored_dim = None
+            for r in target['relationships']:
+                vec = r['props'].get('fact_embedding')
+                if isinstance(vec, list) and len(vec) > 0:
+                    restored_dim = len(vec)
+                    break
+            _create_graphiti_indexes(s, embedding_dim=restored_dim)
             try:
                 for labels, nodes in by_labels.items():
                     label = ':'.join(f'`{x}`' for x in labels)
@@ -1242,45 +1312,60 @@ def _restore_locked(out: Path, new: str, registry: Path, projection: Path, *,
             except Exception:
                 _cleanup_partial_restore(s, new)
                 raise
+
+            # Write companion disk state while the Neo4j session is still open so any disk failure rolls back Neo4j too.
+            written_files: list[Path] = []
+            try:
+                for rel, raw in payloads.items():
+                    if Path(rel).parent == Path('projection') and Path(rel).name not in ('ingest.lock', projection_target.PIN):
+                        dst = extended(projection / Path(rel).name)
+                        atomic_write_bytes(dst, raw)
+                        written_files.append(dst)
+                if not reuse_registry:
+                    extended(registry).mkdir(parents=True, exist_ok=True)
+                    for name, raw in registry_rows.items():
+                        dst = extended(registry / name)
+                        atomic_write_bytes(dst, raw)
+                        written_files.append(dst)
+                relations_written = 0
+                if 'relations/log.jsonl' in payloads:
+                    restored = out / 'restored' / new
+                    extended(restored).mkdir(parents=True, exist_ok=True)
+                    rows = []
+                    for line in payloads['relations/log.jsonl'].splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        name = _relation_file_name(row)
+                        original_source = row['source']
+                        copy = payloads.get(f'relations/{name}')
+                        if copy is not None:
+                            dst = extended(restored / name)
+                            atomic_write_bytes(dst, copy)
+                            written_files.append(dst)
+                            row = dict(row, source=str((restored / name).resolve()))
+                        rows.append(dict(row, group=new, restored_from=dict(group=manifest['group'], backup=str(out.resolve()),
+                                                                             source=original_source)))
+                    log = relation_log()
+                    with relation_log_lock(log), extended(log).open('a', encoding='utf-8') as stream:
+                        for row in rows:
+                            stream.write(json.dumps(row) + '\n')
+                    relations_written = len(rows)
+            except Exception:
+                for dst in reversed(written_files):
+                    try:
+                        dst.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                _cleanup_partial_restore(s, new)
+                raise
     finally:
         d.close()
-    # The restore targets this database; the ledger and registry retain their exact backed-up bytes.
-    for rel, raw in payloads.items():
-        if Path(rel).parent == Path('projection') and Path(rel).name not in ('ingest.lock', projection_target.PIN):
-            extended(projection / Path(rel).name).write_bytes(raw)
-    if not reuse_registry:
-        extended(registry).mkdir(parents=True, exist_ok=True)
-        for name, raw in registry_rows.items():
-            extended(registry / name).write_bytes(raw)
-    relations_written = 0
-    if 'relations/log.jsonl' in payloads:
-        # A reviewed decision and its receipt prove the source-group effect. Copy their bytes and retain
-        # the original pins and digest. The outer journal row is filed under the restored group.
-        restored = out / 'restored' / new
-        extended(restored).mkdir(parents=True, exist_ok=True)
-        rows = []
-        for line in payloads['relations/log.jsonl'].splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            name = f"{row['digest'][:16]}-{Path(row['source']).name}"
-            original_source = row['source']
-            copy = payloads.get(f'relations/{name}')
-            if copy is not None:
-                extended(restored / name).write_bytes(copy)
-                row = dict(row, source=str((restored / name).resolve()))
-            rows.append(dict(row, group=new, restored_from=dict(group=manifest['group'], backup=str(out.resolve()),
-                                                                 source=original_source)))
-        log = relation_log()
-        with relation_log_lock(log), extended(log).open('a', encoding='utf-8') as stream:
-            for row in rows:
-                stream.write(json.dumps(row) + '\n')
-        relations_written = len(rows)
     result = dict(group=new, from_group=manifest['group'], remap=dict(sorted(how.items())),
                   counts=counts(target), registry=str(registry), registry_files=len(list(paths(registry, '*.jsonl'))),
                   projection=str(projection), target_id=target_id, relation_rows=relations_written,
                   indexes_ready=indexes_ready)
-    extended(out / f'restore-{new}.json').write_text(json.dumps(dict(result, table=table), indent=1), encoding='utf-8')
+    atomic_write_text(extended(out / f'restore-{new}.json'), json.dumps(dict(result, table=table), indent=1))
     return result
 
 
@@ -1385,14 +1470,22 @@ def _verify_locked(out: Path, new: str, registry: Path) -> dict:
                 state_diffs.append(rel)
     expected_relations = []
     if 'relations/log.jsonl' in manifest['files']:
+        rel_manifest = manifest.get('relation_files') or {}
         for line in extended(out / 'relations/log.jsonl').read_bytes().splitlines():
             row = json.loads(line)
-            name = f"{row['digest'][:16]}-{Path(row['source']).name}"
-            raw = extended(out / 'relations' / name).read_bytes()
-            destination = out / 'restored' / new / name
-            if not extended(destination).is_file() or extended(destination).read_bytes() != raw:
-                state_diffs.append('relations/' + name)
-            row = dict(row, group=new, source=str(destination.resolve()))
+            name = _relation_file_name(row)
+            rel_key = 'relations/' + name
+            if rel_key in manifest['files']:
+                raw = extended(out / 'relations' / name).read_bytes()
+                destination = out / 'restored' / new / name
+                if not extended(destination).is_file() or extended(destination).read_bytes() != raw:
+                    state_diffs.append(rel_key)
+                row = dict(row, group=new, source=str(destination.resolve()))
+            elif name in rel_manifest and rel_manifest[name] is None:
+                row = dict(row, group=new)
+            else:
+                state_diffs.append(rel_key)
+                row = dict(row, group=new)
             expected_relations.append(row)
     journal = extended(relation_log())
     restored_rows = [] if not journal.is_file() else [
@@ -1438,13 +1531,56 @@ def delete_group_tx(tx, group: str) -> dict:
     return before
 
 
+def delete_group_session(session, group: str, *, checkpoint=None, batch_size: int = 2000) -> dict:
+    """Chunked group delete under ingest.lock so large groups do not exhaust Neo4j transaction heap."""
+    if checkpoint is not None:
+        if graph_fingerprint(session.execute_read(export, group)) != checkpoint:
+            raise SystemExit('live graph changed after backup; take a fresh backup before reset')
+    before = group_counts(session, group)
+    if before['crossing']:
+        raise RuntimeError(f"{before['crossing']} relationships cross out of {group}; nothing deleted")
+    size = max(1, int(batch_size))
+    mutated = False
+    try:
+        session.run(
+            f'MATCH ()-[r]->() WHERE r.group_id = $g CALL (r) {{ DELETE r }} IN TRANSACTIONS OF {size} ROWS',
+            g=group,
+        ).consume()
+        mutated = True
+        session.run(
+            f'MATCH (n {{group_id: $g}}) CALL (n) {{ DETACH DELETE n }} IN TRANSACTIONS OF {size} ROWS',
+            g=group,
+        ).consume()
+        after = group_counts(session, group)
+        if after['nodes'] or after['relationships']:
+            raise RuntimeError(f'{group} is not empty after batched delete')
+        return before
+    except Exception as exc:
+        if mutated:
+            raise
+        if isinstance(exc, (RuntimeError, SystemExit)) and ('not empty' in str(exc) or 'cross out' in str(exc)):
+            raise
+        # Only fall back before any mutation when a mock session or older Cypher parser rejects `CALL (x) { ... } IN TRANSACTIONS`.
+        code = str(getattr(exc, 'code', '') or '')
+        msg = str(exc).lower()
+        is_syntax_or_mock = (
+            'SyntaxError' in code
+            or 'syntax' in msg
+            or 'in transactions' in msg
+            or isinstance(exc, (NotImplementedError, AttributeError, KeyError, TypeError))
+        )
+        if not is_syntax_or_mock:
+            raise
+        return session.execute_write(delete_group_tx, group)
+
+
 def _drop_locked(new: str, projection: Path) -> dict:
     projection_target.check(projection, owner.neo4j_settings())
     d = driver()
     db = owner.neo4j_settings()['database']
     try:
         with d.session(database=db) as s:
-            before = s.execute_write(delete_group_tx, new)
+            before = delete_group_session(s, new)
     finally:
         d.close()
     for child in extended(projection).iterdir():

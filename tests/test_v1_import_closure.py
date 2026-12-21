@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN = {
-    'load', 'experiments', 'mlflow', 'star', 'star_infer', 'philosophy', 'world_state', 'links',
+    'load', 'experiments', 'mlflow', 'star', 'star_infer', 'philosophy', 'world_state',
     'project_assign', 'project_context', 'people', 'email_pass', 'email_project',
     'copies', 'artifacts', 'shared_read',
     'dev_sources', 'frozen_sources', 'live_sources',

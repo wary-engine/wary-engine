@@ -347,13 +347,15 @@ def finish(output, data, seconds, run=None, tier=None, transport=None):
     tier = tier or data.get('service_tier')
     dollars = sb.cost(data['usage'], tier, model=body['model']) if data.get('usage') else (
         0.0 if data.get('error_type') in ('HTTPError', 'BatchError') else ceiling)
-    LEDGER.parent.mkdir(parents=True, exist_ok=True)
-    with LEDGER.open('a', encoding='utf-8') as f:
-        f.write(json.dumps(dict(at=time.time(), lane=meta['layer'], label=output.name, model=body['model'],
-                                served_model=served_model, model_mismatch=mismatch, receipt_id=rid,
-                                usage=data.get('usage'), dollars=dollars, seconds=seconds,
-                                service_tier=tier, fell_back=meta_block.get('fell_back'),
-                                **({'batch': transport} if transport else {}))) + '\n')
+    from wary.extract import calls as _calls
+    _calls.append_ledger_row(
+        LEDGER,
+        dict(at=time.time(), lane=meta['layer'], label=output.name, model=body['model'],
+             served_model=served_model, model_mismatch=mismatch, receipt_id=rid,
+             usage=data.get('usage'), dollars=dollars, seconds=seconds,
+             service_tier=tier, fell_back=meta_block.get('fell_back'),
+             **({'batch': transport} if transport else {})),
+    )
     text = ''.join(c.get('text', '') for o in data.get('output', []) if o.get('type') == 'message'
                    for c in o.get('content', []))
     (output / 'output.txt').write_text(text, encoding='utf-8')

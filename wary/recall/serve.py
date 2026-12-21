@@ -13,8 +13,11 @@ import asyncio
 import hashlib
 import importlib
 import importlib.util
+import json
 import re
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -61,6 +64,13 @@ def _artifacts_enabled() -> bool:
     )
 
 
+def _links_enabled() -> bool:
+    return owner.links_enabled() and (
+        _has_optional_module('wary.extract.links')
+        or owner.has_optional_extension('links')
+    )
+
+
 TOOL_PROFILES = ("core", "full")
 DEFAULT_TOOL_PROFILE = "core"
 
@@ -82,22 +92,27 @@ def _build_mcp_instructions(
     *,
     artifacts_enabled: bool | None = None,
     notes_enabled: bool | None = None,
+    links_enabled: bool | None = None,
     tool_profile: str | None = None,
 ) -> str:
     if artifacts_enabled is None:
         artifacts_enabled = _artifacts_enabled()
     if notes_enabled is None:
         notes_enabled = _notes_enabled()
+    if links_enabled is None:
+        links_enabled = _links_enabled()
     profile = resolve_tool_profile(tool_profile=tool_profile)
     lines = [
         "Read-only Wary Engine temporal memory graph pinned to one group (zero write/delete tools).",
         "",
         "Lookup order:",
         "- Claims & wording: search_claims (semantic + reranked claims with authorship, adoption, evidence UUIDs) and search_episodes (BM25 verbatim source turns).",
-        "- Known subject: resolve_nodes -> get_node_claims (defaults to DECISION/CORRECTION/REQUIREMENT); resolve_mentions finds stored names in text; get_node_links reads containment/project edges.",
+        "- Known subject: resolve_nodes (exact/hybrid) -> get_node_claims (defaults to DECISION/CORRECTION/REQUIREMENT); resolve_mentions finds stored names in text; get_node_links reads containment/project edges.",
         "- Source context: get_source_windows (position='around'|'tail'|'head') for bounded neighboring turns; get_source_episodes for complete verbatim text.",
         "- Inventories & audits: inspect_graph (view='projects'|'dossier'|...) or prepared_view (topic inventory).",
     ]
+    if links_enabled:
+        lines.append("- Saved links & articles: search_passages (hybrid vector + BM25 search over fetched link passages with who shared/saved it when).")
     if artifacts_enabled and notes_enabled:
         lines.append(
             "- Artifacts & notes: search_artifacts (chat artifacts, uploads, notes); get_note pages an admitted standalone note by work UUID (carry projection token)."
@@ -105,6 +120,9 @@ def _build_mcp_instructions(
     elif artifacts_enabled:
         lines.append("- Artifacts: search_artifacts (indexed chat artifacts and uploads).")
     if profile == "full":
+        lines.append(
+            "- Multi-hop & lineage (full profile): traverse_graph (neighborhood PPR subgraph, bridges, claim_chain, conversation spine)."
+        )
         lines.append(
             "- Legacy Graphiti reads (full profile): search_nodes, search_memory_facts, get_entity_edge, get_episodes, get_episode_entities."
         )
@@ -126,11 +144,233 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
 _FINGERPRINT_FILES = (
     Path(__file__).resolve(),
     Path(__file__).resolve().with_name("node_reads.py"),
+    Path(__file__).resolve().with_name("graph_traversal.py"),
     Path(__file__).resolve().with_name("prepared_view.py"),
     Path(__file__).resolve().with_name("canonical_search.py"),
     Path(__file__).resolve().with_name("graph_health.py"),
     Path(__file__).resolve().parents[1] / "graph" / "records.py",
+    Path(__file__).resolve().parents[1] / "extract" / "links.py",
 )
+
+_WALK_LOG_LOCK = threading.Lock()
+_MAX_WALK_SEEDS = 50
+_MAX_WALK_REACHED = 100
+
+
+def _walk_log_path() -> str | None:
+    """Return configured opt-in walk telemetry JSONL path (`WARY_MCP_WALK_LOG`), or None when disabled."""
+    return owner.env("MCP_WALK_LOG")
+
+
+def _safe_walk_uuids(values, *, cap: int = _MAX_WALK_REACHED) -> list[str]:
+    """Keep only canonical UUID strings (deduplicated, bounded) so raw text can never enter walk telemetry."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for val in values or ():
+        if not isinstance(val, str) or val in seen:
+            continue
+        try:
+            if str(UUID(val)) != val:
+                continue
+        except (ValueError, AttributeError):
+            continue
+        seen.add(val)
+        out.append(val)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _record_walk_telemetry(
+    log_path: str | None,
+    *,
+    tool: str,
+    group: str | None,
+    seed_uuids,
+    reached_uuids,
+    hop_count: int,
+    result_count: int,
+    started_at: float,
+) -> None:
+    """Append one compact non-content structural walk telemetry JSONL line. Always fail-open."""
+    if not log_path:
+        return
+    try:
+        count = max(0, int(result_count))
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "tool": str(tool),
+            "group": group if isinstance(group, str) else None,
+            "seed_uuids": _safe_walk_uuids(seed_uuids, cap=_MAX_WALK_SEEDS),
+            "reached_uuids": _safe_walk_uuids(reached_uuids, cap=_MAX_WALK_REACHED),
+            "hop_count": max(0, int(hop_count)),
+            "result_count": count,
+            "zero_hit": count == 0,
+            "duration_ms": round(max(0.0, (time.perf_counter() - started_at) * 1000.0), 2),
+        }
+        line = json.dumps(entry, separators=(",", ":"), ensure_ascii=True) + "\n"
+        target = Path(log_path)
+        with _WALK_LOG_LOCK:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+    except Exception:
+        pass
+
+
+def _extract_walk_metrics(tool: str, payload: dict, *, seed_uuids: list[str], extra: dict | None = None) -> tuple[list[str], int, int]:
+    """Derive `(reached_uuids, hop_count, result_count)` from a tool response without reading content strings."""
+    if not isinstance(payload, dict) or "error" in payload:
+        return [], 0, 0
+    seed_set = set(_safe_walk_uuids(seed_uuids, cap=_MAX_WALK_SEEDS))
+    reached: list[str] = []
+    if tool == "resolve_nodes":
+        max_dist = 0
+        count = 0
+        for row in payload.get("results") or ():
+            matches = row.get("matches") or ()
+            count += len(matches)
+            for m in matches:
+                if isinstance(m, dict):
+                    if m.get("uuid"):
+                        reached.append(m["uuid"])
+                    dist = m.get("graph_distance")
+                    if isinstance(dist, int) and dist > max_dist:
+                        max_dist = dist
+        return reached, max_dist, count
+    if tool == "get_node_claims":
+        count = 0
+        for row in payload.get("results") or ():
+            if not isinstance(row, dict):
+                continue
+            assertions = row.get("assertions")
+            if isinstance(assertions, list):
+                count += len(assertions)
+                for unit in assertions:
+                    if isinstance(unit, dict):
+                        if unit.get("display_leaf_uuid"):
+                            reached.append(unit["display_leaf_uuid"])
+                        for fam in unit.get("source_families") or ():
+                            for leaf in (fam.get("revisions") or ()) if isinstance(fam, dict) else ():
+                                if isinstance(leaf, dict):
+                                    if leaf.get("uuid"):
+                                        reached.append(leaf["uuid"])
+                                    if leaf.get("target_node_uuid"):
+                                        reached.append(leaf["target_node_uuid"])
+            else:
+                claims = row.get("claims") or ()
+                count += len(claims)
+                for c in claims:
+                    if isinstance(c, dict):
+                        if c.get("uuid"):
+                            reached.append(c["uuid"])
+                        if c.get("target_node_uuid"):
+                            reached.append(c["target_node_uuid"])
+        return reached, (1 if count > 0 else 0), count
+    if tool == "get_node_links":
+        links = payload.get("links") or ()
+        incoming = payload.get("incoming_members") or ()
+        for lk in (*links, *incoming):
+            if not isinstance(lk, dict):
+                continue
+            for key in ("from_node", "to_node", "navigation_from", "navigation_to"):
+                node = lk.get(key)
+                uid = node.get("uuid") if isinstance(node, dict) else None
+                if uid and uid not in seed_set:
+                    reached.append(uid)
+        count = len(links) + len(incoming)
+        return reached, (1 if count > 0 else 0), count
+    if tool == "traverse_graph":
+        mode = payload.get("mode") or (extra or {}).get("mode")
+        if mode == "neighborhood":
+            nodes = payload.get("nodes") or ()
+            edges = payload.get("edges") or ()
+            non_seed = [n for n in nodes if isinstance(n, dict) and not n.get("is_seed")]
+            for n in non_seed:
+                if n.get("uuid"):
+                    reached.append(n["uuid"])
+            hops = max((int(n.get("hop") or 0) for n in nodes if isinstance(n, dict)), default=0)
+            count = max(len(non_seed), len(edges))
+            return reached, hops, count
+        if mode == "bridges":
+            paths = payload.get("paths") or ()
+            co_conv = payload.get("co_conversation_bridges") or ()
+            max_hops = 0
+            for p in paths:
+                if isinstance(p, dict):
+                    h = p.get("hops")
+                    if isinstance(h, int) and h > max_hops:
+                        max_hops = h
+                    for n in p.get("nodes") or ():
+                        uid = n.get("uuid") if isinstance(n, dict) else None
+                        if uid and uid not in seed_set:
+                            reached.append(uid)
+            for b in co_conv:
+                if isinstance(b, dict):
+                    for ep_uid in b.get("episode_uuids") or ():
+                        reached.append(ep_uid)
+            hops = max_hops if paths else (1 if co_conv else 0)
+            return reached, hops, len(paths) + len(co_conv)
+        if mode == "claim_chain":
+            recs = payload.get("records") or ()
+            later = payload.get("later_subject_rulings") or ()
+            rels = payload.get("relations") or ()
+            for rec in (*recs, *later):
+                uid = rec.get("uuid") if isinstance(rec, dict) else None
+                if uid and uid not in seed_set:
+                    reached.append(uid)
+            req_hops = payload.get("hops") or 0
+            hops = min(int(req_hops), len(rels)) if rels else (1 if later else 0)
+            return reached, hops, len(recs) + len(later)
+        if mode == "conversation":
+            claims = payload.get("claims") or ()
+            entities = payload.get("entities") or ()
+            artifacts = payload.get("artifacts") or ()
+            for item in (*entities, *claims, *artifacts):
+                if isinstance(item, dict) and item.get("uuid"):
+                    reached.append(item["uuid"])
+            count = len(claims) + len(artifacts)
+            return reached, (1 if count > 0 else 0), count
+        return [], 0, 0
+    if tool == "search_claims":
+        assertions = payload.get("assertions")
+        if isinstance(assertions, list):
+            any_sup = False
+            for unit in assertions:
+                if isinstance(unit, dict):
+                    if unit.get("display_leaf_uuid"):
+                        reached.append(unit["display_leaf_uuid"])
+                    for fam in unit.get("source_families") or ():
+                        for leaf in (fam.get("revisions") or ()) if isinstance(fam, dict) else ():
+                            if isinstance(leaf, dict):
+                                if leaf.get("target_node_uuid"):
+                                    reached.append(leaf["target_node_uuid"])
+                                elif leaf.get("uuid"):
+                                    reached.append(leaf["uuid"])
+                                if leaf.get("superseded_match"):
+                                    any_sup = True
+            return reached, (1 if any_sup else 0), len(assertions)
+        claims = payload.get("claims") or ()
+        any_sup = False
+        for c in claims:
+            if isinstance(c, dict):
+                if c.get("target_node_uuid"):
+                    reached.append(c["target_node_uuid"])
+                if c.get("uuid"):
+                    reached.append(c["uuid"])
+                if c.get("superseded_match"):
+                    any_sup = True
+        return reached, (1 if any_sup else 0), len(claims)
+    if tool == "search_passages":
+        passages = payload.get("passages") or ()
+        for p in passages:
+            if isinstance(p, dict):
+                if p.get("uuid"):
+                    reached.append(p["uuid"])
+                if p.get("work"):
+                    reached.append(p["work"])
+        return reached, 0, len(passages)
+    return [], 0, 0
 
 
 def code_fingerprint() -> str:
@@ -215,7 +455,8 @@ def health_payload(server=None) -> dict:
     }
 
 # Read tools registered directly against graphiti_core alongside Wary Engine's typed read tools below.
-# Default `core` profile exposes only `get_status` plus Wary's typed tools; `--tool-profile full` adds LEGACY_READ_TOOLS.
+# Default `core` profile exposes only `get_status` plus Wary's typed tools (12 with links enabled);
+# `--tool-profile full` adds `traverse_graph` and LEGACY_READ_TOOLS (+6 tools = 18 total).
 # restrict() checks at startup that no write tools or unexpected names exist on the MCP server.
 CORE_READ_TOOLS = ("get_status",)
 LEGACY_READ_TOOLS = ("search_nodes", "search_memory_facts", "get_entity_edge", "get_episodes", "get_episode_entities")
@@ -465,25 +706,135 @@ async def source_windows(server, episode_uuids: list[str], before: str | None = 
         return {"error": "Source window lookup failed; retry later."}
 
 
-async def node_read(server, operation, values, **options) -> dict:
+async def node_read(server, operation, values, *, _log_walk: bool = True, **options) -> dict:
     """Shared deterministic node readers, scoped to the initialized group."""
-    import json
     from wary.recall import node_reads
+    walk_log = _walk_log_path() if (_log_walk and operation in ('resolve_nodes', 'get_node_claims', 'get_node_links')) else None
+    started_at = time.perf_counter() if walk_log else 0.0
     group = getattr(getattr(getattr(server, 'config', None), 'graphiti', None), 'group_id', None)
     service = getattr(server, 'graphiti_service', None)
+    seeds = values if (operation in ('get_node_claims', 'get_node_links') and isinstance(values, list)) else []
+    payload: dict
     if not group or service is None:
-        return {'error': 'Node lookup is unavailable until the configured group is initialized.'}
-    try:
-        client = await service.get_client()
-        result = await getattr(node_reads, operation)(client.driver, group, values, **options)
-        return json.loads(json.dumps(result, default=str))
-    except ValueError as exc:
-        from wary.graph.assertion_reader import AssertionCorrespondenceError
-        if isinstance(exc, AssertionCorrespondenceError):
-            return dict(error='Stored assertion correspondence needs review.', anomaly=exc.detail)
-        return {'error': str(exc)}
-    except Exception:
-        return {'error': 'Node lookup failed; retry later.'}
+        payload = {'error': 'Node lookup is unavailable until the configured group is initialized.'}
+    else:
+        try:
+            client = await service.get_client()
+            result = await getattr(node_reads, operation)(client.driver, group, values, **options)
+            payload = json.loads(json.dumps(result, default=str))
+        except ValueError as exc:
+            from wary.graph.assertion_reader import AssertionCorrespondenceError
+            if isinstance(exc, AssertionCorrespondenceError):
+                payload = dict(error='Stored assertion correspondence needs review.', anomaly=exc.detail)
+            else:
+                payload = {'error': str(exc)}
+        except Exception:
+            payload = {'error': 'Node lookup failed; retry later.'}
+    if walk_log:
+        reached, hops, count = _extract_walk_metrics(operation, payload, seed_uuids=seeds)
+        _record_walk_telemetry(
+            walk_log, tool=operation, group=group, seed_uuids=seeds,
+            reached_uuids=reached, hop_count=hops, result_count=count, started_at=started_at,
+        )
+    return payload
+
+
+async def node_resolve(server, names: list[str], *, mode: str = 'exact',
+                       center_node_uuid: str | None = None, limit: int = 10) -> dict:
+    """Resolve stored entities by exact/folded name/alias (`mode='exact'`) or hybrid semantic+lexical+proximity RRF (`mode='hybrid'`)."""
+    from wary.recall import graph_traversal
+
+    walk_log = _walk_log_path()
+    started_at = time.perf_counter() if walk_log else 0.0
+    group = getattr(getattr(getattr(server, 'config', None), 'graphiti', None), 'group_id', None)
+    seeds = [center_node_uuid] if center_node_uuid else []
+    payload: dict
+    if not isinstance(mode, str) or mode not in graph_traversal.RESOLVE_MODES:
+        payload = {'error': f"mode must be one of {', '.join(graph_traversal.RESOLVE_MODES)}."}
+    elif mode == 'exact':
+        payload = await node_read(server, 'resolve_nodes', names, _log_walk=False)
+    else:
+        service = getattr(server, 'graphiti_service', None)
+        if not group or service is None:
+            payload = {'error': 'Node lookup is unavailable until the configured group is initialized.'}
+        else:
+            try:
+                client = await service.get_client()
+                result = await graph_traversal.resolve_nodes_hybrid(
+                    client, group, names, center_node_uuid=center_node_uuid, limit=limit,
+                )
+                payload = json.loads(json.dumps(result, default=str))
+            except ValueError as exc:
+                payload = {'error': str(exc)}
+            except Exception:
+                payload = {'error': 'Hybrid node lookup failed; retry later.'}
+    if walk_log:
+        reached, hops, count = _extract_walk_metrics('resolve_nodes', payload, seed_uuids=seeds)
+        _record_walk_telemetry(
+            walk_log, tool='resolve_nodes', group=group, seed_uuids=seeds,
+            reached_uuids=reached, hop_count=hops, result_count=count, started_at=started_at,
+        )
+    return payload
+
+
+async def graph_traverse(
+    server,
+    *,
+    mode: str = 'neighborhood',
+    seed_node_uuids: list[str] | None = None,
+    target_node_uuids: list[str] | None = None,
+    claim_id: str | None = None,
+    conversation_id: str | None = None,
+    episode_uuid: str | None = None,
+    hops: int | None = None,
+    kinds: list[str] | None = None,
+    history: bool = False,
+    before: str | None = None,
+    limit: int = 25,
+    offset: int = 0,
+) -> dict:
+    """Read-only multi-hop traversal, hub-excluded bridges, bidirectional claim lineage, or conversation digest."""
+    from wary.recall import graph_traversal
+
+    walk_log = _walk_log_path()
+    started_at = time.perf_counter() if walk_log else 0.0
+    group = getattr(getattr(getattr(server, 'config', None), 'graphiti', None), 'group_id', None)
+    service = getattr(server, 'graphiti_service', None)
+    seeds: list[str] = []
+    if isinstance(seed_node_uuids, list):
+        seeds.extend(seed_node_uuids)
+    if isinstance(target_node_uuids, list):
+        seeds.extend(target_node_uuids)
+    if isinstance(claim_id, str):
+        seeds.append(claim_id)
+    if isinstance(episode_uuid, str):
+        seeds.append(episode_uuid)
+    payload: dict
+    if not group or service is None:
+        payload = {'error': 'Graph traversal is unavailable until the configured group is initialized.'}
+    else:
+        try:
+            client = await service.get_client()
+            result = await graph_traversal.traverse(
+                client.driver, group,
+                mode=mode, seed_node_uuids=seed_node_uuids, target_node_uuids=target_node_uuids,
+                claim_id=claim_id, conversation_id=conversation_id, episode_uuid=episode_uuid,
+                hops=hops, kinds=kinds, history=history, before=before, limit=limit, offset=offset,
+            )
+            payload = json.loads(json.dumps(result, default=str))
+        except ValueError as exc:
+            payload = {'error': str(exc)}
+        except Exception:
+            payload = {'error': 'Graph traversal failed; retry later.'}
+    if walk_log:
+        reached, hop_count, count = _extract_walk_metrics(
+            'traverse_graph', payload, seed_uuids=seeds, extra={'mode': mode},
+        )
+        _record_walk_telemetry(
+            walk_log, tool='traverse_graph', group=group, seed_uuids=seeds,
+            reached_uuids=reached, hop_count=hop_count, result_count=count, started_at=started_at,
+        )
+    return payload
 
 
 MAX_SEARCH_QUERY_CHARS = 2000
@@ -492,40 +843,52 @@ MAX_SEARCH_QUERY_CHARS = 2000
 async def claim_search(server, query, limit=10, history=False, kind=None, before=None, rerank=True, project=None,
                        group_assertions=False, exclude_kinds: list[str] | None = None) -> dict:
     """Accepted records (contract wary-record and the side passes in records.SERVED) in the configured group only, with authorship, adoption and evidence."""
-    import json
     from wary.graph import records
 
+    walk_log = _walk_log_path()
+    started_at = time.perf_counter() if walk_log else 0.0
+    config = getattr(server, "config", None)
+    group = getattr(getattr(config, "graphiti", None), "group_id", None)
+    seeds = [project] if isinstance(project, str) else []
+
+    def _finish(result_payload: dict) -> dict:
+        if walk_log:
+            reached, hops, count = _extract_walk_metrics("search_claims", result_payload, seed_uuids=seeds)
+            _record_walk_telemetry(
+                walk_log, tool="search_claims", group=group, seed_uuids=seeds,
+                reached_uuids=reached, hop_count=hops, result_count=count, started_at=started_at,
+            )
+        return result_payload
+
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_SEARCH_QUERY_CHARS:
-        return {"error": f"Query must be a non-empty string of at most {MAX_SEARCH_QUERY_CHARS} characters."}
+        return _finish({"error": f"Query must be a non-empty string of at most {MAX_SEARCH_QUERY_CHARS} characters."})
     if type(limit) is not int or not 1 <= limit <= 50:
-        return {"error": "Limit must be an integer between 1 and 50."}
+        return _finish({"error": "Limit must be an integer between 1 and 50."})
     if type(group_assertions) is not bool:
-        return {"error": "group_assertions must be a boolean."}
+        return _finish({"error": "group_assertions must be a boolean."})
     from wary.recall import project_scope
     try:
         project_scope.request(project)
     except ValueError as exc:
-        return {"error": str(exc)}
+        return _finish({"error": str(exc)})
     if project is not None and not project_scope.enabled():
-        return dict(error='Project-scoped search is disabled in this reader process.',
-                    retrieval=dict(project_scope=project_scope.disabled(project)))
+        return _finish(dict(error='Project-scoped search is disabled in this reader process.',
+                            retrieval=dict(project_scope=project_scope.disabled(project))))
     allowed = records.LIBRARIAN_KINDS
     if kind is not None and exclude_kinds is not None:
-        return {"error": "Specify either kind or exclude_kinds."}
+        return _finish({"error": "Specify either kind or exclude_kinds."})
     if kind is not None and kind not in allowed:
-        return {"error": f"Kind must be one of {', '.join(allowed)}."}
+        return _finish({"error": f"Kind must be one of {', '.join(allowed)}."})
     if exclude_kinds is not None and (not isinstance(exclude_kinds, list) or any(k not in allowed for k in exclude_kinds)):
-        return {"error": f"exclude_kinds must be a list drawn from {', '.join(allowed)}."}
+        return _finish({"error": f"exclude_kinds must be a list drawn from {', '.join(allowed)}."})
     if before is not None:
         try:
             before = normalize_before(before)
         except ValueError as exc:
-            return {"error": str(exc)}
-    config = getattr(server, "config", None)
-    group = getattr(getattr(config, "graphiti", None), "group_id", None)
+            return _finish({"error": str(exc)})
     service = getattr(server, "graphiti_service", None)
     if not group or service is None:
-        return {"error": "Claim search is unavailable until the configured group is initialized."}
+        return _finish({"error": "Claim search is unavailable until the configured group is initialized."})
     try:
         client = await service.get_client()
         trace = {}
@@ -534,15 +897,15 @@ async def claim_search(server, query, limit=10, history=False, kind=None, before
                                            **(dict(project=project) if project is not None else {}),
                                            **(dict(group_assertions=True) if group_assertions else {}))
         payload = claims if group_assertions else dict(claims=claims)
-        return json.loads(json.dumps(dict(group=group, **payload, retrieval=trace), default=str))
+        return _finish(json.loads(json.dumps(dict(group=group, **payload, retrieval=trace), default=str)))
     except records.ClaimScoringError as exc:
-        return dict(error=str(exc), status='reranker-unavailable')
+        return _finish(dict(error=str(exc), status='reranker-unavailable'))
     except Exception as exc:
         if group_assertions:
             from wary.graph.assertion_reader import AssertionCorrespondenceError
             if isinstance(exc, AssertionCorrespondenceError):
-                return dict(error='Stored assertion correspondence needs review.', anomaly=exc.detail)
-        return {"error": "Claim search failed; retry later."}
+                return _finish(dict(error='Stored assertion correspondence needs review.', anomaly=exc.detail))
+        return _finish({"error": "Claim search failed; retry later."})
 
 
 EPISODE_SEARCH_DEFAULT_CHARS = 1_500
@@ -650,32 +1013,46 @@ async def episode_search(server, query, limit=5, before=None, max_chars=EPISODE_
 
 async def passage_search(server, query, limit=3, before=None) -> dict:
     """Passages of saved articles in the configured group, best per work, with who saved it when."""
-    import json
+    walk_log = _walk_log_path()
+    started_at = time.perf_counter() if walk_log else 0.0
+    config = getattr(server, "config", None)
+    group = getattr(getattr(config, "graphiti", None), "group_id", None)
+
+    def _finish(result_payload: dict) -> dict:
+        if walk_log:
+            reached, hops, count = _extract_walk_metrics("search_passages", result_payload, seed_uuids=[])
+            _record_walk_telemetry(
+                walk_log, tool="search_passages", group=group, seed_uuids=[],
+                reached_uuids=reached, hop_count=hops, result_count=count, started_at=started_at,
+            )
+        return result_payload
+
     try:
         links = owner.load_optional_extension('links')
     except ImportError:
-        return {"error": "Passage search is unavailable; links module is not installed."}
+        try:
+            links = importlib.import_module('wary.extract.links')
+        except ImportError:
+            return _finish({"error": "Passage search is unavailable; links module is not installed."})
 
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_SEARCH_QUERY_CHARS:
-        return {"error": f"Query must be a non-empty string of at most {MAX_SEARCH_QUERY_CHARS} characters."}
+        return _finish({"error": f"Query must be a non-empty string of at most {MAX_SEARCH_QUERY_CHARS} characters."})
     if type(limit) is not int or not 1 <= limit <= 10:
-        return {"error": "Limit must be an integer between 1 and 10."}
+        return _finish({"error": "Limit must be an integer between 1 and 10."})
     if before is not None:
         try:
             before = normalize_before(before)
         except ValueError as exc:
-            return {"error": str(exc)}
-    config = getattr(server, "config", None)
-    group = getattr(getattr(config, "graphiti", None), "group_id", None)
+            return _finish({"error": str(exc)})
     service = getattr(server, "graphiti_service", None)
     if not group or service is None:
-        return {"error": "Passage search is unavailable until the configured group is initialized."}
+        return _finish({"error": "Passage search is unavailable until the configured group is initialized."})
     try:
         client = await service.get_client()
         found = await links.read_passages(client, group, query, limit=limit, before=before)
-        return json.loads(json.dumps(dict(group=group, passages=found), default=str))
+        return _finish(json.loads(json.dumps(dict(group=group, passages=found), default=str)))
     except Exception:
-        return {"error": "Passage search failed; retry later."}
+        return _finish({"error": "Passage search failed; retry later."})
 
 
 async def artifact_search(server, query, limit=3, before=None) -> dict:
@@ -836,9 +1213,11 @@ def restrict(server, *, tool_profile: str | None = None) -> None:
         return await source_windows(server, episode_uuids, before, position=position)
 
     @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-    async def resolve_nodes(names: list[str]) -> dict:
-        """Exact case-insensitive lookup of 1-50 stored node names/aliases in this group (no fuzzy match)."""
-        return await node_read(server, 'resolve_nodes', names)
+    async def resolve_nodes(names: list[str], mode: str = "exact",
+                            center_node_uuid: str | None = None, limit: int = 10) -> dict:
+        """Case-insensitive lookup: mode='exact' (1-50 names/aliases, folded fallback + near_matches)
+        or 'hybrid' (1-10 semantic + lexical + optional center_node_uuid proximity queries)."""
+        return await node_resolve(server, names, mode=mode, center_node_uuid=center_node_uuid, limit=limit)
 
     @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def resolve_mentions(texts: list[str]) -> dict:
@@ -851,6 +1230,29 @@ def restrict(server, *, tool_profile: str | None = None) -> None:
         """Read assistant-family, project-placement, and reviewed containment links (withheld when before is set)."""
         return await node_read(server, 'get_node_links', node_uuids, before=before,
                                include_incoming_members=include_incoming_members)
+
+    if profile == "full":
+        @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+        async def traverse_graph(mode: str = "neighborhood",
+                                 seed_node_uuids: list[str] | None = None,
+                                 target_node_uuids: list[str] | None = None,
+                                 claim_id: str | None = None,
+                                 conversation_id: str | None = None,
+                                 episode_uuid: str | None = None,
+                                 hops: int | None = None,
+                                 kinds: list[str] | None = None,
+                                 history: bool = False,
+                                 before: str | None = None,
+                                 limit: int = 25,
+                                 offset: int = 0) -> dict:
+            """Read-only graph traversal: mode='neighborhood' (1-3 hop PPR subgraph with hub barriers),
+            'bridges' (1-4 hop hub-excluded paths + co-conversation islands), 'claim_chain' (bidirectional
+            supersession/refinement lineage by claim_id), or 'conversation' (chronological claim/artifact spine)."""
+            return await graph_traverse(
+                server, mode=mode, seed_node_uuids=seed_node_uuids, target_node_uuids=target_node_uuids,
+                claim_id=claim_id, conversation_id=conversation_id, episode_uuid=episode_uuid,
+                hops=hops, kinds=kinds, history=history, before=before, limit=limit, offset=offset,
+            )
 
     @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def get_node_claims(node_uuids: list[str], kinds: list[str] | None = None,
@@ -885,7 +1287,7 @@ def restrict(server, *, tool_profile: str | None = None) -> None:
         return await episode_search(server, query, limit=limit, before=before, max_chars=max_chars,
                                     conversation_id=conversation_id)
 
-    if owner.has_optional_extension('links'):
+    if _links_enabled():
         @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
         async def search_passages(query: str, limit: int = 3, before: str | None = None) -> dict:
             """Search saved-link article text by meaning and keyword (reference text, not owner views). Optional ISO before."""
@@ -975,8 +1377,27 @@ def _edge_dt(value):
     return value
 
 
+def _format_graph_watermark(value) -> str | None:
+    """Format the group's latest node created_at timestamp as an ISO-8601 string or None.
+
+    The watermark covers all nodes in the pinned group (matching ``group_nodes``).
+    """
+    if value is None:
+        return None
+    iso_format = getattr(value, "iso_format", None)
+    if callable(iso_format):
+        formatted = iso_format()
+        return str(formatted).strip() or None if formatted is not None else None
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        formatted = isoformat()
+        return str(formatted).strip() or None if formatted is not None else None
+    text = str(value).strip()
+    return text or None
+
+
 def register_read_tools(server, *, tool_profile: str | None = None) -> None:
-    """Register allowlisted Graphiti read tools for the active profile (`core`: get_status; `full`: +5 legacy tools)."""
+    """Register allowlisted Graphiti read tools for the active profile (`core`: get_status; `full`: +5 legacy tools, alongside `traverse_graph` registered in `restrict()`)."""
     profile = resolve_tool_profile(server, tool_profile)
 
     @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -991,12 +1412,19 @@ def register_read_tools(server, *, tool_profile: str | None = None) -> None:
             if err:
                 return err
             rows, _, _ = await client.driver.execute_query(
-                'MATCH (n {group_id:$group}) RETURN count(n) AS n', group=group, routing_='r')
+                'MATCH (n {group_id:$group}) RETURN count(n) AS n, max(n.created_at) AS latest_created_at',
+                group=group,
+                routing_='r',
+            )
+            row = rows[0] if rows else {}
+            group_nodes = row['n'] if rows else 0
+            graph_watermark = _format_graph_watermark(row.get('latest_created_at'))
             provider_name = svc.config.database.provider
             resolved = getattr(svc, 'resolved_neo4j_target', None) or {}
             target_uri = resolved.get('uri') or svc.config.database.providers.neo4j.uri
             target_db = resolved.get('database') or client.driver._database
-            return dict(status="ok", group=group, database=target_db, group_nodes=rows[0]['n'],
+            return dict(status="ok", group=group, database=target_db, group_nodes=group_nodes,
+                        graph_watermark=graph_watermark,
                         target_id=owner.neo4j_target_id(dict(
                             uri=target_uri,
                             database=target_db)) if provider_name == 'neo4j' else None,
@@ -1407,7 +1835,7 @@ async def _run_server() -> None:
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--tool-profile", choices=list(TOOL_PROFILES),
-                        help="Exposed MCP tool surface: core (default, typed Wary tools) or full (+5 legacy Graphiti read tools)")
+                        help="Exposed MCP tool surface: core (default, typed Wary tools) or full (+traverse_graph and 5 legacy Graphiti read tools)")
     parser.add_argument("--llm-provider")
     parser.add_argument("--api-key", help="Credential for the selected LLM endpoint")
     parser.add_argument("--embedder-provider")

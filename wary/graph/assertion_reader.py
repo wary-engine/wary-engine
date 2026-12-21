@@ -133,7 +133,7 @@ async def read_grouped(driver, group, candidates, *, contracts, render, limit=10
         return grouped_leaves([], [], {}, limit=limit, candidate_window=candidate_window)
     from graphiti_core.edges import get_entity_edge_from_record
     from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
-    from wary.recall import canonical_search
+    from wary.recall import canonical_search, supersession
 
     async def metadata(logicals):
         rows, _, _ = await driver.execute_query(
@@ -184,6 +184,8 @@ async def read_grouped(driver, group, candidates, *, contracts, render, limit=10
         ' RETURN ' + get_entity_edge_return_query(driver.provider) +
         ' ORDER BY e.uuid', **args, routing_='r')
     hydrated = [leaf for row in rows if (leaf := render(get_entity_edge_from_record(row, driver.provider))) is not None]
+    if not history:
+        hydrated = [leaf for leaf in hydrated if not supersession.is_actively_superseded(leaf.get('relations'), before=before)]
     # Separate queries can observe a transition between search and hydration. Never
     # retain an old candidate merely because it was eligible in the earlier query.
     eligible_ids = {leaf['uuid'] for leaf in hydrated}

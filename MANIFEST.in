@@ -34,6 +34,7 @@ include example/Lantern-source-receipt.md
 include example/lantern-example.json
 include example/run.py
 include screen/rules.txt
+include server.json
 include scripts/Run-Reconcile.ps1
 include scripts/Start-Serve.ps1
 include scripts/check_no_push.py

@@ -801,7 +801,9 @@ def _stored_cycle_exception(packet_id: str, pmeta: dict, node_uuids: list[str], 
 
 def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict],
                            sources: dict[str, list[dict]],
-                           source_label: str, backup_path: Path, *, project_topology=None):
+                           source_label: str, backup_path: Path, *, project_topology=None,
+                           excluded_packets: list[str] | None = None,
+                           unmatched_exclude_packets: list[str] | None = None):
     """Validate and prepare one packet's executable operations in isolation so any blocker stays localized."""
     exec_decisions = [
         d for d in decisions
@@ -970,6 +972,10 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
         existing_backup=str(backup_path.resolve()),
         topology='complete-group-part-of',
     )
+    if excluded_packets or unmatched_exclude_packets:
+        source_meta['excluded_packets'] = sorted(dict.fromkeys(excluded_packets or ()))
+        if unmatched_exclude_packets:
+            source_meta['unmatched_exclude_packets'] = sorted(dict.fromkeys(unmatched_exclude_packets))
     prepared = fold_mod.prepare_reviewed_plan(
         manifest, sources, cc_decisions, read, source_meta,
         reviewed_operations=operations,
@@ -1044,7 +1050,42 @@ def _withdraw_stage(staged: Path) -> None:
     (staged / 'staged_summary.json').unlink(missing_ok=True)
 
 
+def _load_excluded_packet_ids(exclude_packets=None, exclude_file=None) -> list[str]:
+    """Parse explicit owner packet exclusions from CLI flags and/or UTF-8 text file(s)."""
+    requested: set[str] = set()
+    raw_flags = [exclude_packets] if isinstance(exclude_packets, str) else list(exclude_packets or [])
+    for entry in raw_flags:
+        if entry is None:
+            continue
+        if not isinstance(entry, str):
+            raise ValueError(f'Expected packet ID string for --exclude-packets, got {entry!r}')
+        for part in entry.split(','):
+            pid = part.strip()
+            if pid:
+                requested.add(pid)
+    raw_files = [exclude_file] if isinstance(exclude_file, (str, Path)) else list(exclude_file or [])
+    for file_item in raw_files:
+        if file_item is None:
+            continue
+        path = Path(file_item)
+        if not path.is_file():
+            raise SystemExit(f'Exclude file not found: {path}')
+        for line in path.read_text(encoding='utf-8-sig').splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if ' #' in stripped or '\t#' in stripped:
+                stripped = re.split(r'\s+#', stripped, maxsplit=1)[0].strip()
+            if stripped:
+                requested.add(stripped)
+    return sorted(requested)
+
+
 def cmd_stage(args):
+    requested_excludes = _load_excluded_packet_ids(
+        getattr(args, 'exclude_packets', None),
+        getattr(args, 'exclude_file', None),
+    )
     req = _active_owner_yield()
     if req is not None:
         summary = _yield_summary('stage', req, workspace=_display_path(Path(args.workspace)))
@@ -1060,7 +1101,7 @@ def cmd_stage(args):
         # Withdraw the prior publication before inspecting a single packet. A failed
         # or interrupted replacement can never leave its predecessor executable.
         _withdraw_stage(staged)
-        return _stage_locked(args)
+        return _stage_locked(args, requested_excludes=requested_excludes)
 
 
 def _publish_json(path, value):
@@ -1073,7 +1114,15 @@ def _publish_json(path, value):
         temp.unlink(missing_ok=True)
 
 
-def _stage_locked(args):
+def _stage_locked(args, *, requested_excludes: list[str] | None = None):
+    if requested_excludes is None:
+        requested_excludes = _load_excluded_packet_ids(
+            getattr(args, 'exclude_packets', None),
+            getattr(args, 'exclude_file', None),
+        )
+    requested_exclude_set = set(requested_excludes)
+    matched_excludes: set[str] = set()
+    applied_pids: set[str] = set()
     scope = _scope()
     ws = Path(args.workspace)
     runs_root = ws / 'runs'
@@ -1121,12 +1170,18 @@ def _stage_locked(args):
                 summary = _yield_summary('stage', req, workspace=_display_path(ws), inspected_packets=inspected_packets)
                 print(json.dumps(summary, indent=2))
                 return summary
+            if not pdir.is_dir():
+                continue
+            pid = pdir.name
             if (pdir / 'applied.json').exists():
                 applied = json.loads((pdir / 'applied.json').read_text(encoding='utf-8'))
                 scope_verified = _check_scope(applied, scope) and scope_verified
                 already_applied_packets += 1
+                applied_pids.add(pid)
                 continue
-            pid = pdir.name
+            if pid in requested_exclude_set:
+                matched_excludes.add(pid)
+                continue
             pmeta = pkt_meta_by_id.get(pid, {'packet_id': pid, 'focus_title': pid, 'kind': 'unknown'})
             pass_results = [(p, _pass_result(p)) for p in _active_passes(pdir)]
             if pkt_meta_by_id and pid not in pkt_meta_by_id and all(
@@ -1298,6 +1353,13 @@ def _stage_locked(args):
             elif outcome['status'] == 'ready':
                 ready_bundles.append(dict(packet=pmeta, **outcome))
 
+        for ex in prior_exceptions.values():
+            pid = ex.get('packet_id')
+            if pid and pid in requested_exclude_set and pid not in applied_pids:
+                matched_excludes.add(pid)
+        excluded_packets = sorted(matched_excludes)
+        unmatched_exclude_packets = sorted(requested_exclude_set - matched_excludes)
+
         # Combine non-overlapping ready bundles into one unified staged `plan.json`
         req = _active_owner_yield()
         if req is not None:
@@ -1348,6 +1410,8 @@ def _stage_locked(args):
                     fold_mod, session, {'packet_id': 'combined-staged'},
                     all_exec_decisions, merged_sources,
                     f'staged-batch:{ws.name}', backup_path, project_topology=project_topology,
+                    excluded_packets=excluded_packets,
+                    unmatched_exclude_packets=unmatched_exclude_packets,
                 )
             except (cc.CorrespondenceRefused, fold_mod.rc.Refused, ValueError) as exc:
                 unified = dict(status='exception', reason=str(exc))
@@ -1374,7 +1438,7 @@ def _stage_locked(args):
     merged_exc_map = {}
     for exc_id, ex in prior_exceptions.items():
         pid = ex.get('packet_id')
-        if pid in evaluated_pids:
+        if pid in evaluated_pids or pid in matched_excludes:
             continue
         if ex.get('category') == 'stale_node_inventory':
             archived_stale[exc_id] = ex
@@ -1393,7 +1457,8 @@ def _stage_locked(args):
         merged_exc_map[ex['exception_id']] = ex
     all_exceptions = list(merged_exc_map.values())
     archived_stale_exceptions = [ex for exc_id, ex in archived_stale.items() if exc_id not in merged_exc_map]
-    if any(ex.get('packet_id') not in evaluated_pids for ex in prior_exceptions.values()):
+    if any(ex.get('packet_id') not in evaluated_pids and ex.get('packet_id') not in matched_excludes
+           for ex in prior_exceptions.values()):
         scope_verified = _check_scope(prior_queue, scope) and scope_verified
     # Explicit nulls prevent an unscoped historical pass/exception inheriting a new packet header.
     published_scope = scope if scope_verified else dict.fromkeys(scope)
@@ -1408,6 +1473,7 @@ def _stage_locked(args):
         counts=dict(
             total_packets_in_workspace=len(pkt_meta_by_id),
             packets_previously_applied=already_applied_packets,
+            packets_excluded=len(excluded_packets),
             packets_evaluated_by_model=inspected_packets,
             packets_staged_ready=len(accepted_bundles),
             staged_operations=len(staged_operations_preview),
@@ -1424,6 +1490,8 @@ def _stage_locked(args):
         ),
         plan_digest=(combined_plan or {}).get('plan_digest'),
         plan_path=_display_path(staged_dir / 'plan.json') if combined_plan else None,
+        excluded_packets=excluded_packets,
+        unmatched_exclude_packets=unmatched_exclude_packets,
         operations=staged_operations_preview,
         already_linked_noops=already_linked_noops,
         stale_decisions=stale_decisions,
@@ -1508,6 +1576,16 @@ def _write_markdown_report(path: Path, packets_manifest: dict, summary: dict, ex
               f"- {c.get('transient_gpu_busy_deferred', 0)} Librarian attempts deferred due to GPU contention.",
               f"- {len(summary.get('archived_stale_exceptions', []))} stale exceptions archived.",
               f"- Plan digest `{summary.get('plan_digest') or 'none'}`."]
+    if summary.get('excluded_packets'):
+        lines.append(
+            f"- Explicitly excluded {len(summary['excluded_packets'])} packet(s) by owner request: "
+            + ', '.join(f'`{pid}`' for pid in summary['excluded_packets']) + '.'
+        )
+    if summary.get('unmatched_exclude_packets'):
+        lines.append(
+            f"- Unmatched exclude packet ID(s) not present in unapplied workspace runs: "
+            + ', '.join(f'`{pid}`' for pid in summary['unmatched_exclude_packets']) + '.'
+        )
     if applied:
         receipt = (ROOT / summary['receipt_path']).resolve()
         url = (receipt.relative_to(path.parent.resolve()).as_posix()
@@ -1699,6 +1777,19 @@ def main():
     p_stage = sub.add_parser('stage', help='Tier 3: validate native witnesses, prepare guarded plan & isolate Exception Queue (no DB writes)')
     p_stage.add_argument('--workspace', type=Path, required=True)
     p_stage.add_argument('--backup', type=Path, default=DEFAULT_BACKUP)
+    p_stage.add_argument(
+        '--exclude-packets',
+        action='append',
+        default=[],
+        help='Packet ID(s) to explicitly exclude from staging (comma-separated and/or repeatable).',
+    )
+    p_stage.add_argument(
+        '--exclude-file',
+        type=Path,
+        action='append',
+        default=[],
+        help='UTF-8 text file listing packet IDs to exclude (one per line; blank lines and # comments ignored).',
+    )
     p_stage.set_defaults(func=cmd_stage)
 
     p_apply = sub.add_parser('apply', help='Human apply: --confirm and WARY_NAMED_FOLD_APPROVED must both match the digest')

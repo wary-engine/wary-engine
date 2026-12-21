@@ -26,7 +26,7 @@ Discover the local inference setup before asking the user to choose a route. Run
 
 Then inspect the installation:
 
-- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a54"`) or from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; avoid `pip install .` from a bare GitHub clone during alpha; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
+- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a55"`) or from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a55-py3-none-any.whl[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; avoid `pip install .` from a bare GitHub clone during alpha; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
 - Check effective environment overrides (`WARY_*`, `NEO4J_*`, `GRAPHITI_GROUP_ID`) so an ambient variable does not redirect to another database or group.
 - Run read-only smoke checks (`wary setup --status --json` also reports `seat_auth` sign-in state for detected Claude/Codex CLIs):
 

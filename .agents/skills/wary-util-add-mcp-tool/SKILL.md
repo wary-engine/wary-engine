@@ -18,7 +18,7 @@ Extend Wary Engine's read-only MCP surface (`wary/recall/serve.py`) without wide
 Choose the narrowest visibility gate that fits the tool:
 
 - **Default `core` profile:** Register unconditionally inside `restrict()` only for high-value typed reads every agent needs on Turn 1.
-- **`full` profile only (`--tool-profile full` / `server.tool_profile: full` / `WARY_MCP_TOOL_PROFILE=full`):** Register inside `register_read_tools()` and list in `LEGACY_READ_TOOLS` (verified against `expected_read` in `restrict()`).
+- **`full` profile only (`--tool-profile full` / `server.tool_profile: full` / `WARY_MCP_TOOL_PROFILE=full`):** Register typed Wary full-only tools (such as `traverse_graph`) inside `restrict()` under `if profile == 'full':` (with `expected_read` updated to match), and keep raw Graphiti compatibility tools inside `register_read_tools()` and `LEGACY_READ_TOOLS`.
 - **Optional extension guard:** Gate optional readers behind explicit feature guards (e.g., `_artifacts_enabled()`, `_notes_enabled()`, `owner.has_optional_extension(...)`) so uninstalled features never register tools or bloat Turn 1.
 
 For every registered tool:

@@ -29,6 +29,7 @@ from wary.graph import identity
 from wary.intake import owner
 from wary.graph import person_names
 from wary.recall import selection_representation
+from wary.recall import supersession
 from wary.extract import prepare
 from wary.extract.evidence_spans import quote_origin
 
@@ -628,7 +629,8 @@ def accept(run_dir: Path) -> dict:
         entity_messages = run_dir / 'entity-source-messages.json'
         full = json.loads(entity_messages.read_bytes()) if entity_messages.is_file() else messages
         artifact = apply_graphability(artifact, full)
-    (run_dir / 'accepted.json').write_text(json.dumps(artifact, indent=1, ensure_ascii=False), encoding='utf-8')
+    from wary.intake.process_lock import atomic_write_text
+    atomic_write_text(run_dir / 'accepted.json', json.dumps(artifact, indent=1, ensure_ascii=False))
     return artifact
 
 
@@ -2674,8 +2676,10 @@ async def fill_codex_native_metadata(driver, group, parts, source_type):
 
 async def existing(driver, group, labels_uuids):
     rows, _, _ = await driver.execute_query(
-        'MATCH (n {group_id: $group}) WHERE n.uuid IN $uuids AND (n:Episodic OR n:Entity) RETURN n.uuid AS uuid '
-        'UNION MATCH ()-[e {group_id: $group}]->() WHERE e.uuid IN $uuids RETURN e.uuid AS uuid',
+        'MATCH (n:Episodic {group_id: $group}) WHERE n.uuid IN $uuids RETURN n.uuid AS uuid '
+        'UNION MATCH (n:Entity {group_id: $group}) WHERE n.uuid IN $uuids RETURN n.uuid AS uuid '
+        'UNION MATCH ()-[e:RELATES_TO {group_id: $group}]->() WHERE e.uuid IN $uuids RETURN e.uuid AS uuid '
+        'UNION MATCH ()-[e:MENTIONS {group_id: $group}]->() WHERE e.uuid IN $uuids RETURN e.uuid AS uuid',
         group=group, uuids=labels_uuids)
     return {row['uuid'] for row in rows}
 
@@ -3184,7 +3188,7 @@ def rerank_passage(edge) -> str:
         adopter = owner.display_name_for_role(entry.get('by'))
         head += f", {entry['stance']} by {adopter}" + ('' if entry.get('reviewed') else ' (unreviewed)') + (
             ' (later clarification)' if entry.get('origin') == 'later_clarification' else '')
-    return f'{head}: {edge.fact}'
+    return f'{head}: {edge.fact}' + supersession.rerank_suffix(a.get(owner.prop('relations')))
 
 
 def search_strategy(history=False, before=None):
@@ -3261,9 +3265,26 @@ async def read_claims(client, group: str, query: str, limit: int = 10, history: 
                                                     **(dict(scope=scope, history=history) if scope is not None or history else {}))
     else:
         edges = await _legacy_search_edges(client, group, query, limit, history, kind, before, **exclusions)
+        if not history and client.driver.provider == GraphProvider.NEO4J:
+            from wary.recall import canonical_search
+            logical_prop = owner.prop('logical_id')
+            existing_logicals = {
+                lid for e in edges
+                if isinstance((lid := e.attributes.get(logical_prop)), str) and lid
+            }
+            extra = await canonical_search.follow_superseded_replacements(
+                client, group, query, SERVED, kind, trace, before=before,
+                scope=scope, exclude_kinds=exclude_kinds,
+                existing_logicals=existing_logicals, existing_uuids={e.uuid for e in edges},
+            )
+            if extra:
+                edges = [*edges, *extra]
+    relations_prop = owner.prop('relations')
     edges = [e for e in edges if e.attributes.get(owner.prop('contract')) in SERVED
              and e.attributes.get(owner.prop('committed')) and (history or e.attributes.get(owner.prop('current')))
-             and (not exclude_kinds or e.name not in exclude_kinds)]
+             and (not exclude_kinds or e.name not in exclude_kinds)
+             and (history or not supersession.is_actively_superseded(e.attributes.get(relations_prop), before=before))]
+    superseded_matched_uuids = set((trace.get('superseded_follow') or {}).get('injected_uuids') or ())
     if scope is not None:
         edges = [e for e in edges if project_scope.owns(scope, e.source_node_uuid, e.target_node_uuid,
                                                        e.attributes.get('project_names'))]
@@ -3279,6 +3300,18 @@ async def read_claims(client, group: str, query: str, limit: int = 10, history: 
                 from wary.recall import decision_context
                 source_questions = await decision_context.read_questions(client.driver, group, edges, before)
             edges = [e for e in edges if named_scope.claim_matches(named, claim(e), source_questions.get(e.uuid))]
+    def _reserve_superseded_slots(items: list, max_items: int, is_superseded) -> list:
+        if max_items <= 0 or len(items) <= max_items:
+            return items[:max(0, max_items)]
+        sup = [item for item in items if is_superseded(item)]
+        if not sup:
+            return items[:max_items]
+        sup_ids = {id(item) for item in sup}
+        primary = [item for item in items if id(item) not in sup_ids]
+        reserve = min(len(sup), max(1, max_items // 2))
+        return primary[: max(0, max_items - reserve)] + sup[:reserve]
+
+    ranked = []
     if rerank and edges:
         from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
         if client.cross_encoder is None:
@@ -3287,7 +3320,16 @@ async def read_claims(client, group: str, query: str, limit: int = 10, history: 
         for edge in edges:
             passages.setdefault(rerank_passage(edge), []).append(edge)
         cap = getattr(client.cross_encoder, 'max_passages', None)
-        selected = list(passages) if cap is None else list(passages)[:cap]
+        ordered_passages = list(passages)
+        if cap is None:
+            selected = ordered_passages
+        elif superseded_matched_uuids:
+            selected = _reserve_superseded_slots(
+                ordered_passages, cap,
+                lambda p: any(e.uuid in superseded_matched_uuids for e in passages[p]),
+            )
+        else:
+            selected = ordered_passages[:cap]
         from wary.extract.local_profile import MiniLMReranker, LazyMiniLMReranker
         from wary.recall.hook_retrieve import RECALL_QUESTION
         questions = {}
@@ -3350,11 +3392,16 @@ async def read_claims(client, group: str, query: str, limit: int = 10, history: 
                     scores[uid] = by_passage[passage]
                     selected_questions[uid] = questions[uid]
             edges.sort(key=lambda e: scores[e.uuid], reverse=True)
+    if superseded_matched_uuids and not (rerank and ranked) and limit > 0 and len(edges) > limit:
+        kept_head = _reserve_superseded_slots(edges, limit, lambda e: e.uuid in superseded_matched_uuids)
+        kept_ids = {id(e) for e in kept_head}
+        edges = kept_head + [e for e in edges if id(e) not in kept_ids]
     def rendered(edge):
         leaf = claim(edge)
         if named and scope is None and not named_scope.claim_matches(named, leaf, source_questions.get(edge.uuid)):
             return None  # Group hydration can discover additional, independently sourced revisions.
         return dict(leaf, rerank_score=scores.get(edge.uuid), **score_policy,
+                 **(dict(superseded_match=True) if edge.uuid in superseded_matched_uuids else {}),
                  **(dict(named_scope=named) if named else {}),
                  **(dict(preceding_question=selected_questions[edge.uuid]) if edge.uuid in selected_questions else {}),
                  **(dict(project_match=project_scope.match(scope, edge.source_node_uuid, edge.target_node_uuid,
@@ -3386,8 +3433,9 @@ async def _legacy_search_edges(client, group, query, limit, history, kind, befor
         'AND ($exclude_kinds IS NULL OR NOT (e.name IN $exclude_kinds)) '
         'AND ($before IS NULL OR e.valid_at < datetime($before)) AND ') + published_edge('e') + ' '
         # A record replaced by a later one (relation pass, invalid_at) is history, except when replaying a moment
-        # before its replacement.
+        # before its replacement. Active `suspended_by` links are also excluded when $before is null.
         'AND ($history OR e.invalid_at IS NULL OR ($before IS NOT NULL AND e.invalid_at >= datetime($before))) '
+        'AND ($history OR $before IS NOT NULL OR ' + supersession.suspended_by_exclusion_cypher('e') + ') '
         'RETURN e.uuid AS uuid',
         group=group, contracts=list(SERVED), history=history, kind=kind, before=before,
         exclude_kinds=list(exclude_kinds) if exclude_kinds else None, routing_='r')

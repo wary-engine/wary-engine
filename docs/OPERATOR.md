@@ -15,6 +15,7 @@
 | Share a budget with the reader | [Share an API budget with the reader](#share-an-api-budget-with-the-reader) | Shared ledger path, reservation settlement, and trace scope |
 | Reconcile a changed decision | [Published evidence and correction](#published-evidence-and-correction) | Reviewed pair, changed/remains, current and historical reads |
 | Back up or recover | [Checkpoint and recover](#checkpoint-and-recover) | Scratch parity and source/registry consistency |
+| Export an inspection bundle | [Export OKF or Markdown](#export-okf-or-markdown) | One-way read-only export; human-edited files guarded by SHA-256 |
 | Remove a source from active use | [Withdraw a source](#withdraw-a-source-from-active-use) | New group excludes the source; retained copies accounted for |
 | Audit retention | [Track retained copies](#track-retained-copies) | Data, receipts, snapshots, and external provider copies considered |
 
@@ -92,7 +93,7 @@ Use `wary schedule` to keep all conversations in approved source folders current
 First verify a single import and configure your private screening rules locally via `wary setup --screen` (or edit `data/screen.txt` directly; `wary schedule configure --approve`, `wary schedule run`, and `wary schedule browser-pull` fail closed until active rules are configured or you explicitly confirm `policy: no-confidential-rules` in `data/screen.txt`). Preview a recurring policy from the same state root. Substitute your actual session folders and existing graph target and registry:
 
 ```console
-wary schedule configure --source "codex=C:/Users/YOU/.codex/sessions" --source "claude-code=C:/Users/YOU/.claude/projects" --profile local --group wary-dev-walkthrough --neo4j-uri bolt://127.0.0.1:19187 --neo4j-database neo4j --registry data/state/identity-walkthrough --dollars 0 --calls 80
+wary schedule configure --source "codex=<HOME>/.codex/sessions" --source "claude-code=<HOME>/.claude/projects" --profile local --group wary-dev-walkthrough --neo4j-uri bolt://127.0.0.1:19187 --neo4j-database neo4j --registry data/state/identity-walkthrough --dollars 0 --calls 80
 ```
 
 By default `wary schedule configure` bounds capture to a 30-day rolling monthly window (`--lookback-days 30`) and at most 20 new/changed sources per nightly run (`--max-sources 20`) so a fresh installation does not trigger an unbounded multi-year backfill. Pass `--since YYYY-MM-DD` or `--all-history` only when you explicitly want older history. Review the folders, provider route, destination and daily ingestion allowance. Repeat the command with `--approve` to save the policy. Set `--provider` only when you intend to override the configured extractor. For API inference use `--profile api` and your authorized daily dollar limit. Zero API dollars is appropriate for local or signed-in account extraction; the daily call limit still applies. Durable groups require the [separate destination authorization](#authorize-a-durable-group).
@@ -164,6 +165,10 @@ If an ingest used `--run` outside the state root’s `data` directory, pass that
 Check `parity: true`, matching graph counts and record state, no property or state-file differences, and feedback references that still resolve. Exit status 2 means parity failed. Read a known fact and its evidence from the scratch group. Keep the matching admission manifest and original source bytes alongside the checkpoint under the same access controls. Only restore backups of known origin. A checksum establishes integrity against its accompanying manifest.
 
 Prefer recovery into a fresh group. For a deliberate reset of a durable group, first run `wary reset-group GROUP --confirm GROUP --backup BACKUP_DIR --registry ACTIVE_REGISTRY` to inspect the plan. The backup must match the target database and group and be within the last hour. Use a scratch-verified checkpoint taken while the writer is paused. Add `--apply` only after confirming the whole-group reset and archive scope.
+
+## Export OKF or Markdown
+
+Run `wary export --out DIR --format okf` (or `--format markdown`) to write a one-way, read-only inspection bundle from the configured Neo4j group (`wary/recall/okf_export.py`). Exports apply the same publication, supersession, and `group_id` filters as read-only MCP, protect human-edited target files via SHA-256 manifest checks, and never write back to Neo4j. Add `--include-local-paths` only when you explicitly want local filesystem paths included in the exported notes.
 
 ## Withdraw a source from active use
 

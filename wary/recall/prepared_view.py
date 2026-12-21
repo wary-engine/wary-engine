@@ -330,10 +330,14 @@ def build(driver, topic: str, group: str = G, database: str | None = None) -> di
     for row in via_record_scope:
         found.setdefault(row['edge'], dict(projects=set(), subjects=set(), routes=set()))['routes'].add('record_scope')
     details = run('record_details', "MATCH (a {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(b {group_id:$g}) WHERE r.uuid IN $ids AND " + published_edge('r','$g') + " " + EPISODES +
-                  "RETURN r.uuid AS edge, r.name AS kind, r.fact AS fact, properties(r) AS props, a.name AS subject_a, b.name AS subject_b, eps",
+                  "RETURN r.uuid AS edge, r.name AS kind, r.fact AS fact, r{.*, fact_embedding: null} AS props, a.name AS subject_a, b.name AS subject_b, eps",
                   ids=sorted(found)) if found else []
     deps_part_of = run('dependency_part_of_edges',
-                       "MATCH (x {group_id:$g})-[p:RELATES_TO {group_id:$g, name:'PART_OF'}]->(y:Project {group_id:$g}) WHERE (y.uuid IN $ids OR x.uuid IN $ids) AND " + published_edge('p', '$g') + owner.schema_text(" "
+                       "MATCH (x:Entity {group_id:$g})-[p:RELATES_TO {group_id:$g, name:'PART_OF'}]->(y:Project {group_id:$g}) WHERE y.uuid IN $ids AND " + published_edge('p', '$g') + owner.schema_text(" "
+                       "RETURN p.uuid AS uuid, x.uuid AS source, y.uuid AS target, p.wary_record_id AS record, "
+                       "coalesce(p.wary_current, true) AS current, toString(p.invalid_at) AS invalid_at "
+                       "UNION "
+                       "MATCH (x:Entity {group_id:$g})-[p:RELATES_TO {group_id:$g, name:'PART_OF'}]->(y:Project {group_id:$g}) WHERE x.uuid IN $ids AND ") + published_edge('p', '$g') + owner.schema_text(" "
                        "RETURN p.uuid AS uuid, x.uuid AS source, y.uuid AS target, p.wary_record_id AS record, "
                        "coalesce(p.wary_current, true) AS current, toString(p.invalid_at) AS invalid_at"), ids=project_ids) if project_ids else []
     artifact_eps = sorted({ep['uuid'] for r in details for ep in r['eps'] if ep['uuid']})
@@ -404,7 +408,7 @@ def overlay(driver, view: dict, doc: dict, group: str = G, database: str | None 
     pins = sorted({r['logical'] for r in doc['correspondence']})
     rows = [r.data() for r in driver.execute_query(
         owner.schema_text("MATCH (a {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(b {group_id:$g}) WHERE r.wary_logical_id IN $ids AND ") + CURRENT.format(v='r') + " AND " + published_edge('r','$g') + " " + EPISODES +
-        "RETURN r.uuid AS edge, r.name AS kind, r.fact AS fact, properties(r) AS props, eps", {'g': group, 'ids': pins}, database_=db).records]
+        "RETURN r.uuid AS edge, r.name AS kind, r.fact AS fact, r{.*, fact_embedding: null} AS props, eps", {'g': group, 'ids': pins}, database_=db).records]
     _source_chats(driver, rows, group, db)
     live = {}
     for row in rows:

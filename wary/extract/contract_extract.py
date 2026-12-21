@@ -232,9 +232,8 @@ def spent():
 
 
 def charge(**row):
-    BUDGET['ledger'].parent.mkdir(parents=True, exist_ok=True)
-    with BUDGET['ledger'].open('a', encoding='utf-8') as f:
-        f.write(json.dumps(row) + '\n')
+    from wary.extract import calls as _calls
+    _calls.append_ledger_row(BUDGET['ledger'], row)
 
 
 def cost(usage, tier=None, model=None):

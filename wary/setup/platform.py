@@ -1,7 +1,9 @@
 """Cross-platform host discovery, GPU routing, Neo4j discovery, skill linking, and opt-in CPU ONNX bootstrap."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait as _wait_futures
 import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -16,8 +18,10 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 
@@ -52,9 +56,9 @@ CPU_ONNX_MODELS: dict[str, dict[str, Any]] = {
 }
 
 
-def default_state_root(*, home: Path | None = None) -> Path:
+def default_state_root(*, home: Path | None = None, ignore_env: bool = False) -> Path:
     """Canonical per-user Wary installation/state root across Windows, macOS, and Linux."""
-    if home is None:
+    if home is None and not ignore_env:
         env_root = (os.environ.get("WARY_STATE_ROOT") or "").strip()
         if env_root:
             return Path(env_root).expanduser().resolve()
@@ -124,15 +128,19 @@ def install_cli_shim(state_root: Path, *, python_exe: Path | None = None) -> Pat
         target_cmd = f"{_windows_wary_target_cmd(py)} %*"
         shim = bin_dir / "wary.cmd"
         shim.write_text(
-            f'@echo off\r\nREM Wary Engine CLI launcher\r\nsetlocal\r\nif not defined WARY_STATE_ROOT set "WARY_STATE_ROOT={_escape_cmd_percent(str(resolved_state))}"\r\n{target_cmd}\r\n',
+            f'@echo off\r\nchcp 65001 >nul\r\nREM Wary Engine CLI launcher\r\nsetlocal\r\nif not defined WARY_STATE_ROOT set "WARY_STATE_ROOT={_escape_cmd_percent(str(resolved_state))}"\r\n{target_cmd}\r\n',
             encoding="utf-8",
+            newline="",
         )
         return shim
+    import shlex
     wary_bin = py.parent / "wary"
-    target_cmd = f'exec "{wary_bin}" "$@"' if wary_bin.is_file() else f'exec "{py}" -m wary "$@"'
+    target_cmd = f'exec {shlex.quote(str(wary_bin))} "$@"' if wary_bin.is_file() else f'exec {shlex.quote(str(py))} -m wary "$@"'
     shim = bin_dir / "wary"
     shim.write_text(
-        f'#!/bin/sh\n# Wary Engine CLI launcher\nexport WARY_STATE_ROOT="${{WARY_STATE_ROOT:-{resolved_state}}}"\n{target_cmd}\n',
+        '#!/bin/sh\n# Wary Engine CLI launcher\n'
+        f'if [ -z "${{WARY_STATE_ROOT:-}}" ]; then export WARY_STATE_ROOT={shlex.quote(str(resolved_state))}; fi\n'
+        f'{target_cmd}\n',
         encoding="utf-8",
     )
     shim.chmod(0o755)
@@ -661,64 +669,1184 @@ def detect_gpu() -> dict[str, Any]:
     }
 
 
-def _probe_local_llm_http(url: str, *, timeout: float = 0.25, api_key: str | None = None) -> bool:
-    """Verify a loopback LLM API responds HTTP 200 with at least one loaded/available model (no redirects or proxies)."""
-    try:
-        parsed = urlsplit(url)
-        host = (parsed.hostname or "").strip().lower()
-        if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
-            return False
-        headers = {"Accept": "application/json", "User-Agent": "WaryEngine-Setup/1.0"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        req = Request(url, headers=headers)
-        with _open_loopback(req, timeout=timeout) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return False
-            payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
-            if isinstance(payload, dict):
-                if isinstance(payload.get("data"), list):
-                    return len(payload["data"]) > 0
-                if isinstance(payload.get("models"), list):
-                    return len(payload["models"]) > 0
-                return False
-            return isinstance(payload, list) and len(payload) > 0
-    except Exception:
+_DISALLOWED_LOCAL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+_MAX_LOCAL_DISCOVERY_BYTES = 524_288  # 512 KiB cap per loopback discovery response
+_LOCAL_DISCOVERY_DEFAULT_TIMEOUT = 0.75
+_LOCAL_DISCOVERY_WALL_BUDGET = 2.5
+_OLLAMA_SHOW_CAP = 16
+_LLAMA_ROUTER_PROPS_CAP = 8
+_LLAMA_META_KEYS = frozenset({"n_ctx_train", "vocab_type", "n_embd", "n_params", "n_vocab"})
+_LLAMA_EMBED_FLAGS = frozenset({
+    "--embedding",
+    "--embeddings",
+    "--embedding=1",
+    "--embedding=true",
+    "--embeddings=1",
+    "--embeddings=true",
+})
+_EMBEDDING_FAMILY_SUBSTRS = ("bert", "bge", "mxbai", "minilm", "nomic-embed", "snowflake-arctic-embed")
+_EMBEDDING_FAMILY_EXACT_OR_PREFIX = ("e5", "gte")
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _clean_model_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if not candidate or _DISALLOWED_LOCAL_CTRL_RE.search(candidate):
+        return None
+    return candidate
+
+
+def _is_embedding_family(details: Any) -> bool:
+    """Detect embedding-only model families (e.g. Ollama <0.6.4 fallback without capabilities[])."""
+    if not isinstance(details, dict):
         return False
+    families: list[str] = []
+    fam = details.get("family")
+    if isinstance(fam, str) and fam.strip():
+        families.append(fam.strip().lower())
+    raw_fams = details.get("families")
+    if isinstance(raw_fams, list):
+        for item in raw_fams:
+            if isinstance(item, str) and item.strip():
+                families.append(item.strip().lower())
+    for name in families:
+        if any(sub in name for sub in _EMBEDDING_FAMILY_SUBSTRS):
+            return True
+        if any(name == p or name.startswith(f"{p}-") or name.startswith(f"{p}_") for p in _EMBEDDING_FAMILY_EXACT_OR_PREFIX):
+            return True
+    return False
 
 
-def detect_local_llm_runtime(*, timeout: float = 0.25) -> dict[str, Any]:
-    """Probe whether a loopback OpenAI-compatible or Ollama LLM API is responding with at least one model."""
-    configured_url = (os.environ.get("WARY_LOCAL_LLM_URL") or "").strip() or None
-    configured_key = (os.environ.get("WARY_LOCAL_LLM_API_KEY") or "").strip() or "local-loopback"
-    targets: list[tuple[str, str, tuple[str, ...], str]] = []
+def _is_connection_refused_error(exc: BaseException) -> bool:
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ConnectionRefusedError):
+            return True
+        if isinstance(reason, OSError) and getattr(reason, "errno", None) in (errno.ECONNREFUSED, 10061, 61, 111):
+            return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.ECONNREFUSED, 10061, 61, 111):
+        return True
+    return False
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+    return False
+
+
+def _extract_local_model_ids(payload: Any, *, max_models: int = 50) -> list[str]:
+    """Extract ordered, deduplicated model IDs from OpenAI `/v1/models`, LM Studio, or Ollama `/api/tags` JSON payloads."""
+    candidate_lists: list[list[Any]] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            candidate_lists.append(payload["data"])
+        if isinstance(payload.get("models"), list):
+            candidate_lists.append(payload["models"])
+        if not candidate_lists:
+            return []
+    elif isinstance(payload, list):
+        candidate_lists.append(payload)
+    else:
+        return []
+    models: list[str] = []
     seen: set[str] = set()
-    if configured_url:
-        parsed = urlsplit(configured_url)
-        host = (parsed.hostname or "").strip().lower()
+    for raw_items in candidate_lists:
+        for item in raw_items:
+            candidate: str | None = None
+            if isinstance(item, str):
+                candidate = _clean_model_id(item)
+            elif isinstance(item, dict):
+                for key in ("id", "key", "name", "model"):
+                    val = _clean_model_id(item.get(key))
+                    if val:
+                        candidate = val
+                        break
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                models.append(candidate)
+                if len(models) >= max_models:
+                    return models
+        if models:
+            break
+    return models
+
+
+def _classify_local_llm_endpoint(
+    base_url: str,
+    *,
+    configured: bool = False,
+    api_base: str | None = None,
+    detected_kind: str | None = None,
+) -> tuple[str, str]:
+    """Return `(server_kind, openai_compatible_api_base)` from response-signature classification (never port guessing)."""
+    cleaned = base_url.rstrip("/")
+    kind = detected_kind or ("configured" if configured else "openai-compatible")
+    if api_base:
+        return kind, api_base.rstrip("/")
+    if cleaned.endswith("/v1"):
+        resolved_base = cleaned
+    elif cleaned.endswith("/api/tags"):
+        resolved_base = cleaned[: -len("/api/tags")] + "/v1"
+    else:
+        resolved_base = f"{cleaned}/v1"
+    return kind, resolved_base
+
+
+def _configured_local_llm_probes(configured_url: str) -> tuple[str, tuple[tuple[str, str], ...], tuple[str, int]] | None:
+    """Validate a configured loopback LLM URL and derive ordered `(probe_url, api_base)` pairs."""
+    if not configured_url or _DISALLOWED_LOCAL_CTRL_RE.search(configured_url) or any(ch.isspace() for ch in configured_url):
+        return None
+    parsed = urlsplit(configured_url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if host in ("127.0.0.1", "localhost", "::1") and port:
-            base = configured_url.rstrip("/")
-            probe_urls = (f"{base}/models",) if base.endswith("/v1") else (f"{base}/v1/models", f"{base}/api/tags")
-            seen.add(base)
-            targets.append((base, configured_url, probe_urls, configured_key))
-    for base, probe_urls in (
-        ("http://127.0.0.1:18082", ("http://127.0.0.1:18082/v1/models",)),
-        ("http://127.0.0.1:11434", ("http://127.0.0.1:11434/api/tags", "http://127.0.0.1:11434/v1/models")),
-        ("http://127.0.0.1:1234", ("http://127.0.0.1:1234/v1/models",)),
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+
+    base = configured_url.rstrip("/")
+    for suffix in ("/chat/completions", "/responses"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)].rstrip("/")
+            break
+
+    origin_key = ("127.0.0.1" if host == "localhost" else host, port)
+    path_only = urlsplit(base).path.rstrip("/")
+    if path_only.endswith("/api/tags"):
+        root = base[: -len("/api/tags")].rstrip("/")
+        probes = ((base, f"{root}/v1"), (f"{root}/v1/models", f"{root}/v1"))
+    elif path_only.endswith("/models"):
+        api_base = base[: -len("/models")].rstrip("/")
+        probes = ((base, api_base),)
+    elif path_only.endswith("/v1"):
+        probes = ((f"{base}/models", base),)
+    elif path_only:
+        probes = ((f"{base}/models", base), (f"{base}/v1/models", f"{base}/v1"))
+    else:
+        probes = ((f"{base}/v1/models", f"{base}/v1"), (f"{base}/api/tags", f"{base}/v1"))
+    return base, probes, origin_key
+
+
+def _probe_loopback_json(
+    url: str,
+    *,
+    timeout: float = _LOCAL_DISCOVERY_DEFAULT_TIMEOUT,
+    api_key: str | None = None,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    deadline: float | None = None,
+    query_params: dict[str, str] | None = None,
+) -> tuple[str, int | None, Any]:
+    """Perform a single loopback JSON probe with strict origin/body/content-type guards.
+
+    Returns `(outcome, http_status, payload)` where `outcome` is one of:
+    `ok`, `auth_required`, `loading`, `not_found`, `http_error`, `non_json`, `refused`, `timeout`, `error`.
+    Never sends an `Authorization` header unless `api_key` is explicitly provided and non-empty.
+    """
+    if not url or _DISALLOWED_LOCAL_CTRL_RE.search(url) or any(ch.isspace() for ch in url):
+        return "error", None, None
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+        return "error", None, None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return "error", None, None
+
+    eff_timeout = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.01:
+            return "timeout", None, None
+        eff_timeout = min(timeout, remaining)
+
+    target_url = url
+    if query_params:
+        qs = "&".join(f"{quote(str(k), safe='')}={quote(str(v), safe='')}" for k, v in query_params.items())
+        target_url = f"{url}?{qs}"
+
+    headers = {"Accept": "application/json", "User-Agent": "WaryEngine-Setup/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data: bytes | None = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=True).encode("utf-8")
+
+    def _is_html_headers(hdrs: Any) -> bool:
+        if hdrs is None:
+            return False
+        getter = getattr(hdrs, "get", None)
+        if not callable(getter):
+            return False
+        ctype = str(getter("Content-Type") or "").split(";", 1)[0].strip().lower()
+        return ctype in ("text/html", "application/xhtml+xml")
+
+    req = Request(target_url, data=data, headers=headers, method=method)
+    try:
+        with _open_loopback(req, timeout=eff_timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status in (401, 403):
+                return "auth_required", status, None
+            if status == 503:
+                if _is_html_headers(getattr(resp, "headers", None)):
+                    return "non_json", status, None
+                raw_503 = resp.read(_MAX_LOCAL_DISCOVERY_BYTES + 1)
+                if len(raw_503) > _MAX_LOCAL_DISCOVERY_BYTES:
+                    return "non_json", status, None
+                try:
+                    return "loading", status, json.loads(raw_503.decode("utf-8", errors="replace"))
+                except ValueError:
+                    return "loading", status, raw_503.decode("utf-8", errors="replace")[:512]
+            if status in (404, 405, 501):
+                return "not_found", status, None
+            if status != 200:
+                return "http_error", status, None
+            if _is_html_headers(getattr(resp, "headers", None)):
+                return "non_json", status, None
+            raw = resp.read(_MAX_LOCAL_DISCOVERY_BYTES + 1)
+            if len(raw) > _MAX_LOCAL_DISCOVERY_BYTES:
+                return "non_json", status, None
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                return "non_json", status, None
+            return "ok", status, payload
+    except HTTPError as exc:
+        try:
+            code = getattr(exc, "code", None)
+            if code in (401, 403):
+                return "auth_required", code, None
+            if code == 503:
+                if _is_html_headers(getattr(exc, "headers", None)):
+                    return "non_json", code, None
+                try:
+                    raw_503 = exc.read(_MAX_LOCAL_DISCOVERY_BYTES + 1)
+                except Exception:
+                    return "http_error", code, None
+                if len(raw_503) > _MAX_LOCAL_DISCOVERY_BYTES:
+                    return "non_json", code, None
+                txt = raw_503.decode("utf-8", errors="replace")
+                try:
+                    return "loading", code, json.loads(txt)
+                except ValueError:
+                    return "loading", code, txt[:512]
+            if code in (404, 405, 501):
+                return "not_found", code, None
+            return "http_error", code, None
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        if _is_connection_refused_error(exc):
+            return "refused", None, None
+        if _is_timeout_error(exc):
+            return "timeout", None, None
+        return "error", None, None
+
+
+def _probe_local_llm_details(
+    url: str,
+    *,
+    timeout: float = _LOCAL_DISCOVERY_DEFAULT_TIMEOUT,
+    api_key: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify a loopback LLM API responds HTTP 200 with >=1 extractable model ID and return `(ready, model_ids)`."""
+    outcome, _status, payload = _probe_loopback_json(url, timeout=timeout, api_key=api_key)
+    if outcome != "ok":
+        return False, []
+    models = _extract_local_model_ids(payload)
+    return bool(models), models
+
+
+def _probe_local_llm_http(
+    url: str,
+    *,
+    timeout: float = _LOCAL_DISCOVERY_DEFAULT_TIMEOUT,
+    api_key: str | None = None,
+) -> bool:
+    """Verify a loopback LLM API responds HTTP 200 with at least one loaded/available model (no redirects or proxies)."""
+    ok, _models = _probe_local_llm_details(url, timeout=timeout, api_key=api_key)
+    return ok
+
+
+_DEFAULT_PROBE_LOCAL_LLM_HTTP = _probe_local_llm_http
+
+
+def _build_discovered_server(
+    *,
+    label: str,
+    api_base: str,
+    kind: str,
+    status: str,
+    chat_models: list[str] | None = None,
+    embedding_models: list[str] | None = None,
+    loaded_models: list[str] | None = None,
+    context_lengths: dict[str, int] | None = None,
+    extra_models: list[str] | None = None,
+) -> dict[str, Any]:
+    chat = list(dict.fromkeys(chat_models or ()))
+    embed = [m for m in dict.fromkeys(embedding_models or ()) if m not in chat]
+    loaded = list(dict.fromkeys(loaded_models or ()))
+    ordered_models = list(dict.fromkeys([*chat, *(extra_models or ()), *embed]))
+    return {
+        "url": label,
+        "api_base": api_base.rstrip("/"),
+        "kind": kind,
+        "status": status,
+        "models": ordered_models,
+        "chat_models": chat,
+        "embedding_models": embed,
+        "loaded_models": loaded,
+        "context_lengths": dict(context_lengths or {}),
+    }
+
+
+def _try_ollama_origin(
+    origin_root: str,
+    label: str,
+    *,
+    timeout: float,
+    api_key: str | None,
+    deadline: float | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Probe Ollama native endpoints (`/api/tags` -> `/api/ps` + bounded `/api/show`, fallback `/v1/models`).
+
+    Returns `(server_or_None, fatal_stop)` where `fatal_stop` is True on connection refused or timeout.
+    """
+    api_base = f"{origin_root}/v1"
+    outcome, _st, payload = _probe_loopback_json(
+        f"{origin_root}/api/tags",
+        timeout=timeout,
+        api_key=api_key,
+        deadline=deadline,
+    )
+    if outcome in ("refused", "timeout"):
+        return None, True
+    if outcome == "auth_required":
+        return _build_discovered_server(label=label, api_base=api_base, kind="ollama", status="auth_required"), True
+    if outcome != "ok" or not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+        return None, False
+
+    raw_models = payload["models"]
+    # Require Ollama /api/tags item shape when non-empty (name/model/digest/details/modified_at).
+    if raw_models and not any(
+        isinstance(item, dict) and any(k in item for k in ("name", "model", "digest", "details", "modified_at"))
+        for item in raw_models
     ):
-        if base not in seen:
-            seen.add(base)
-            targets.append((base, base, probe_urls, "local-loopback"))
+        return None, False
+
+    if not raw_models:
+        # Empty /api/tags: check /v1/models fallback (preserves compat with proxy/override setups) before idle_unloaded.
+        o2, _st2, p2 = _probe_loopback_json(
+            f"{origin_root}/v1/models",
+            timeout=timeout,
+            api_key=api_key,
+            deadline=deadline,
+        )
+        if o2 == "ok":
+            fb_models = _extract_local_model_ids(p2)
+            if fb_models:
+                return _build_discovered_server(
+                    label=label,
+                    api_base=api_base,
+                    kind="ollama",
+                    status="ready",
+                    chat_models=fb_models,
+                ), True
+        if o2 == "auth_required":
+            return _build_discovered_server(label=label, api_base=api_base, kind="ollama", status="auth_required"), True
+        return _build_discovered_server(label=label, api_base=api_base, kind="ollama", status="idle_unloaded"), True
+
+    ordered_ids: list[str] = []
+    details_by_id: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = _clean_model_id(item.get("name")) or _clean_model_id(item.get("model"))
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        ordered_ids.append(mid)
+        if isinstance(item.get("details"), dict):
+            details_by_id[mid] = item["details"]
+        if len(ordered_ids) >= 50:
+            break
+
+    if not ordered_ids:
+        return None, False
+
+    loaded_models: list[str] = []
+    context_lengths: dict[str, int] = {}
+    ps_outcome, _ps_st, ps_payload = _probe_loopback_json(
+        f"{origin_root}/api/ps",
+        timeout=timeout,
+        api_key=api_key,
+        deadline=deadline,
+    )
+    if ps_outcome == "ok" and isinstance(ps_payload, dict) and isinstance(ps_payload.get("models"), list):
+        for pitem in ps_payload["models"]:
+            if not isinstance(pitem, dict):
+                continue
+            pmid = _clean_model_id(pitem.get("name")) or _clean_model_id(pitem.get("model"))
+            if not pmid:
+                continue
+            if pmid not in loaded_models:
+                loaded_models.append(pmid)
+            ctx = _positive_int(pitem.get("context_length"))
+            if ctx is not None:
+                context_lengths[pmid] = ctx
+
+    # Classify capabilities via bounded POST /api/show (loaded models first, <= 16 models; never loads models).
+    loaded_set = set(loaded_models)
+    show_order = [*[m for m in ordered_ids if m in loaded_set], *[m for m in ordered_ids if m not in loaded_set]]
+    roles: dict[str, str] = {}
+    for mid in show_order[:_OLLAMA_SHOW_CAP]:
+        if deadline is not None and (deadline - time.monotonic()) <= 0.05:
+            break
+        so, _sst, spayload = _probe_loopback_json(
+            f"{origin_root}/api/show",
+            method="POST",
+            body={"model": mid},
+            timeout=timeout,
+            api_key=api_key,
+            deadline=deadline,
+        )
+        if so == "ok" and isinstance(spayload, dict):
+            caps = spayload.get("capabilities")
+            if isinstance(caps, list) and caps:
+                norm_caps = {str(c).strip().lower() for c in caps if isinstance(c, str)}
+                if "completion" in norm_caps:
+                    roles[mid] = "chat"
+                elif "embedding" in norm_caps:
+                    roles[mid] = "embedding"
+                else:
+                    roles[mid] = "other"
+            else:
+                show_details = spayload.get("details") if isinstance(spayload.get("details"), dict) else details_by_id.get(mid)
+                roles[mid] = "embedding" if _is_embedding_family(show_details) else "unknown"
+            if mid not in context_lengths and isinstance(spayload.get("model_info"), dict):
+                for mk, mv in spayload["model_info"].items():
+                    if isinstance(mk, str) and mk.endswith(".context_length"):
+                        ctx = _positive_int(mv)
+                        if ctx is not None:
+                            context_lengths[mid] = ctx
+                            break
+        else:
+            roles[mid] = "embedding" if _is_embedding_family(details_by_id.get(mid)) else "unknown"
+            if so in ("refused", "timeout"):
+                break
+
+    for mid in ordered_ids:
+        if mid not in roles:
+            roles[mid] = "embedding" if _is_embedding_family(details_by_id.get(mid)) else "unknown"
+
+    chat_models = [m for m in ordered_ids if roles.get(m) in ("chat", "unknown")]
+    embedding_models = [m for m in ordered_ids if roles.get(m) == "embedding"]
+    other_models = [m for m in ordered_ids if roles.get(m) == "other"]
+    if chat_models:
+        status = "ready"
+    elif embedding_models:
+        status = "embedding_only"
+    else:
+        status = "idle_unloaded"
+    return _build_discovered_server(
+        label=label,
+        api_base=api_base,
+        kind="ollama",
+        status=status,
+        chat_models=chat_models,
+        embedding_models=embedding_models,
+        loaded_models=[m for m in loaded_models if m in seen],
+        context_lengths=context_lengths,
+        extra_models=other_models,
+    ), True
+
+
+def _try_lmstudio_origin(
+    origin_root: str,
+    label: str,
+    *,
+    timeout: float,
+    api_key: str | None,
+    deadline: float | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Probe LM Studio native endpoints (`/api/v1/models` 0.4.0+ -> `/api/v0/models` 0.3.6+)."""
+    api_base = f"{origin_root}/v1"
+
+    # 1. LM Studio 0.4.0+: GET /api/v1/models
+    o1, _st1, p1 = _probe_loopback_json(
+        f"{origin_root}/api/v1/models",
+        timeout=timeout,
+        api_key=api_key,
+        deadline=deadline,
+    )
+    if o1 in ("refused", "timeout"):
+        return None, True
+    if o1 == "auth_required":
+        return _build_discovered_server(label=label, api_base=api_base, kind="lm-studio", status="auth_required"), True
+    if o1 == "ok" and isinstance(p1, dict) and isinstance(p1.get("models"), list):
+        items = p1["models"]
+        is_lms_v1 = (not items and "data" not in p1) or any(
+            isinstance(it, dict)
+            and (
+                "key" in it
+                or "loaded_instances" in it
+                or str(it.get("type") or "").strip().lower() in ("llm", "vlm", "embedding", "embeddings", "decision")
+            )
+            for it in items
+        )
+        if is_lms_v1:
+            chat_models: list[str] = []
+            embedding_models: list[str] = []
+            loaded_models: list[str] = []
+            context_lengths: dict[str, int] = {}
+            other_models: list[str] = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                mid = _clean_model_id(it.get("key")) or _clean_model_id(it.get("id"))
+                if not mid:
+                    continue
+                mtype = str(it.get("type") or "").strip().lower()
+                loaded_instances = it.get("loaded_instances")
+                is_loaded = isinstance(loaded_instances, list) and len(loaded_instances) > 0
+                ctx = None
+                if is_loaded and isinstance(loaded_instances[0], dict):
+                    cfg = loaded_instances[0].get("config")
+                    if isinstance(cfg, dict):
+                        ctx = _positive_int(cfg.get("context_length"))
+                if ctx is None:
+                    ctx = _positive_int(it.get("max_context_length"))
+                if ctx is not None:
+                    context_lengths[mid] = ctx
+                if is_loaded and mid not in loaded_models:
+                    loaded_models.append(mid)
+                if mtype in ("llm", "vlm", ""):
+                    if mid not in chat_models:
+                        chat_models.append(mid)
+                elif mtype in ("embedding", "embeddings"):
+                    if mid not in embedding_models:
+                        embedding_models.append(mid)
+                else:
+                    if mid not in other_models:
+                        other_models.append(mid)
+            if any(m in loaded_models for m in chat_models):
+                status = "ready"
+            elif chat_models:
+                status = "idle_unloaded"
+            elif embedding_models:
+                status = "embedding_only"
+            else:
+                status = "idle_unloaded"
+            return _build_discovered_server(
+                label=label,
+                api_base=api_base,
+                kind="lm-studio",
+                status=status,
+                chat_models=chat_models,
+                embedding_models=embedding_models,
+                loaded_models=loaded_models,
+                context_lengths=context_lengths,
+                extra_models=other_models,
+            ), True
+
+    # 2. LM Studio 0.3.6+: GET /api/v0/models
+    o0, _st0, p0 = _probe_loopback_json(
+        f"{origin_root}/api/v0/models",
+        timeout=timeout,
+        api_key=api_key,
+        deadline=deadline,
+    )
+    if o0 in ("refused", "timeout"):
+        return None, True
+    if o0 == "auth_required":
+        return _build_discovered_server(label=label, api_base=api_base, kind="lm-studio", status="auth_required"), True
+    if o0 == "ok" and isinstance(p0, dict) and isinstance(p0.get("data"), list):
+        items = p0["data"]
+        is_lms_v0 = (not items) or any(
+            isinstance(it, dict)
+            and (
+                "state" in it
+                or "max_context_length" in it
+                or "loaded_context_length" in it
+                or str(it.get("type") or "").strip().lower() in ("llm", "vlm", "embeddings", "embedding")
+            )
+            for it in items
+        )
+        if is_lms_v0:
+            chat_models = []
+            embedding_models = []
+            loaded_models = []
+            context_lengths = {}
+            other_models = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                mid = _clean_model_id(it.get("id"))
+                if not mid:
+                    continue
+                mtype = str(it.get("type") or "").strip().lower()
+                is_loaded = str(it.get("state") or "").strip().lower() == "loaded"
+                ctx = _positive_int(it.get("loaded_context_length")) or _positive_int(it.get("max_context_length"))
+                if ctx is not None:
+                    context_lengths[mid] = ctx
+                if is_loaded and mid not in loaded_models:
+                    loaded_models.append(mid)
+                if mtype in ("llm", "vlm", ""):
+                    if mid not in chat_models:
+                        chat_models.append(mid)
+                elif mtype in ("embedding", "embeddings"):
+                    if mid not in embedding_models:
+                        embedding_models.append(mid)
+                else:
+                    if mid not in other_models:
+                        other_models.append(mid)
+            if any(m in loaded_models for m in chat_models):
+                status = "ready"
+            elif chat_models:
+                status = "idle_unloaded"
+            elif embedding_models:
+                status = "embedding_only"
+            else:
+                status = "idle_unloaded"
+            return _build_discovered_server(
+                label=label,
+                api_base=api_base,
+                kind="lm-studio",
+                status=status,
+                chat_models=chat_models,
+                embedding_models=embedding_models,
+                loaded_models=loaded_models,
+                context_lengths=context_lengths,
+                extra_models=other_models,
+            ), True
+
+    return None, False
+
+
+def _is_loading_503_payload(payload: Any) -> bool:
+    """Return True only when a 503 payload explicitly indicates an LLM server loading a model."""
+    if payload is None:
+        return False
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            if err.get("type") == "unavailable_error":
+                return True
+            msg = err.get("message")
+            if isinstance(msg, str) and "loading" in msg.lower():
+                return True
+        elif isinstance(err, str) and "loading" in err.lower():
+            return True
+        status_val = payload.get("status")
+        if isinstance(status_val, str) and "loading" in status_val.lower():
+            return True
+        return False
+    if isinstance(payload, str):
+        return "loading model" in payload.lower()
+    return False
+
+
+def _try_openai_or_llama_origin(
+    origin_root: str,
+    label: str,
+    models_url: str,
+    api_base: str,
+    *,
+    is_configured: bool,
+    probe_health_first: bool,
+    allow_props: bool,
+    timeout: float,
+    api_key: str | None,
+    deadline: float | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Probe `llama-server` (`/health` -> `/v1/models` -> `/props`) or generic OpenAI-compatible `/v1/models`."""
+    llama_health_seen = False
+    if probe_health_first:
+        ho, _hst, hpayload = _probe_loopback_json(
+            f"{origin_root}/health",
+            timeout=timeout,
+            api_key=api_key,
+            deadline=deadline,
+        )
+        if ho in ("refused", "timeout"):
+            return None, True
+        if ho == "loading" and _is_loading_503_payload(hpayload):
+            return _build_discovered_server(label=label, api_base=api_base, kind="llama-server", status="loading"), True
+        if ho == "ok" and isinstance(hpayload, dict):
+            hstatus = str(hpayload.get("status") or "").strip().lower()
+            if hstatus == "ok":
+                llama_health_seen = True
+            elif "loading" in hstatus:
+                return _build_discovered_server(label=label, api_base=api_base, kind="llama-server", status="loading"), True
+
+    mo, _mst, mpayload = _probe_loopback_json(
+        models_url,
+        timeout=timeout,
+        api_key=api_key,
+        deadline=deadline,
+    )
+    if mo in ("refused", "timeout"):
+        return None, True
+    if mo == "auth_required":
+        kind = "llama-server" if llama_health_seen else ("configured" if is_configured else "openai-compatible")
+        return _build_discovered_server(label=label, api_base=api_base, kind=kind, status="auth_required"), True
+    if mo == "loading" and _is_loading_503_payload(mpayload):
+        kind = "llama-server" if (llama_health_seen or not is_configured) else "configured"
+        return _build_discovered_server(label=label, api_base=api_base, kind=kind, status="loading"), True
+    if mo != "ok":
+        return None, False
+
+    raw_lists: list[list[Any]] = []
+    if isinstance(mpayload, dict):
+        if isinstance(mpayload.get("data"), list):
+            raw_lists.append(mpayload["data"])
+        if isinstance(mpayload.get("models"), list):
+            raw_lists.append(mpayload["models"])
+    elif isinstance(mpayload, list):
+        raw_lists.append(mpayload)
+
+    is_llama = False
+    is_ollama = False
+    is_lmstudio = False
+    router_mode = False
+    loading_any = False
+    chat_models: list[str] = []
+    embedding_models: list[str] = []
+    loaded_models: list[str] = []
+    context_lengths: dict[str, int] = {}
+    seen_ids: set[str] = set()
+
+    for raw_items in raw_lists:
+        batch_added = 0
+        for item in raw_items:
+            mid: str | None = None
+            if isinstance(item, str):
+                mid = _clean_model_id(item)
+            elif isinstance(item, dict):
+                for key in ("id", "key", "name", "model"):
+                    mid = _clean_model_id(item.get(key))
+                    if mid:
+                        break
+            if not mid or mid in seen_ids:
+                continue
+            seen_ids.add(mid)
+            batch_added += 1
+
+            is_embed = False
+            if isinstance(item, dict):
+                owned_by = str(item.get("owned_by") or "").strip().lower()
+                if owned_by in ("llama.cpp", "llamacpp"):
+                    is_llama = True
+                elif owned_by == "library":
+                    is_ollama = True
+                elif owned_by == "organization_owner":
+                    is_lmstudio = True
+
+                meta = item.get("meta")
+                if isinstance(meta, dict) and any(k in meta for k in _LLAMA_META_KEYS):
+                    is_llama = True
+                    ctx_train = _positive_int(meta.get("n_ctx_train"))
+                    if ctx_train is not None:
+                        context_lengths[mid] = ctx_train
+
+                st_obj = item.get("status")
+                if isinstance(st_obj, dict) and isinstance(st_obj.get("value"), str):
+                    is_llama = True
+                    router_mode = True
+                    sval = st_obj["value"].strip().lower()
+                    sargs = [str(a).strip().lower() for a in (st_obj.get("args") or []) if isinstance(a, str)]
+                    if any(a in _LLAMA_EMBED_FLAGS for a in sargs):
+                        is_embed = True
+                    if sval == "loaded":
+                        loaded_models.append(mid)
+                    elif sval == "loading":
+                        loading_any = True
+                if item.get("embedding") is True or item.get("is_embedding") is True:
+                    is_embed = True
+
+            if is_embed:
+                embedding_models.append(mid)
+            else:
+                chat_models.append(mid)
+            if len(seen_ids) >= 50:
+                break
+        if batch_added:
+            break
+
+    if not seen_ids and not is_llama and not llama_health_seen:
+        return None, False
+
+    # Probe llama-server /props (or /props?model=<mid> across loaded models in router mode, chat first).
+    should_probe_props = allow_props and (is_llama or llama_health_seen or (not is_configured and bool(seen_ids)))
+    if should_probe_props:
+        if router_mode and loaded_models:
+            chat_set = set(chat_models)
+            probe_order = [
+                *[m for m in loaded_models if m in chat_set],
+                *[m for m in loaded_models if m not in chat_set],
+            ][:_LLAMA_ROUTER_PROPS_CAP]
+            for mid in probe_order:
+                if deadline is not None and (deadline - time.monotonic()) <= 0.05:
+                    break
+                po, _pst, ppayload = _probe_loopback_json(
+                    f"{origin_root}/props",
+                    query_params={"model": mid},
+                    timeout=timeout,
+                    api_key=api_key,
+                    deadline=deadline,
+                )
+                if po in ("refused", "timeout"):
+                    break
+                if po == "ok" and isinstance(ppayload, dict) and any(
+                    k in ppayload for k in ("default_generation_settings", "model_alias", "model_path", "chat_template", "modalities")
+                ):
+                    is_llama = True
+                    dgs = ppayload.get("default_generation_settings")
+                    n_ctx = _positive_int(dgs.get("n_ctx")) if isinstance(dgs, dict) else None
+                    if n_ctx is not None:
+                        context_lengths[mid] = n_ctx
+        elif not router_mode:
+            po, _pst, ppayload = _probe_loopback_json(
+                f"{origin_root}/props",
+                timeout=timeout,
+                api_key=api_key,
+                deadline=deadline,
+            )
+            if po == "ok" and isinstance(ppayload, dict) and any(
+                k in ppayload for k in ("default_generation_settings", "model_alias", "model_path", "chat_template", "modalities")
+            ):
+                is_llama = True
+                dgs = ppayload.get("default_generation_settings")
+                n_ctx = _positive_int(dgs.get("n_ctx")) if isinstance(dgs, dict) else None
+                if ppayload.get("is_embedding") is True or ppayload.get("embeddings") is True:
+                    embedding_models = list(dict.fromkeys([*embedding_models, *chat_models]))
+                    chat_models = []
+                for mid in [*chat_models, *embedding_models]:
+                    if mid not in loaded_models:
+                        loaded_models.append(mid)
+                    if n_ctx is not None:
+                        context_lengths[mid] = n_ctx
+
+    if not seen_ids and not is_llama:
+        return None, False
+
+    if is_ollama:
+        kind = "ollama"
+    elif is_lmstudio:
+        kind = "lm-studio"
+    elif is_llama:
+        kind = "llama-server"
+    elif is_configured:
+        kind = "configured"
+    else:
+        kind = "openai-compatible"
+
+    if router_mode:
+        if any(m in loaded_models for m in chat_models):
+            status = "ready"
+        elif loading_any:
+            status = "loading"
+        elif chat_models:
+            status = "idle_unloaded"
+        elif embedding_models:
+            status = "embedding_only"
+        else:
+            status = "idle_unloaded"
+    else:
+        if chat_models:
+            status = "ready"
+        elif embedding_models:
+            status = "embedding_only"
+        else:
+            status = "idle_unloaded"
+
+    return _build_discovered_server(
+        label=label,
+        api_base=api_base,
+        kind=kind,
+        status=status,
+        chat_models=chat_models,
+        embedding_models=embedding_models,
+        loaded_models=loaded_models,
+        context_lengths=context_lengths,
+    ), True
+
+
+def _probe_local_llm_target(
+    base: str,
+    label: str,
+    probe_pairs: tuple[tuple[str, str], ...],
+    target_key: str | None,
+    is_configured: bool,
+    strategy: str,
+    *,
+    timeout: float,
+    deadline: float | None,
+) -> dict[str, Any] | None:
+    parsed = urlsplit(base)
+    origin_root = f"{parsed.scheme}://{parsed.netloc}"
+    path_only = parsed.path.rstrip("/")
+
+    if strategy == "ollama":
+        srv, stop = _try_ollama_origin(origin_root, label, timeout=timeout, api_key=target_key, deadline=deadline)
+        if srv is not None or stop:
+            return srv
+        srv, _ = _try_openai_or_llama_origin(
+            origin_root,
+            label,
+            f"{origin_root}/v1/models",
+            f"{origin_root}/v1",
+            is_configured=is_configured,
+            probe_health_first=False,
+            allow_props=True,
+            timeout=timeout,
+            api_key=target_key,
+            deadline=deadline,
+        )
+        return srv
+
+    if strategy == "lm-studio":
+        srv, stop = _try_lmstudio_origin(origin_root, label, timeout=timeout, api_key=target_key, deadline=deadline)
+        if srv is not None or stop:
+            return srv
+        srv, _ = _try_openai_or_llama_origin(
+            origin_root,
+            label,
+            f"{origin_root}/v1/models",
+            f"{origin_root}/v1",
+            is_configured=is_configured,
+            probe_health_first=False,
+            allow_props=True,
+            timeout=timeout,
+            api_key=target_key,
+            deadline=deadline,
+        )
+        return srv
+
+    if strategy == "llama":
+        srv, _ = _try_openai_or_llama_origin(
+            origin_root,
+            label,
+            f"{origin_root}/v1/models",
+            f"{origin_root}/v1",
+            is_configured=is_configured,
+            probe_health_first=True,
+            allow_props=True,
+            timeout=timeout,
+            api_key=target_key,
+            deadline=deadline,
+        )
+        return srv
+
+    # Configured custom URL strategy:
+    # - Custom non-standard subpaths (e.g. /openai) stay strictly on their configured probe_pairs.
+    # - Standard root or /v1 URLs probe native Ollama and LM Studio capability APIs first so
+    #   configured Ollama/LM Studio origins do not short-circuit on /v1/models without capability data.
+    has_custom_subpath = bool(path_only) and path_only not in ("/v1", "/v1/models", "/api/tags")
+    if not has_custom_subpath:
+        auth_seen = False
+        for fn in (_try_ollama_origin, _try_lmstudio_origin):
+            srv, stop = fn(origin_root, label, timeout=timeout, api_key=target_key, deadline=deadline)
+            if srv is not None:
+                if srv.get("status") == "auth_required":
+                    auth_seen = True
+                    break
+                return srv
+            if stop:
+                return None
+        srv, _ = _try_openai_or_llama_origin(
+            origin_root,
+            label,
+            f"{origin_root}/v1/models",
+            f"{origin_root}/v1",
+            is_configured=True,
+            probe_health_first=True,
+            allow_props=True,
+            timeout=timeout,
+            api_key=target_key,
+            deadline=deadline,
+        )
+        if srv is not None:
+            return srv
+        if auth_seen:
+            return _build_discovered_server(
+                label=label,
+                api_base=f"{origin_root}/v1",
+                kind="configured",
+                status="auth_required",
+            )
+        return None
+
+    for models_url, candidate_api_base in probe_pairs:
+        srv, stop = _try_openai_or_llama_origin(
+            origin_root,
+            label,
+            models_url,
+            candidate_api_base,
+            is_configured=True,
+            probe_health_first=False,
+            allow_props=False,
+            timeout=timeout,
+            api_key=target_key,
+            deadline=deadline,
+        )
+        if srv is not None or stop:
+            return srv
+    return None
+
+
+def detect_local_llm_runtime(
+    *,
+    timeout: float = _LOCAL_DISCOVERY_DEFAULT_TIMEOUT,
+    wall_timeout: float = _LOCAL_DISCOVERY_WALL_BUDGET,
+) -> dict[str, Any]:
+    """Probe loopback OpenAI-compatible, Ollama, LM Studio, and llama-server APIs in parallel with capability classification."""
+    configured_url = (os.environ.get("WARY_LOCAL_LLM_URL") or "").strip() or None
+    configured_key = (os.environ.get("WARY_LOCAL_LLM_API_KEY") or "").strip() or None
+    targets: list[tuple[str, str, tuple[tuple[str, str], ...], str | None, bool, str]] = []
+    seen_bases: set[str] = set()
+    seen_origins: set[tuple[str, int]] = set()
+    if configured_url:
+        normalized = _configured_local_llm_probes(configured_url)
+        if normalized is not None:
+            base, probe_pairs, origin_key = normalized
+            seen_bases.add(base)
+            seen_origins.add(origin_key)
+            targets.append((base, configured_url, probe_pairs, configured_key, True, "configured"))
+    for base, probe_pairs, strategy in (
+        ("http://127.0.0.1:18082", (("http://127.0.0.1:18082/v1/models", "http://127.0.0.1:18082/v1"),), "llama"),
+        (
+            "http://127.0.0.1:11434",
+            (
+                ("http://127.0.0.1:11434/api/tags", "http://127.0.0.1:11434/v1"),
+                ("http://127.0.0.1:11434/v1/models", "http://127.0.0.1:11434/v1"),
+            ),
+            "ollama",
+        ),
+        (
+            "http://127.0.0.1:1234",
+            (
+                ("http://127.0.0.1:1234/api/v1/models", "http://127.0.0.1:1234/v1"),
+                ("http://127.0.0.1:1234/api/v0/models", "http://127.0.0.1:1234/v1"),
+                ("http://127.0.0.1:1234/v1/models", "http://127.0.0.1:1234/v1"),
+            ),
+            "lm-studio",
+        ),
+        ("http://127.0.0.1:8080", (("http://127.0.0.1:8080/v1/models", "http://127.0.0.1:8080/v1"),), "llama"),
+    ):
+        parsed = urlsplit(base)
+        origin = ("127.0.0.1", parsed.port or 80)
+        if base not in seen_bases and origin not in seen_origins:
+            seen_bases.add(base)
+            seen_origins.add(origin)
+            targets.append((base, base, probe_pairs, None, False, strategy))
+
+    use_detailed = _probe_local_llm_http is _DEFAULT_PROBE_LOCAL_LLM_HTTP
     endpoints: list[str] = []
-    for _base, label, probe_urls, target_key in targets:
-        if any(_probe_local_llm_http(u, timeout=timeout, api_key=target_key) for u in probe_urls):
-            endpoints.append(label)
+    discovered_servers: list[dict[str, Any]] = []
+    models_by_endpoint: dict[str, list[str]] = {}
+
+    if not use_detailed:
+        for base, label, probe_pairs, target_key, is_configured, _strategy in targets:
+            for u, candidate_api_base in probe_pairs:
+                if bool(_probe_local_llm_http(u, timeout=timeout, api_key=target_key)):
+                    kind, api_base = _classify_local_llm_endpoint(base, configured=is_configured, api_base=candidate_api_base)
+                    srv = _build_discovered_server(label=label, api_base=api_base, kind=kind, status="ready")
+                    endpoints.append(label)
+                    discovered_servers.append(srv)
+                    models_by_endpoint[label] = []
+                    break
+        return {
+            "ready": bool(endpoints),
+            "endpoints": endpoints,
+            "configured_url": configured_url,
+            "probed": True,
+            "discovered_servers": discovered_servers,
+            "models_by_endpoint": models_by_endpoint,
+        }
+
+    eff_wall = max(wall_timeout, timeout)
+    deadline = time.monotonic() + eff_wall
+    results_by_idx: dict[int, dict[str, Any] | None] = {}
+    if len(targets) <= 1:
+        for idx, (base, label, probe_pairs, target_key, is_configured, strategy) in enumerate(targets):
+            results_by_idx[idx] = _probe_local_llm_target(
+                base,
+                label,
+                probe_pairs,
+                target_key,
+                is_configured,
+                strategy,
+                timeout=timeout,
+                deadline=deadline,
+            )
+    else:
+        pool = ThreadPoolExecutor(max_workers=len(targets))
+        try:
+            future_to_idx = {
+                pool.submit(
+                    _probe_local_llm_target,
+                    base,
+                    label,
+                    probe_pairs,
+                    target_key,
+                    is_configured,
+                    strategy,
+                    timeout=timeout,
+                    deadline=deadline,
+                ): idx
+                for idx, (base, label, probe_pairs, target_key, is_configured, strategy) in enumerate(targets)
+            }
+            done, not_done = _wait_futures(future_to_idx, timeout=eff_wall)
+            for fut in done:
+                idx = future_to_idx[fut]
+                try:
+                    results_by_idx[idx] = fut.result()
+                except Exception:
+                    results_by_idx[idx] = None
+            for fut in not_done:
+                fut.cancel()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    for idx in range(len(targets)):
+        srv = results_by_idx.get(idx)
+        if srv is None:
+            continue
+        discovered_servers.append(srv)
+        usable_models = srv["chat_models"] or srv["models"]
+        if srv["status"] == "ready" and usable_models:
+            endpoints.append(srv["url"])
+            models_by_endpoint[srv["url"]] = list(usable_models)
+
     return {
         "ready": bool(endpoints),
         "endpoints": endpoints,
         "configured_url": configured_url,
         "probed": True,
+        "discovered_servers": discovered_servers,
+        "models_by_endpoint": models_by_endpoint,
     }
 
 
@@ -952,6 +2080,7 @@ def recommend_routes(
     seat_auth: dict[str, Any] | None = None,
     local_runtime_ready: bool | None = None,
     local_embedding_ready: bool = False,
+    local_llm_runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Recommend default extraction, hook-judge, and embedder routes from host GPU, local runtime availability, detected harnesses, and seat sign-in."""
     clients = [c.lower() for c in (detected_clients or [])]
@@ -967,13 +2096,32 @@ def recommend_routes(
         codex_signed_in=codex_signed_in,
         claude_signed_in=claude_signed_in,
     )
-    if has_gpu:
+    discovered_servers = (
+        local_llm_runtime.get("discovered_servers")
+        if isinstance(local_llm_runtime, dict) and isinstance(local_llm_runtime.get("discovered_servers"), list)
+        else []
+    )
+    primary_local = next(
+        (
+            srv
+            for srv in discovered_servers
+            if isinstance(srv, dict)
+            and srv.get("status", "ready") == "ready"
+            and (srv.get("chat_models") or srv.get("models"))
+        ),
+        None,
+    )
+    effective_local_ready = local_runtime_ready
+    if effective_local_ready is None and isinstance(local_llm_runtime, dict) and local_llm_runtime.get("probed"):
+        effective_local_ready = bool(local_llm_runtime.get("ready"))
+
+    if has_gpu or (effective_local_ready is True and primary_local is not None):
         primary_seat = seat_route["llm_provider"] if seat_route else ""
         primary_signed_out = (
             (primary_seat == "codex-seat" and codex_signed_in is False)
             or (primary_seat == "claude-seat" and claude_signed_in is False)
         )
-        if local_runtime_ready is False and seat_route is not None and not primary_signed_out:
+        if has_gpu and effective_local_ready is False and seat_route is not None and not primary_signed_out:
             gpu_names = ", ".join((gpu or {}).get("gpus") or []) or "capable GPU"
             return {
                 **seat_route,
@@ -982,29 +2130,51 @@ def recommend_routes(
                 "local_runtime_ready": False,
                 "note": (
                     f"Capable GPU detected ({gpu_names}), but no local LLM API is responding on loopback "
-                    "(:18082 / Ollama :11434 / LM Studio :1234). Defaulting to your signed-in "
+                    "(:18082 / Ollama :11434 / LM Studio :1234 / llama-server :8080). Defaulting to your signed-in "
                     f"{seat_route['llm_provider']} so Wary works immediately at $0 (run `wary setup --download-cpu-onnx` "
                     "to enable in-process CPU ONNX embeddings); start llama-server, Ollama, or LM Studio anytime to switch to 100% local GPU inference."
                 ),
             }
         embedder_backend = "http" if local_embedding_ready else "onnx"
+        if primary_local is not None:
+            raw_chat = primary_local.get("chat_models") or primary_local.get("models") or []
+            discovered_models = [str(m) for m in raw_chat if isinstance(m, str) and m.strip()]
+            loaded_set = {str(m) for m in (primary_local.get("loaded_models") or []) if isinstance(m, str) and m.strip()}
+            loaded_chat = [m for m in discovered_models if m in loaded_set]
+            chosen_model = loaded_chat[0] if loaded_chat else (discovered_models[0] if discovered_models else "local-model")
+        else:
+            discovered_models = []
+            chosen_model = "local-model"
+        if primary_local is not None:
+            model_desc = ", ".join(discovered_models[:3]) if discovered_models else "local-model"
+            if len(discovered_models) > 3:
+                model_desc += f" (+{len(discovered_models) - 3} more)"
+            prefix = (
+                f"Detected local {primary_local.get('kind', 'openai-compatible')} server at "
+                f"{primary_local.get('api_base') or primary_local.get('url')} ({model_desc}): "
+            )
+        else:
+            prefix = "Suitable GPU detected: "
         gpu_note = (
-            "Suitable GPU detected: local GPU inference and verified loopback embeddings are recommended first; "
-            "configure your local model IDs or BYOM endpoint."
+            f"{prefix}local inference and verified loopback embeddings are recommended first; "
+            "configure or confirm your local model IDs or BYOM endpoint."
             if local_embedding_ready
-            else "Suitable GPU detected: local GPU chat inference is recommended, paired with in-process ONNX embeddings "
+            else f"{prefix}local chat inference is recommended, paired with in-process ONNX embeddings "
             "(run `wary setup --download-cpu-onnx`) because no loopback embedding server responded on :18081 or WARY_LOCAL_EMBEDDING_URL."
         )
-        return {
+        out: dict[str, Any] = {
             "profile": "gpu_local",
             "llm_provider": "local",
             "embedder_backend": embedder_backend,
             "local_embedding_ready": bool(local_embedding_ready),
-            "extraction": {"provider": "local", "model": "local-model"},
-            "selector": {"provider": "local", "model": "local-model"},
+            "extraction": {"provider": "local", "model": chosen_model},
+            "selector": {"provider": "local", "model": chosen_model},
             "role_routes": {},
             "note": gpu_note,
         }
+        if primary_local is not None:
+            out["discovered_local_llm"] = primary_local
+        return out
     if seat_route is not None:
         return seat_route
     return {
@@ -1207,10 +2377,64 @@ def discover_java_home(*, state_root: Path | None = None, home: Path | None = No
             candidates.append(Path(text))
     vendor_dir = root / "vendor"
     if vendor_dir.is_dir():
-        vendor_hits: list[Path] = []
-        for pattern in ("jdk*", "temurin*", "openjdk*", "java*", "jre*"):
-            vendor_hits.extend(vendor_dir.glob(pattern))
-        candidates.extend(sorted(set(vendor_hits), key=_natural_path_key, reverse=True))
+        _java_prefixes = (
+            "jdk", "temurin", "openjdk", "java", "jre",
+            "amazon-corretto", "corretto", "zulu", "microsoft-jdk", "semeru", "graalvm", "sapmachine",
+        )
+
+        def _parse_java_major(name: str) -> int:
+            low = name.lower()
+            stripped = re.sub(
+                r"(?:^|[._\-+])(?:x86_64|x64|x86|amd64|aarch64|arm64|win64|win32|linux64|ppc64le|s390x|riscv64)(?=$|[._\-+])",
+                "",
+                low,
+            )
+            legacy = re.search(r"(?:^|[^0-9.])1\.(\d+)(?:[^0-9]|$)", stripped)
+            if legacy:
+                val = int(legacy.group(1))
+                if 5 <= val <= 99:
+                    return val
+            anchored = [
+                int(m.group(1))
+                for m in re.finditer(
+                    r"(?:openjdk|jdk|jre|temurin|java|corretto|zulu|hotspot)[-_@]?(\d{1,2})(?=[u.+_\- ]|$)",
+                    stripped,
+                )
+            ]
+            valid_anchored = [n for n in anchored if 8 <= n <= 99]
+            if valid_anchored:
+                return max(valid_anchored)
+            dotted = [
+                int(m.group(1))
+                for m in re.finditer(r"(?<![0-9.])(\d{1,2})\.\d+", stripped)
+            ]
+            valid_dotted = [n for n in dotted if 8 <= n <= 99]
+            if valid_dotted:
+                return max(valid_dotted)
+            standalone = [
+                int(m.group(1))
+                for m in re.finditer(r"(?:^|[-_@ ])(\d{1,2})(?=$|[-_@ u])", stripped)
+            ]
+            return max((n for n in standalone if 8 <= n <= 99), default=0)
+
+        def _java_vendor_rank(path: Path) -> tuple[int, int, int, tuple[tuple[int, int | str], ...]]:
+            major = _parse_java_major(path.name)
+            return (
+                1 if major == 21 else 0,
+                1 if major >= 21 else 0,
+                major,
+                _natural_path_key(path),
+            )
+
+        try:
+            vendor_hits = [
+                child
+                for child in vendor_dir.iterdir()
+                if child.name.lower().startswith(_java_prefixes)
+            ]
+        except OSError:
+            vendor_hits = []
+        candidates.extend(sorted(vendor_hits, key=_java_vendor_rank, reverse=True))
     env_java = (os.environ.get("JAVA_HOME") or "").strip() if home is None else ""
     if env_java:
         candidates.append(Path(env_java))

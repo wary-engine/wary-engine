@@ -12,9 +12,9 @@ else:
 
 DEFAULT_REPO = Path(__file__).resolve().parent.parent
 FORBIDDEN_TOKENS = re.compile(
-    r'(?i)(?:[a-z]:[/\\]users[/\\]|/(?:Users|home)/[A-Za-z0-9._-]+/|\bsk-[A-Za-z0-9_-]{20,}|\bghp_[A-Za-z0-9]{20,}|'
+    r'(?i)(?:[a-z]:[/\\]users[/\\]|/(?:Users|home)/[A-Za-z0-9._-]+/|\bsk-[A-Za-z0-9_-]{20,}|\bxai-[A-Za-z0-9]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|'
     r'\bgithub_pat_[A-Za-z0-9_]{20,}|\bAIza[0-9A-Za-z_-]{30,}|\bAKIA[0-9A-Z]{16}\b'
-    r'|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)'
+    r'|-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----)'
 )
 
 
@@ -26,7 +26,7 @@ def file_problem(path):
     if (name == 'wary.yaml' or parts[-2:] == ['wary', 'config.yaml']
             or re.search(r'\.(?:db|sqlite3?)(?:-(?:wal|shm|journal))?$', name)):
         return 'forbidden local configuration or database'
-    if parts[0] in ('data', 'sources', 'mlruns', 'exports'):
+    if parts[0] in ('data', 'sources', 'runtime', 'mlruns', 'exports'):
         return 'forbidden local state'
     if re.search(r'-bundle-part[^/]*\.jsonl$', path):
         return 'forbidden raw export bundle'

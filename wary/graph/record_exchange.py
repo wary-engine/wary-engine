@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,30 @@ def atomic_json(path: Path, value):
         Path(tmp).unlink(missing_ok=True)
 
 
+def _is_redirected(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, 'is_junction', None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            pass
+    if os.name == 'nt':
+        try:
+            st = os.lstat(path)
+            tag = getattr(st, 'st_reparse_tag', 0)
+            if tag in (
+                getattr(stat, 'IO_REPARSE_TAG_SYMLINK', 0xA000000C),
+                getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003),
+            ):
+                return True
+        except OSError:
+            return False
+    return False
+
+
 def member(root: Path, name: str) -> Path:
     # Reject Windows aliases even on POSIX; never follow links off the bundle.
     rel = PurePosixPath(name)
@@ -52,7 +77,7 @@ def member(root: Path, name: str) -> Path:
             or any(p in ('', '.', '..') or p.endswith(('.', ' ')) for p in name.split('/'))):
         raise ValueError('unsafe bundle member')
     result = root.joinpath(*rel.parts)
-    if not result.resolve().is_relative_to(root.resolve()) or any(p.is_symlink() for p in (result, *result.parents) if p != root.parent):
+    if not result.resolve().is_relative_to(root.resolve()) or any(_is_redirected(p) for p in (result, *result.parents) if p != root.parent):
         raise ValueError('redirected bundle member')
     return result
 
@@ -182,7 +207,7 @@ def verify_bundle(bundle: Path, *, screen_path=None):
         raise ValueError('bundle owner or record schema differs from this installation')
     actual = set()
     for path in bundle.rglob('*'):
-        if path.is_symlink():
+        if _is_redirected(path):
             raise ValueError('bundle contains a redirected member')
         if path.is_file():
             actual.add(path.relative_to(bundle).as_posix())

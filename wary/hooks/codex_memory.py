@@ -13,12 +13,12 @@ import re
 import sys
 
 if __package__:
-    from .wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, status_line, task_text
+    from .wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, owner, status_line, task_text
 else:
     _pkg_parent = str(Path(__file__).resolve().parents[2])
     if _pkg_parent not in sys.path:
         sys.path.insert(0, _pkg_parent)
-    from wary.hooks.wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, status_line, task_text
+    from wary.hooks.wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, owner, status_line, task_text
 
 _RECORD_HEADER = re.compile(r'^\[([^\]]+)\]\s+([A-Za-z0-9_ -]+?)\s+-\s+derived statement:\s*(.+)$')
 _GROUPED_QUOTE = re.compile(r'^\s+same quote, also read as\s+([A-Za-z0-9_ -]+?):\s*(.+)\s+\[([^\]]+)\](?:;\s*typed durability:.*)?$')
@@ -625,12 +625,15 @@ def hook(event: dict, *, feedback_command: str = 'wary hook feedback') -> dict:
     except Exception as exc:
         output.update(failed(exc, event=event, feedback_command=feedback_command))
     review = ''
-    if (event.get('hook_event_name') == 'UserPromptSubmit' and event.get('session_id')
+    hook_off = (owner.env('HOOK_ENABLED') or '').strip().lower() in ('0', 'false', 'off', 'no')
+    loose_ends_off = (owner.env('LOOSE_ENDS_HOOK') or '').strip().lower() in ('0', 'false', 'off', 'no')
+    if (not hook_off and not loose_ends_off
+            and event.get('hook_event_name') == 'UserPromptSubmit' and event.get('session_id')
             and not event.get('agent_id') and task_text(event.get('prompt') or '')['origin'] == 'unmarked'
             and importlib.util.find_spec('wary.recall.loose_ends') is not None):
         try:
             review = import_module('wary.recall.loose_ends').notice(event)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, KeyError, TypeError) as error:
             review = ('Wary loose-ends review could not load its local state '
                       f'({type(error).__name__}). Briefly surface this in your first user-facing response.')
     if review:

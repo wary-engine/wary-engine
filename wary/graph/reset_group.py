@@ -18,6 +18,7 @@ A group not starting with wary-dev- needs the group named twice (--group is the 
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -34,7 +35,7 @@ from wary.intake import owner
 
 ROOT = owner.ROOT
 from wary.graph import backup
-from wary.intake.process_lock import locked, relation_log_lock
+from wary.intake.process_lock import atomic_write_bytes, atomic_write_text, locked, relation_log_lock
 PROJECTION = ROOT / 'data/state/record-projection'
 ARCHIVES = ROOT / 'data/state/archives'
 DEV_PREFIX = owner.DEV_PREFIX
@@ -49,7 +50,7 @@ def graph_driver():
     return backup.driver(), backup.owner.neo4j_settings()['database']
 
 
-def check_group(group: str, confirm: str | None, backup_dir: Path | None, now=None, *, database=None, registry=None):
+def check_group(group: str, confirm: str | None, backup_dir: Path | None, now=None, *, database=None, registry=None, retention_locked: bool = False):
     backup.projection_path(group, PROJECTION)
     if group.startswith(DEV_PREFIX) and backup_dir is None:
         return
@@ -61,7 +62,7 @@ def check_group(group: str, confirm: str | None, backup_dir: Path | None, now=No
     if not manifest_path.is_file():
         raise SystemExit(f'no manifest.json in {backup_dir}')
     try:
-        manifest, graph = backup.load_backup(backup_dir)
+        manifest, graph = backup.load_backup(backup_dir, already_locked=retention_locked)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise SystemExit(f'backup verification failed: {exc}') from exc
     if manifest.get('group') != group or graph.get('group') != group:
@@ -141,30 +142,42 @@ def apply(group: str, session, found: dict, stamp: str, checkpoint=None) -> dict
     log = Path(found['relation_log'])
     if split_relation_log(log, group) != (found['_kept'], found['_removed']):
         raise SystemExit('the relation log changed since planning; nothing was changed')
-    def checked_delete(tx, group):
-        if checkpoint is not None and backup.graph_fingerprint(backup.export(tx, group)) != checkpoint:
-            raise SystemExit('live graph changed after backup; take a fresh backup before reset')
-        return delete(tx, group)
-    deleted = session.execute_write(checked_delete, group)
-    archive.mkdir(parents=True)
-    moved = None
+
+    # Stage disk archive BEFORE wiping Neo4j so disk-full / permission errors leave Neo4j intact.
     projection = backup.projection_path(group, PROJECTION)
-    for child in projection.iterdir():
-        if child.name == 'ingest.lock':
-            continue  # Keep the writer's lock at its original path, including after reset.
-        dest = archive / 'projection'
-        dest.mkdir(exist_ok=True)
-        shutil.move(str(child), str(dest / child.name))
-        moved = str(dest)
+    staged_children = [child for child in projection.iterdir() if child.name != 'ingest.lock']
+    moved = None
+    archive.mkdir(parents=True)
+    try:
+        if staged_children:
+            dest = archive / 'projection'
+            dest.mkdir(exist_ok=True)
+            for child in staged_children:
+                target_child = dest / child.name
+                if child.is_dir() and not child.is_symlink():
+                    shutil.copytree(child, target_child)
+                else:
+                    shutil.copy2(child, target_child)
+            moved = str(dest)
+        if found['_removed']:
+            atomic_write_bytes(archive / 'relations.jsonl', found['_removed'])
+        deleted = backup.delete_group_session(session, group, checkpoint=checkpoint)
+    except BaseException:
+        shutil.rmtree(archive, ignore_errors=True)
+        raise
+
+    # Neo4j wipe succeeded; now remove original projection files and atomically rewrite relation log.
+    for child in staged_children:
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
     if found['_removed']:
-        (archive / 'relations.jsonl').write_bytes(found['_removed'])
-        temp = log.with_suffix('.reset.tmp')
-        temp.write_bytes(found['_kept'])
-        temp.replace(log)
+        atomic_write_bytes(log, found['_kept'])
     result = dict(group=group, reset_at=stamp, deleted=deleted, projection_archived=moved,
                   relation_rows_archived=len(found['_removed'].splitlines()),
                   identity_registry='left in place (group-independent)')
-    (archive / 'reset.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
+    atomic_write_text(archive / 'reset.json', json.dumps(result, indent=1))
     return dict(result, archive=str(archive))
 
 
@@ -191,11 +204,15 @@ def main(argv=None, driver=None) -> int:
                 return 0
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
             try:
-                with locked(projection / 'ingest.lock', timeout=0):
-                    with relation_log_lock(relation_log()):
-                        checkpoint = check_group(args.group, args.confirm, args.backup, database=database, registry=args.registry)
-                        found = plan(args.group, session, verified_backup=checkpoint is not None)
-                        print(json.dumps(apply(args.group, session, found, stamp, checkpoint), indent=1))
+                # Match backup.py lock order strictly: ingest.lock -> retention_lock -> relation_log_lock.
+                ret_ctx = locked(backup.retention_lock_path(args.backup)) if args.backup else nullcontext()
+                with locked(projection / 'ingest.lock', timeout=0), ret_ctx, relation_log_lock(relation_log()):
+                    checkpoint = check_group(
+                        args.group, args.confirm, args.backup,
+                        database=database, registry=args.registry, retention_locked=bool(args.backup),
+                    )
+                    found = plan(args.group, session, verified_backup=checkpoint is not None)
+                    print(json.dumps(apply(args.group, session, found, stamp, checkpoint), indent=1))
             except TimeoutError as exc:
                 raise SystemExit(f'another writer holds group {args.group} or its shared relation log ({exc})') from exc
             return 0

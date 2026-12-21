@@ -31,6 +31,7 @@ if not __package__:
         sys.path.insert(0, _pkg_parent)
 
 from wary.intake import owner
+from wary.intake.process_lock import atomic_write_text, locked
 
 HOLDS_FILENAME = 'holds.json'
 LEGACY_NIGHTLY_HOLD = 'nightly.hold'
@@ -420,22 +421,13 @@ def check_gate(scope: str, *, state_dir: Path | str | None = None,
 
 
 def _write_holds_atomic(path: Path, entries: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         'schema': 'wary-holds-v1',
         'updated_at': datetime.now(timezone.utc).isoformat(),
         'holds': entries,
     }
     encoded = json.dumps(payload, indent=2, ensure_ascii=False) + '\n'
-    tmp = path.with_name(f'{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp')
-    try:
-        tmp.write_text(encoded, encoding='utf-8')
-        tmp.replace(path)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+    atomic_write_text(path, encoded)
 
 
 def set_hold(scope: str, *, until: str | None = None, date: str | None = None,
@@ -461,22 +453,23 @@ def set_hold(scope: str, *, until: str | None = None, date: str | None = None,
 
     base = default_state_dir(state_dir)
     hfile = holds_file(base)
-    existing: list[dict[str, Any]] = []
-    if hfile.is_file():
-        data = _read_json_strict(hfile)
-        if isinstance(data, dict) and isinstance(data.get('holds'), list):
-            for row in data['holds']:
-                if not isinstance(row, dict):
-                    continue
-                if str(row.get('scope') or '').strip().lower() == target:
-                    continue
-                try:
-                    if _hold_is_active(row, cur_local):
-                        existing.append(row)
-                except ValueError:
-                    continue
-    existing.append(entry)
-    _write_holds_atomic(hfile, existing)
+    with locked(hfile.with_suffix('.lock'), timeout=10):
+        existing: list[dict[str, Any]] = []
+        if hfile.is_file():
+            data = _read_json_strict(hfile)
+            if isinstance(data, dict) and isinstance(data.get('holds'), list):
+                for row in data['holds']:
+                    if not isinstance(row, dict):
+                        continue
+                    if str(row.get('scope') or '').strip().lower() == target:
+                        continue
+                    try:
+                        if _hold_is_active(row, cur_local):
+                            existing.append(row)
+                    except ValueError:
+                        continue
+        existing.append(entry)
+        _write_holds_atomic(hfile, existing)
     return dict(entry, source=str(hfile))
 
 
@@ -487,26 +480,27 @@ def clear_hold(scope: str, *, state_dir: Path | str | None = None,
     base = default_state_dir(state_dir)
     hfile = holds_file(base)
     removed = 0
-    if hfile.is_file():
-        data = _read_json_strict(hfile)
-        if isinstance(data, dict) and isinstance(data.get('holds'), list):
-            kept = []
-            for row in data['holds']:
-                row_scope = str((row or {}).get('scope') or '').strip().lower()
-                if target == 'all' or row_scope == target:
-                    removed += 1
-                else:
-                    kept.append(row)
-            if kept:
-                _write_holds_atomic(hfile, kept)
-            else:
-                hfile.unlink(missing_ok=True)
     legacy_removed = False
-    if include_legacy and target in ('nightly', 'all'):
-        legacy = legacy_nightly_hold_file(base)
-        if legacy.is_file():
-            legacy.unlink(missing_ok=True)
-            legacy_removed = True
+    with locked(hfile.with_suffix('.lock'), timeout=10):
+        if hfile.is_file():
+            data = _read_json_strict(hfile)
+            if isinstance(data, dict) and isinstance(data.get('holds'), list):
+                kept = []
+                for row in data['holds']:
+                    row_scope = str((row or {}).get('scope') or '').strip().lower()
+                    if target == 'all' or row_scope == target:
+                        removed += 1
+                    else:
+                        kept.append(row)
+                if kept:
+                    _write_holds_atomic(hfile, kept)
+                else:
+                    hfile.unlink(missing_ok=True)
+        if include_legacy and target in ('nightly', 'all'):
+            legacy = legacy_nightly_hold_file(base)
+            if legacy.is_file():
+                legacy.unlink(missing_ok=True)
+                legacy_removed = True
     return {'scope': target, 'removed': removed, 'legacy_removed': legacy_removed}
 
 

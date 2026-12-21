@@ -31,6 +31,8 @@ def _is_owner_label(label: str) -> bool:
     if owner.is_owner_name(clean) or owner.is_owner_role(clean):
         return True
     low = clean.lower()
+    if low in ('human', 'me'):
+        return True
     aliases = {a.strip().lower() for a in owner.owner_aliases() if a and a.strip()}
     if low in aliases:
         return True
@@ -64,6 +66,8 @@ def split(text: str) -> list[dict]:
     in_attached = False
     in_forwarded = False
     header_run = 0
+    header_saw_dated_or_from = False
+    header_saw_owner_from = False
     current_holder = 'owner'
     current_reason = 'user_turn'
 
@@ -83,7 +87,10 @@ def split(text: str) -> list[dict]:
         elif _ORIGINAL_MSG_RE.match(stripped):
             in_forwarded = True
             header_run = 0
-            holder, reason = 'third_party', 'forwarded_header'
+            header_saw_dated_or_from = False
+            header_saw_owner_from = False
+            current_holder, current_reason = 'third_party', 'forwarded_header'
+            holder, reason = current_holder, current_reason
         elif _BLOCKQUOTE_RE.match(line):
             holder, reason = 'third_party', 'blockquote'
         else:
@@ -91,18 +98,26 @@ def split(text: str) -> list[dict]:
             if hm:
                 key, val = hm.group(1).lower(), hm.group(2).strip()
                 header_run += 1
+                if key in ('sent', 'date'):
+                    header_saw_dated_or_from = True
                 if key == 'from' and not _is_owner_label(val):
                     in_forwarded = True
+                    header_saw_dated_or_from = True
+                    header_saw_owner_from = False
                     current_holder, current_reason = 'third_party', 'email_from_other'
                 elif key == 'from' and _is_owner_label(val):
                     in_forwarded = False
+                    header_saw_dated_or_from = False
+                    header_saw_owner_from = True
                     current_holder, current_reason = 'owner', 'email_from_owner'
-                elif header_run >= 2 and not in_forwarded:
+                elif header_run >= 2 and header_saw_dated_or_from and not in_forwarded and not header_saw_owner_from:
                     in_forwarded = True
                     current_holder, current_reason = 'third_party', 'email_header_block'
                 holder, reason = current_holder, current_reason
             else:
                 header_run = 0
+                header_saw_dated_or_from = False
+                header_saw_owner_from = False
                 if not stripped:
                     holder, reason = current_holder, current_reason
                 elif _DIVIDER_RE.match(stripped):

@@ -17,8 +17,9 @@ if not __package__:
         _sys.path.insert(0, _pkg_parent)
 from wary.intake import owner
 from wary.graph import person_names
+from wary.recall import supersession
 from wary.recall.hook_queries import _content_tokens, _override
-from wary.recall.hook_render import assertion_candidates, assertion_leaves
+from wary.recall.hook_render import assertion_candidates, assertion_leaves, neutral_placement_enabled
 
 
 CANDIDATES = 8        # results asked of each search
@@ -88,11 +89,12 @@ def _reader_call(session, tool: str, arguments: dict, field: str):
     return _override('call', call)(session, tool, arguments, field)
 
 
-def retrieval_branches(texts, episodes=0, passages=0, artifacts=0):
+def retrieval_branches(texts, episodes=0, passages=0, artifacts=0, attachment_query: str | None = None):
     branches = [dict(stage=f'search_claims[{i+1}]', query=text, status='not_started') for i, text in enumerate(texts)]
-    branches += [dict(stage=name, query=texts[0], status='not_started') for name, enabled in
+    attach_query = (attachment_query or '').strip() or (texts[0] if texts else '')
+    branches += [dict(stage=name, query=attach_query, status='not_started') for name, enabled in
                  [('search_episodes', episodes), ('search_passages', passages), ('search_artifacts', artifacts)]
-                 if enabled and texts]
+                 if enabled and attach_query]
     return branches
 
 
@@ -101,7 +103,7 @@ def unsupported_setting(reason: str) -> dict:
                 searches=[], kept=[], omitted=[])
 
 
-async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, episodes: int=0, limit: int=CANDIDATES, before: str | None=None, rerank: bool=True, passages: int=0, artifacts: int=0, progress: dict | None=None, projects: list | None=None, concurrent: bool=False, exclude_kinds: list[str] | None=None, retry_claims: bool=True) -> dict:
+async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, episodes: int=0, limit: int=CANDIDATES, before: str | None=None, rerank: bool=True, passages: int=0, artifacts: int=0, progress: dict | None=None, projects: list | None=None, concurrent: bool=False, exclude_kinds: list[str] | None=None, retry_claims: bool=True, attachment_query: str | None=None) -> dict:
     """Read one session. A gated search checks the first result before searching further, then reads episodes
     and attachments in order. Ungated claim and attachment reads overlap, with completed results retained in
     request order. Episodes follow the claims. retry_claims allows flat and unscoped retries. before cuts source time.
@@ -120,7 +122,8 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
     out.update(searches=[], recent=[], episodes=[], passages=[], retrieval_stage='connect')
     if recent:
         raise ValueError('recent must be 0. The reader does not expose a latest-record feed.')
-    branches = retrieval_branches(texts, episodes, passages, artifacts)
+    attach_query = (attachment_query or '').strip() or (texts[0] if texts else '')
+    branches = retrieval_branches(texts, episodes, passages, artifacts, attachment_query=attach_query)
     out['branch_coverage'] = branches
 
     async def branch(session, stage, tool, arguments, field):
@@ -197,7 +200,7 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
 
             async def read_episodes():
                 out['retrieval_stage'] = 'search_episodes'
-                out['episodes'] = (await branch(session, 'search_episodes', 'search_episodes', dict(query=texts[0], limit=episodes, **cut), 'episodes'))['episodes']
+                out['episodes'] = (await branch(session, 'search_episodes', 'search_episodes', dict(query=attach_query, limit=episodes, **cut), 'episodes'))['episodes']
 
             async def optional(field, count, error_key):
                 tool = 'search_' + field
@@ -205,11 +208,11 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
                     out['retrieval_stage'] = tool
                 out[field] = []
                 try:
-                    payload = await branch(session, tool, tool, dict(query=texts[0], limit=count, **cut), field)
+                    payload = await branch(session, tool, tool, dict(query=attach_query, limit=count, **cut), field)
                     out[field] = payload[field]
                 except Exception as exc:
                     out[error_key] = f'{type(exc).__name__}: {exc}'[:300]
-            attachments = [(field, count, error_key) for field, count, error_key in [('passages', passages, 'passage_error'), ('artifacts', artifacts, 'artifact_error')] if count and texts]
+            attachments = [(field, count, error_key) for field, count, error_key in [('passages', passages, 'passage_error'), ('artifacts', artifacts, 'artifact_error')] if count and attach_query]
             if gate:
                 for number, text in enumerate(texts):
                     if out['searches'] and (not matches(out['searches'][0]['claims'])):
@@ -221,7 +224,7 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
                     out['searches'].append(await one_search(number, text, out['retrieval_stage']))
                     if out.get('configuration_error'):
                         return out
-                if episodes and texts:
+                if episodes and attach_query:
                     await read_episodes()
                 for attachment in attachments:
                     await optional(*attachment)
@@ -242,7 +245,7 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
                     results = await asyncio.gather(*(store_search(n, text) for n, text in enumerate(texts)), return_exceptions=True)
                     if results and (not out['searches']):
                         raise results[0]
-                    if episodes and texts:
+                    if episodes and attach_query:
                         await read_episodes()
                 out['retrieval_stage'] = 'retrieval[concurrent]'
                 try:
@@ -329,10 +332,26 @@ def kept_nodes(url: str, kept: list[dict]) -> dict:
                          for leaf in leaves], seconds=time.perf_counter() - start)
 
 
-# Node hop: for records judged directly relevant, fetch other standing decisions and corrections on the same
-# subject node via get_node_claims without re-asking the judge, fitting under the similar tier in RECORDS order.
-NODE_HOP = False
-NODE_HOP_KINDS = ('DECISION', 'CORRECTION')  # standing rulings only; REQUIREMENT nodes often hold one-off prompts
+# Node hop: for records judged directly relevant in Pass 1, follow their non-actor subject nodes
+# (and bounded 1-hop reviewed/linked neighbors on live turns) to surface unseen standing claims,
+# strictly filtered for mega-hubs/hygiene and re-judged in Pass 2 before anything enters context.
+# Override via WARY_NODE_HOP=0|false|no|off to disable.
+NODE_HOP = (owner.env('NODE_HOP', '1') or '1').strip().lower() not in ('0', 'false', 'no', 'off')
+NODE_HOP_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT', 'PRINCIPLE')
+NODE_HOP_MAX_SUBJECTS = 6
+NODE_HOP_MAX_NEIGHBORS = 4
+NODE_HOP_LIMIT_PER_NODE = 20
+NODE_HOP_MAX_CANDIDATES = 8
+NODE_HOP_MEGA_HUB_CLAIMS = 40
+NODE_HOP_MEGA_HUB_INCOMING = 60
+NODE_HOP_MEGA_HUB_INCOMING_KEEP = 4
+NODE_HOP_HUB_BARRIER_LABELS = frozenset({'Person', 'User', 'Actor', 'Assistant'})
+HOOK_INCOMING_MEMBERS_CAP = 6
+
+
+def hook_incoming_members_enabled() -> bool:
+    """Opt-in flag (`WARY_HOOK_INCOMING_MEMBERS=1`, default off) enabling bounded incoming PART_OF expansion."""
+    return (owner.env('HOOK_INCOMING_MEMBERS', '0') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
 
 # Subject discovery is independent of a direct record. These are transport/work bounds, not relevance thresholds:
 # the existing judge still decides whether the resulting evidence bears on this turn.
@@ -729,10 +748,20 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
             if alternative_ids:
                 await read_subjects(alternative_ids, 'alternative_claims')
             raw_links = []
+            raw_incoming_members = []
+            incoming_member_counts: dict[str, int] = {}
+            include_incoming = hook_incoming_members_enabled()
             try:
                 state['stage'] = 'get_node_links'
-                link_reply = await _reader_call(session, 'get_node_links', dict(node_uuids=list(nodes), before=before), 'links')
+                link_args = dict(node_uuids=list(nodes), before=before)
+                if include_incoming:
+                    link_args['include_incoming_members'] = True
+                link_reply = await _reader_call(session, 'get_node_links', link_args, 'links')
                 raw_links = link_reply['links']
+                if include_incoming:
+                    raw_incoming_members = link_reply.get('incoming_members') or []
+                    incoming_member_counts = link_reply.get('incoming_member_counts') or {}
+                    state['incoming_member_counts'] = incoming_member_counts
                 state['link_withheld'] = link_reply.get('withheld')
                 state['link_anomalies'] = link_reply.get('anomalies') or []
                 state['link_excluded'] = link_reply.get('excluded') or []
@@ -744,6 +773,40 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
             ambiguous_alias_nodes = state.get('ambiguous_alias_nodes') or {}
             common_noun_nodes = state.get('common_noun_nodes') or {}
             prompt_context_tokens = _domain_tokens(' '.join(literal_texts)) | set(context_tokens)
+            # Record factual PART_OF placements for optional neutral placement rendering,
+            # excluding withheld hub-barrier (e.g. Assistant/Person) and contextless homonym links.
+            placements_by_node: dict[str, list[dict]] = {}
+
+            def _record_placement(lk: dict) -> None:
+                if lk.get('type') != 'PART_OF':
+                    return
+                fn = lk.get('from_node') or {}
+                tn = lk.get('to_node') or {}
+                fu, tu = fn.get('uuid'), tn.get('uuid')
+                fname, tname = fn.get('name'), tn.get('name')
+                if not fu or not tu or not fname or not tname:
+                    return
+                if NODE_HOP_HUB_BARRIER_LABELS & set(fn.get('labels') or ()):
+                    return
+                if route == 'literal' and 'Assistant' in (tn.get('labels') or ()) and tu not in nodes:
+                    return
+                nav_from = lk.get('navigation_from')
+                matched_alias = ambiguous_alias_nodes.get(fu)
+                if not matched_alias and isinstance(nav_from, dict):
+                    matched_alias = ambiguous_alias_nodes.get(nav_from.get('uuid'))
+                if matched_alias:
+                    link_tokens = (_domain_tokens(str(fname)) | _domain_tokens(str(tname))) - {matched_alias}
+                    if not ((prompt_context_tokens - {matched_alias}) & link_tokens):
+                        return
+                bucket = placements_by_node.setdefault(fu, [])
+                if not any(p['to_uuid'] == tu for p in bucket):
+                    bucket.append(dict(
+                        from_uuid=fu, from_name=fname, to_uuid=tu, to_name=tname,
+                        contract=lk.get('contract'), type='PART_OF',
+                    ))
+
+            for link in raw_links:
+                _record_placement(link)
             accepted, new_nodes = [], []
             for link in raw_links:
                 reviewed = link.get('contract') == owner.contract('concept-correspondence-1')
@@ -794,6 +857,52 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
                     new_nodes.append(uid)
                 elif uid not in nodes:
                     overflow.append(dict(uuid=uid, name=target.get('name'), requested=link['type']))
+            if include_incoming and raw_incoming_members:
+                seed_ids = set(nodes)
+                incoming_by_anchor: dict[str, list[dict]] = {}
+                for lk in raw_incoming_members:
+                    dst = lk.get('to_node') or {}
+                    anchor_uid = dst.get('uuid')
+                    if anchor_uid in seed_ids:
+                        incoming_by_anchor.setdefault(anchor_uid, []).append(lk)
+                for anchor_uid, inc_list in incoming_by_anchor.items():
+                    if anchor_uid in ambiguous_alias_nodes or (not source_recall and anchor_uid in common_noun_nodes):
+                        continue
+                    total_inc = int(incoming_member_counts.get(anchor_uid) or len(inc_list))
+                    is_mega = total_inc > NODE_HOP_MEGA_HUB_INCOMING
+                    cap = NODE_HOP_MEGA_HUB_INCOMING_KEEP if is_mega else HOOK_INCOMING_MEMBERS_CAP
+                    ranked_inc: list[tuple[int, str, str, dict, dict, dict]] = []
+                    for lk in inc_list:
+                        fn = lk.get('from_node') or {}
+                        dst = lk.get('to_node') or {}
+                        fuid = fn.get('uuid')
+                        flabels = fn.get('labels') or []
+                        if not fuid or fuid in nodes or (NODE_HOP_HUB_BARRIER_LABELS & set(flabels)):
+                            continue
+                        overlap = len(_domain_tokens(str(fn.get('name') or '')) & prompt_context_tokens) if prompt_context_tokens else 0
+                        if is_mega and overlap == 0:
+                            withheld_links.append(dict(
+                                edge_uuid=lk.get('edge_uuid'),
+                                reason='mega-hub incoming member without context overlap',
+                            ))
+                            continue
+                        ranked_inc.append((overlap, str(fn.get('name') or ''), fuid, lk, fn, dst))
+                    ranked_inc.sort(key=lambda item: (-item[0], item[1], item[2]))
+                    for _, _, fuid, lk, fn, dst in ranked_inc[:cap]:
+                        enriched_lk = dict(
+                            lk,
+                            navigation_direction='incoming',
+                            navigation_from=dst,
+                            navigation_to=fn,
+                        )
+                        _record_placement(enriched_lk)
+                        accepted.append(enriched_lk)
+                        if fuid not in nodes and len(nodes) < 50:
+                            nodes[fuid] = dict(node=fn, queries=nodes[anchor_uid]['queries'], via_link=enriched_lk)
+                            new_nodes.append(fuid)
+                        elif fuid not in nodes:
+                            overflow.append(dict(uuid=fuid, name=fn.get('name'), requested='PART_OF_INCOMING'))
+            state['placements_by_node'] = placements_by_node
             links.extend(accepted)
             if new_nodes:
                 await read_subjects(new_nodes, 'linked_claims')
@@ -826,17 +935,27 @@ def subject_snapshot(state: dict, before: str | None) -> dict:
                                                          if withheld else None), via_link=entry.get('via_link')))
         common_noun_nodes = state.get('common_noun_nodes') or {}
         common_flag = dict(common_noun=True) if uid in common_noun_nodes else {}
+        placements_by_node = state.get('placements_by_node') or {}
+        attach_placement = neutral_placement_enabled()
         for claim in row.get('claims') or []:
             if claim.get('record'):
+                placement_extra = {}
+                if attach_placement:
+                    node_placements = list(placements_by_node.get(uid) or [])
+                    tgt_uid = claim.get('target_node_uuid')
+                    if tgt_uid and tgt_uid != uid:
+                        node_placements.extend(placements_by_node.get(tgt_uid) or [])
+                    if node_placements:
+                        placement_extra['graph_placement'] = node_placements
                 claims.append(dict(claim, subject_discovery=dict(uuid=uid, name=node.get('name'),
                                    queries=entry['queries'], via_link=entry.get('via_link'), route=state.get('route'),
-                                   **common_flag)))
+                                   **common_flag), **placement_extra))
                 for link in links:
                     destination = link.get('navigation_to') or link['to_node']
                     if destination['uuid'] == uid and link != entry.get('via_link'):
                         claims.append(dict(claim, subject_discovery=dict(uuid=uid, name=node.get('name'),
                                            queries=entry['queries'], via_link=link, route=state.get('route'),
-                                           **common_flag)))
+                                           **common_flag), **placement_extra))
         for prop in properties:
             import hashlib
             span = prop['evidence'][0]
@@ -909,65 +1028,316 @@ def selected_subject_continuations(kept: list[dict], subject: dict, before: str 
     return out
 
 
-async def node_claims(url: str, nodes: list[str]) -> list[dict]:
-    """The reader's per-node results for these node uuids: each node's own decisions, corrections and requirements."""
+async def node_claims(url: str, nodes: list[str], *, before: str | None = None,
+                      limit_per_node: int = NODE_HOP_LIMIT_PER_NODE) -> list[dict]:
+    """The reader's per-node results for these node uuids: each node's standing claims."""
+    before = _normalize_before(before)
     from mcp import ClientSession
     try:
         from mcp.client.streamable_http import streamable_http_client as transport
     except ImportError:
         from mcp.client.streamable_http import streamablehttp_client as transport
+    out: list[dict] = []
     async with transport(url) as (read, write, *_):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            return (await _reader_call(session, 'get_node_claims', dict(node_uuids=nodes, kinds=list(NODE_HOP_KINDS)),
-                               'results'))['results']
+            for i in range(0, len(nodes), SUBJECT_CLAIM_BATCH):
+                batch = nodes[i:i + SUBJECT_CLAIM_BATCH]
+                args: dict = dict(node_uuids=batch, kinds=list(NODE_HOP_KINDS), limit_per_node=limit_per_node)
+                if before:
+                    args['before'] = before
+                reply = await _reader_call(session, 'get_node_claims', args, 'results')
+                out.extend(reply['results'])
+    return out
+
+
+async def _node_hop_fetch(url: str, subjects: list[str], *, before: str | None = None,
+                          context_tokens: frozenset[str] = frozenset(),
+                          include_neighbors: bool = True) -> dict:
+    """Single-session bounded fetch for Pass-2 NODE_HOP: optional 1-hop guarded links + standing claims."""
+    before = _normalize_before(before)
+    direct_subjects = list(dict.fromkeys(subjects))[:NODE_HOP_MAX_SUBJECTS]
+    from mcp import ClientSession
+    try:
+        from mcp.client.streamable_http import streamable_http_client as transport
+    except ImportError:
+        from mcp.client.streamable_http import streamablehttp_client as transport
+
+    neighbor_links: dict[str, dict] = {}
+    top_neighbors: list[str] = []
+    link_error: str | None = None
+    results: list[dict] = []
+
+    async with transport(url) as (read, write, *_):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            if include_neighbors and before is None and direct_subjects:
+                try:
+                    link_reply = await _reader_call(
+                        session,
+                        'get_node_links',
+                        dict(node_uuids=direct_subjects, include_incoming_members=True),
+                        'links',
+                    )
+                except Exception as exc:  # noqa: BLE001 - link expansion is optional; keep direct subjects
+                    link_error = format_error(exc)
+                    link_reply = {}
+                subject_set = set(direct_subjects)
+                scored: dict[str, tuple[int, int, dict]] = {}
+
+                def consider(uid: str | None, labels: list[str] | None, prio: int, overlap: int, lk: dict) -> None:
+                    if not uid or uid in subject_set:
+                        return
+                    if NODE_HOP_HUB_BARRIER_LABELS & set(labels or ()):
+                        return
+                    prev = scored.get(uid)
+                    cand = (prio, overlap, lk)
+                    if prev is None or (cand[0], cand[1]) > (prev[0], prev[1]):
+                        scored[uid] = cand
+
+                for lk in link_reply.get('links') or []:
+                    reviewed = lk.get('contract') == owner.contract('concept-correspondence-1')
+                    src = lk.get('navigation_from') if reviewed else (lk.get('from_node') or {})
+                    dst = lk.get('navigation_to') if reviewed else (lk.get('to_node') or {})
+                    if not isinstance(src, dict) or not isinstance(dst, dict):
+                        continue
+                    if src.get('uuid') not in subject_set:
+                        continue
+                    overlap = len(_domain_tokens(str(dst.get('name') or '')) & context_tokens) if context_tokens else 0
+                    if reviewed:
+                        consider(dst.get('uuid'), dst.get('labels'), 2, overlap, lk)
+                    elif lk.get('type') == 'PART_OF':
+                        if not _is_generic_placement_node(src) or overlap > 0 or not context_tokens:
+                            consider(dst.get('uuid'), dst.get('labels'), 1, overlap, lk)
+
+                incoming_counts = link_reply.get('incoming_member_counts') or {}
+                incoming_by_anchor: dict[str, list[dict]] = {}
+                for lk in link_reply.get('incoming_members') or []:
+                    dst = lk.get('to_node') or {}
+                    anchor_uid = dst.get('uuid')
+                    if anchor_uid in subject_set:
+                        incoming_by_anchor.setdefault(anchor_uid, []).append(lk)
+                for anchor_uid, inc_list in incoming_by_anchor.items():
+                    total_inc = int(incoming_counts.get(anchor_uid) or len(inc_list))
+                    is_mega = total_inc > NODE_HOP_MEGA_HUB_INCOMING
+                    cap = NODE_HOP_MEGA_HUB_INCOMING_KEEP if is_mega else 6
+                    ranked_inc: list[tuple[int, str, dict, list[str]]] = []
+                    for lk in inc_list:
+                        fn = lk.get('from_node') or {}
+                        fuid = fn.get('uuid')
+                        flabels = fn.get('labels') or []
+                        if not fuid or fuid in subject_set or (NODE_HOP_HUB_BARRIER_LABELS & set(flabels)):
+                            continue
+                        overlap = len(_domain_tokens(str(fn.get('name') or '')) & context_tokens) if context_tokens else 0
+                        if (is_mega or context_tokens) and overlap == 0:
+                            continue
+                        ranked_inc.append((overlap, fuid, lk, flabels))
+                    ranked_inc.sort(key=lambda item: (-item[0], item[1]))
+                    for overlap, fuid, lk, flabels in ranked_inc[:cap]:
+                        consider(fuid, flabels, 0, overlap, lk)
+
+                ranked_neighbors = sorted(
+                    scored.items(),
+                    key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
+                )[:NODE_HOP_MAX_NEIGHBORS]
+                for uid, (_, _, lk) in ranked_neighbors:
+                    top_neighbors.append(uid)
+                    neighbor_links[uid] = lk
+
+            fetch_ids = list(dict.fromkeys([*direct_subjects, *top_neighbors]))
+            for i in range(0, len(fetch_ids), SUBJECT_CLAIM_BATCH):
+                batch = fetch_ids[i:i + SUBJECT_CLAIM_BATCH]
+                args: dict = dict(node_uuids=batch, kinds=list(NODE_HOP_KINDS), limit_per_node=NODE_HOP_LIMIT_PER_NODE)
+                if before:
+                    args['before'] = before
+                reply = await _reader_call(session, 'get_node_claims', args, 'results')
+                results.extend(reply['results'])
+
+    return dict(
+        results=results,
+        neighbor_links=neighbor_links,
+        expanded_neighbors=top_neighbors,
+        link_error=link_error,
+    )
 
 
 def node_hop(url: str, prompt: str, conversation: str, verdict: dict, candidates: list[dict], shown: frozenset,
-             budget: float) -> dict:
-    """NODE_HOP for one turn. Returns the receipt block; when the nodes held anything new, also 'kept' (the
-    candidate dicts, each with via_node) and 'tier' (all 'node') for the caller to merge."""
+             budget: float, *, before: str | None = None, context_tokens: frozenset[str] = frozenset(),
+             session_id: str | None = None, compacted_since: str = '', visible_since: str = '',
+             recall_requested: bool = False, include_neighbors: bool = True) -> dict:
+    """Gather bounded, hub-guarded, pre-filtered Pass-2 candidates from Pass-1 `direct` subject nodes.
+
+    Returns the receipt block plus `'candidates'` (at most NODE_HOP_MAX_CANDIDATES) for the caller to
+    re-judge via `judge_records` — never injects unjudged claims into context.
+    """
     start = time.perf_counter()
     direct = [c for c in verdict['kept'] if verdict['tier'].get(c['record']) == 'direct' and c.get('uuid')
-              and 'artifact' not in c and 'passage' not in c]
+              and 'artifact' not in c and 'passage' not in c and 'source_window' not in c]
     if not direct:
         return dict(status='no direct record')
-    hop = {}
-    lookup_edges = _override('edge_nodes', edge_nodes)
+    hop: dict = {}
     try:
-        edges = asyncio.run(asyncio.wait_for(lookup_edges(url, [c['uuid'] for c in direct]),
-                                             max(0.1, min(budget, KEPT_NODES_SECONDS))))
-        diagnostics = {uid: e['error'] for uid, e in edges.items() if e.get('error')}
+        edges: dict[str, dict] = {}
+        missing_uuids: list[str] = []
+        for c in direct:
+            uid = c['uuid']
+            src, tgt = c.get('source_node_uuid'), c.get('target_node_uuid')
+            if not tgt and isinstance(c.get('subject_discovery'), dict):
+                tgt = c['subject_discovery'].get('uuid')
+            if tgt:
+                edges[uid] = dict(source_node_uuid=src, target_node_uuid=tgt, edge_name=c.get('kind'))
+            elif uid not in edges and uid not in missing_uuids:
+                missing_uuids.append(uid)
+        if missing_uuids:
+            lookup_edges = _override('edge_nodes', edge_nodes)
+            fetched_edges = asyncio.run(asyncio.wait_for(
+                lookup_edges(url, missing_uuids),
+                max(0.1, min(budget, KEPT_NODES_SECONDS)),
+            ))
+            edges.update(fetched_edges)
+        diagnostics = {uid: e['error'] for uid, e in edges.items() if isinstance(e, dict) and e.get('error')}
         if diagnostics:
             hop.update(edge_errors=diagnostics, edge_lookup='failed' if len(diagnostics) == len(edges) else 'partial')
-        actors = {e.get('source_node_uuid') for e in edges.values()}
-        subjects = list(dict.fromkeys(e['target_node_uuid'] for e in edges.values()
-                                      if e.get('target_node_uuid') and e['target_node_uuid'] not in actors))
+        actors = {e.get('source_node_uuid') for e in edges.values() if isinstance(e, dict) and e.get('source_node_uuid')}
+        subjects = list(dict.fromkeys(
+            e['target_node_uuid'] for e in edges.values()
+            if isinstance(e, dict) and e.get('target_node_uuid') and e['target_node_uuid'] not in actors
+        ))[:NODE_HOP_MAX_SUBJECTS]
         if not subjects:
             return dict(hop, status=f"edge lookup {hop['edge_lookup']}" if diagnostics else 'no subject node to follow',
-                        seconds=time.perf_counter() - start)
+                        seconds=round(time.perf_counter() - start, 3))
+        ctx_tokens = frozenset(context_tokens) | _domain_tokens(prompt) | _domain_tokens(conversation[-2500:])
         left = budget - (time.perf_counter() - start)
-        results = asyncio.run(asyncio.wait_for(node_claims(url, subjects), max(0.1, min(left, KEPT_NODES_SECONDS))))
+        if left < 0.25:
+            return dict(hop, status='budget exhausted', followed=[c['record'] for c in direct if c['uuid'] not in diagnostics],
+                        seconds=round(time.perf_counter() - start, 3))
+        patched_claims = _override('node_claims', node_claims)
+        neighbor_links: dict[str, dict] = {}
+        expanded_neighbors: list[str] = []
+        if patched_claims is not node_claims:
+            results = asyncio.run(asyncio.wait_for(patched_claims(url, subjects), max(0.1, min(left, KEPT_NODES_SECONDS))))
+        else:
+            fetched = asyncio.run(asyncio.wait_for(
+                _node_hop_fetch(
+                    url, subjects, before=before, context_tokens=ctx_tokens,
+                    include_neighbors=include_neighbors,
+                ),
+                max(0.1, min(left, KEPT_NODES_SECONDS)),
+            ))
+            results = fetched['results']
+            neighbor_links = fetched['neighbor_links']
+            expanded_neighbors = fetched['expanded_neighbors']
+            if fetched.get('link_error'):
+                hop['link_error'] = fetched['link_error']
+
+        from wary.recall import hook_select as _select
         held = {leaf.get('record') for c in candidates for leaf in assertion_leaves(c)} | set(shown)
+        subject_set = set(subjects)
         nodes, fresh = [], {}
+        meta_by_rec: dict[str, tuple[int, int, int, str]] = {}
+        kind_rank_map = {'CORRECTION': 0, 'DECISION': 1, 'REQUIREMENT': 2, 'PRINCIPLE': 3}
+
         for r in results:
-            mine = [c for c in r.get('claims') or [] if c.get('record') and c['record'] not in held]
-            nodes.append(dict(node_uuid=r.get('node_uuid'), name=(r.get('node') or {}).get('name'),
-                              labels=(r.get('node') or {}).get('labels'), available=r.get('available'),
-                              eligible=r.get('eligible_leaf_count'), returned=len(r.get('claims') or []),
-                              truncated=r.get('truncated'), new=[c['record'] for c in mine]))
-            for c in mine:
-                fresh.setdefault(c['record'], dict(c, via_node=r.get('node_uuid')))
-        block = dict(hop, followed=[c['record'] for c in direct if c['uuid'] not in diagnostics], nodes=nodes,
-                     offered=list(fresh))
-        if not fresh:
-            return dict(block, status='nothing new on those nodes', seconds=time.perf_counter() - start)
-        return dict(block, status='added', kept=list(fresh.values()), tier={record: 'node' for record in fresh},
-                    seconds=time.perf_counter() - start)
+            n_uid = r.get('node_uuid')
+            node_meta = r.get('node') or {}
+            n_labels = list(node_meta.get('labels') or [])
+            n_name = str(node_meta.get('name') or '')
+            eligible_count = r.get('eligible_leaf_count')
+            if NODE_HOP_HUB_BARRIER_LABELS & set(n_labels):
+                nodes.append(dict(
+                    node_uuid=n_uid, name=n_name or None, labels=n_labels,
+                    available=r.get('available'), eligible=eligible_count,
+                    returned=len(r.get('claims') or []), truncated=r.get('truncated'),
+                    skipped='hub_barrier', new=[],
+                ))
+                continue
+            is_mega_hub = isinstance(eligible_count, int) and eligible_count > NODE_HOP_MEGA_HUB_CLAIMS
+            is_direct_subj = n_uid in subject_set
+            via_lk = neighbor_links.get(n_uid)
+            is_reviewed_link = bool(via_lk and via_lk.get('contract') == owner.contract('concept-correspondence-1'))
+            kept_for_node: list[str] = []
+            filtered_mega = 0
+            for c in r.get('claims') or []:
+                rec = c.get('record')
+                if not rec or rec in fresh:
+                    continue
+                leaves = assertion_leaves(c)
+                if any(supersession.is_actively_superseded(leaf.get('relations'), before=before) for leaf in leaves):
+                    continue
+                if any(leaf.get('record') in held for leaf in leaves):
+                    continue
+                if any(_select.same_uncompacted_session(
+                    leaf, session_id, compacted_since, visible_since=visible_since, recall_requested=recall_requested,
+                ) for leaf in leaves):
+                    continue
+                if not recall_requested and any(_select.is_one_off_task_record(leaf) for leaf in leaves):
+                    continue
+                if not recall_requested and not is_direct_subj and any(
+                    _select.is_unrelated_project_local(leaf, ctx_tokens) for leaf in leaves
+                ):
+                    continue
+                claim_tokens = _domain_tokens(f"{c.get('statement') or ''} {n_name}")
+                overlap = len(claim_tokens & ctx_tokens) if ctx_tokens else 0
+                if is_mega_hub and ctx_tokens and overlap == 0:
+                    filtered_mega += 1
+                    continue
+                enriched = dict(
+                    c,
+                    via_node=n_uid,
+                    subject_discovery=dict(
+                        uuid=n_uid,
+                        name=n_name or None,
+                        via_link=via_lk,
+                        route='node_hop',
+                    ),
+                )
+                fresh[rec] = enriched
+                kept_for_node.append(rec)
+                src_prio = 0 if (is_direct_subj or is_reviewed_link) else 1
+                k_rank = kind_rank_map.get(str(c.get('kind') or ''), 4)
+                meta_by_rec[rec] = (src_prio, overlap, k_rank, str(c.get('valid_at') or ''))
+
+            node_entry = dict(
+                node_uuid=n_uid, name=n_name or None, labels=n_labels,
+                available=r.get('available'), eligible=eligible_count,
+                returned=len(r.get('claims') or []), truncated=r.get('truncated'),
+                is_mega_hub=is_mega_hub, new=kept_for_node,
+            )
+            if filtered_mega:
+                node_entry['mega_hub_filtered'] = filtered_mega
+            if not is_direct_subj:
+                node_entry['expanded_neighbor'] = True
+            nodes.append(node_entry)
+
+        # Deterministic ranking: direct/reviewed-link first, then context overlap, kind priority, recency.
+        ranked_records = sorted(
+            fresh.keys(),
+            key=lambda rec: (
+                meta_by_rec[rec][0],
+                -meta_by_rec[rec][1],
+                meta_by_rec[rec][2],
+                tuple(-ord(ch) for ch in meta_by_rec[rec][3]),
+                rec,
+            ),
+        )[:NODE_HOP_MAX_CANDIDATES]
+        ordered = [fresh[rec] for rec in ranked_records]
+
+        block = dict(
+            hop,
+            followed=[c['record'] for c in direct if c['uuid'] not in diagnostics],
+            direct_subjects=len(subjects),
+            expanded_neighbors=len(expanded_neighbors),
+            nodes=nodes,
+            offered=ranked_records,
+            total_fresh=len(fresh),
+        )
+        if not ordered:
+            return dict(block, status='nothing new on those nodes', seconds=round(time.perf_counter() - start, 3))
+        return dict(block, status='candidates_ready', candidates=ordered, seconds=round(time.perf_counter() - start, 3))
     except BaseException as exc:  # noqa: BLE001 - the hop must never cost the turn what it already has
         if isinstance(exc, KeyboardInterrupt):
             raise
-        return dict(hop, status='failed', error=f'{type(exc).__name__}: {exc}'[:300], seconds=time.perf_counter() - start,
+        return dict(hop, status='failed', error=format_error(exc), seconds=round(time.perf_counter() - start, 3),
                     **(dict(judge_attempt=exc.wary_judge_attempt) if getattr(exc, 'wary_judge_attempt', None) else {}))
 
 

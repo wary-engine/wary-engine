@@ -566,13 +566,27 @@ def default_ref(kind: str, path: Path, *, raw: str | None = None, conversation_i
     raise ValueError(f'unsupported personal source kind: {kind!r}')
 
 
+def codex_non_human_reason(meta: dict) -> str | None:
+    """Return the exclusion reason if Codex session_meta indicates a non-human thread."""
+    if not isinstance(meta, dict):
+        return None
+    if meta.get('parent_thread_id'):
+        return 'spawned agent conversation'
+    if meta.get('thread_source') in {'guardian_review', 'onboarding_checklist'}:
+        return 'guardian or onboarding conversation'
+    if meta.get('originator') == 'codex_exec' or meta.get('source') == 'exec':
+        return 'headless codex exec conversation'
+    return None
+
+
 def _session(raw: str, entry: dict, path: Path) -> str:
     kind = entry['kind']
     if kind == 'Codex session':
         meta = _sibling('load').codex_meta(raw)
         session = str(UUID(meta['id']))
-        if meta.get('parent_thread_id') or meta.get('thread_source') == 'onboarding_checklist':
-            raise ValueError('personal source is a subagent or onboarding session')
+        reason = codex_non_human_reason(meta)
+        if reason:
+            raise ValueError(f'personal source is a non-human or subagent session ({reason})')
         prefix, _, relative = entry['ref'].partition(':')
         relative_path = PurePosixPath(relative)
         if (prefix != 'codex' or not relative or relative_path.is_absolute() or '..' in relative_path.parts

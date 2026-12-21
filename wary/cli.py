@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from importlib import import_module, metadata, util as importlib_util
+import os
 import sys
 
 
@@ -22,6 +23,7 @@ _ALL_CORE_COMMANDS: tuple[tuple[str, str, str, str], ...] = (
 
 _ALL_OPS_COMMANDS: tuple[tuple[str, str, str, str], ...] = (
     ('exchange', 'wary.graph.record_exchange', 'main', 'Transfer accepted records and refresh canonical graph snapshots'),
+    ('export', 'wary.recall.okf_export', 'main', 'Export a one-way read-only OKF or Markdown inspection bundle'),
     ('gallery', 'wary.recall.graph_gallery', 'main', 'Launch the loopback read-only Graph Gallery UI'),
     ('reconcile', 'wary.librarian.reconcile_pipeline', 'main', 'Run bounded 3-tier Live Librarian reconciliation'),
     ('currency', 'wary.graph.currency', 'main', 'Stage and review temporal transitions (replaces/refines/suspends)'),
@@ -126,24 +128,191 @@ def _invoke(argv_for_cmd: list[str], fn, *args, **kwargs) -> int:
     return 0 if rc is None else int(rc)
 
 
+def _hook_disabled_by_env() -> bool:
+    val = (os.environ.get('WARY_HOOK_ENABLED') or '').strip().lower()
+    return val in ('0', 'false', 'off', 'no')
+
+
+def _emit_hook_startup_failure(client: str, exc: Exception) -> int:
+    """Fail open with valid client protocol JSON when a turn-time hook cannot even import."""
+    import json
+
+    notice = f'Wary memory unavailable for this turn ({type(exc).__name__}).'
+    if client == 'antigravity':
+        text = (
+            '<wary-delivery>\n'
+            'Briefly show this Wary memory status to the user at the start of your reply:\n'
+            f'Memory delivery status: {notice}\n'
+            '</wary-delivery>'
+        )
+        payload = {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
+        sys.stdout.write(json.dumps(payload))
+        sys.stdout.flush()
+        return 0
+    if client == 'gemini-cli':
+        payload = {
+            'systemMessage': notice,
+            'hookSpecificOutput': {
+                'hookEventName': 'BeforeAgent',
+                'additionalContext': f'Briefly show this memory status to the user: {notice}',
+            },
+        }
+        print(json.dumps(payload), end='', flush=True)
+        return 0
+    if client == 'codex':
+        payload = {
+            'systemMessage': notice,
+            'hookSpecificOutput': {
+                'hookEventName': 'UserPromptSubmit',
+                'additionalContext': f'Briefly show this memory status to the user: {notice}',
+            },
+        }
+        print(json.dumps(payload), end='', flush=True)
+        return 0
+    payload = {
+        'systemMessage': notice,
+        'hookSpecificOutput': {
+            'hookEventName': 'UserPromptSubmit',
+            'additionalContext': notice,
+        },
+    }
+    print(json.dumps(payload), end='', flush=True)
+    return 0
+
+
+class _BytesWriteTracker:
+    """Proxy stdout.buffer writes back to the parent `_StdoutWriteTracker`."""
+
+    def __init__(self, wrapped, parent: '_StdoutWriteTracker'):
+        self._wrapped = wrapped
+        self._parent = parent
+
+    def write(self, data):
+        if data:
+            self._parent.wrote = True
+        return self._wrapped.write(data)
+
+    def writelines(self, lines):
+        buffered = list(lines)
+        if any(buffered):
+            self._parent.wrote = True
+        return self._wrapped.writelines(buffered)
+
+    def flush(self):
+        return self._wrapped.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+class _StdoutWriteTracker:
+    """Detect whether a turn-time hook already emitted bytes to stdout before raising."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self.wrote = False
+
+    def write(self, data):
+        if data:
+            self.wrote = True
+        return self._wrapped.write(data)
+
+    def writelines(self, lines):
+        buffered = list(lines)
+        if any(buffered):
+            self.wrote = True
+        return self._wrapped.writelines(buffered)
+
+    @property
+    def buffer(self):
+        return _BytesWriteTracker(self._wrapped.buffer, self)
+
+    def flush(self):
+        return self._wrapped.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+def _run_hook_fail_open(client: str, module_name: str, argv: list[str], prog_args: list[str], *, prog: str | None = None) -> int:
+    orig_stdout = sys.stdout
+    tracker = _StdoutWriteTracker(orig_stdout)
+    sys.stdout = tracker  # type: ignore[assignment]
+    try:
+        mod = import_module(module_name)
+        if prog is not None:
+            return _invoke(prog_args, mod.cli, argv, prog=prog)
+        return _invoke(prog_args, mod.cli, argv)
+    except Exception as exc:  # noqa: BLE001 - turn-time hooks must fail open
+        sys.stdout = orig_stdout
+        if tracker.wrote:
+            # Never append a second JSON object onto already-emitted protocol stdout.
+            print(f'wary hook post-emit error ({type(exc).__name__}).', file=sys.stderr)
+            return 0
+        return _emit_hook_startup_failure(client, exc)
+    finally:
+        sys.stdout = orig_stdout
+
+
 def _dispatch_hook(rest: list[str]) -> int:
     if rest and rest[0] == 'antigravity':
-        mod = import_module('wary.hooks.antigravity_memory')
-        return _invoke(['wary hook antigravity', *rest[1:]], mod.cli, rest[1:])
+        sub_args = rest[1:]
+        is_help = any(arg in ('-h', '--help') for arg in sub_args)
+        if not is_help and _hook_disabled_by_env():
+            sys.stdout.write('{}')
+            sys.stdout.flush()
+            return 0
+        if is_help:
+            mod = import_module('wary.hooks.antigravity_memory')
+            return _invoke(['wary hook antigravity', *sub_args], mod.cli, sub_args)
+        return _run_hook_fail_open('antigravity', 'wary.hooks.antigravity_memory', sub_args, ['wary hook antigravity', *sub_args])
     if rest and rest[0] == 'codex':
-        mod = import_module('wary.hooks.codex_memory')
-        return _invoke(['wary hook codex', *rest[1:]], mod.cli, rest[1:])
+        sub_args = rest[1:]
+        is_help = any(arg in ('-h', '--help') for arg in sub_args)
+        if not is_help and _hook_disabled_by_env():
+            return 0
+        if is_help:
+            mod = import_module('wary.hooks.codex_memory')
+            return _invoke(['wary hook codex', *sub_args], mod.cli, sub_args)
+        return _run_hook_fail_open('codex', 'wary.hooks.codex_memory', sub_args, ['wary hook codex', *sub_args])
     if rest and rest[0] == 'gemini-cli':
-        mod = import_module('wary.hooks.gemini_cli_memory')
-        return _invoke(['wary hook gemini-cli', *rest[1:]], mod.cli, rest[1:])
+        sub_args = rest[1:]
+        is_help = any(arg in ('-h', '--help') for arg in sub_args)
+        if not is_help and _hook_disabled_by_env():
+            return 0
+        if is_help:
+            mod = import_module('wary.hooks.gemini_cli_memory')
+            return _invoke(['wary hook gemini-cli', *sub_args], mod.cli, sub_args)
+        return _run_hook_fail_open('gemini-cli', 'wary.hooks.gemini_cli_memory', sub_args, ['wary hook gemini-cli', *sub_args])
     if rest and rest[0] == 'prompt':
         rest = rest[1:]
-    mod = import_module('wary.hooks.wary_prompt')
-    return _invoke(['wary hook', *rest], mod.cli, rest, prog='wary hook')
+    is_turn_hook = not rest
+    if is_turn_hook and _hook_disabled_by_env():
+        return 0
+    if not is_turn_hook:
+        mod = import_module('wary.hooks.wary_prompt')
+        return _invoke(['wary hook', *rest], mod.cli, rest, prog='wary hook')
+    return _run_hook_fail_open('prompt', 'wary.hooks.wary_prompt', rest, ['wary hook', *rest], prog='wary hook')
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    # Honor leading --state-root <DIR> before importing owner/hook modules (binds GUI IDE hooks to custom state roots).
+    while args and (args[0] == '--state-root' or args[0].startswith('--state-root=')):
+        if args[0] == '--state-root':
+            if len(args) < 2 or not args[1].strip():
+                print('wary: --state-root requires a directory path', file=sys.stderr)
+                return 2
+            raw_state = args[1]
+            args = args[2:]
+        else:
+            raw_state = args[0].split('=', 1)[1]
+            if not raw_state.strip():
+                print('wary: --state-root requires a directory path', file=sys.stderr)
+                return 2
+            args = args[1:]
+        from pathlib import Path as _Path
+        os.environ['WARY_STATE_ROOT'] = str(_Path(raw_state).expanduser().resolve())
     if not args or args[0] in ('-h', '--help', 'help'):
         if args and args[0] == 'help' and len(args) > 1:
             return main([args[1], *args[2:], '--help'])

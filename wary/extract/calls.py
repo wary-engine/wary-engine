@@ -32,6 +32,7 @@ if not __package__:
         _sys.path.insert(0, _pkg_parent)
 from wary.extract import model_receipts
 from wary.intake import owner
+from wary.intake.process_lock import atomic_write_text, locked
 
 ROOT = owner.ROOT
 # OpenAI pricing page, Tools (fetched 2026-10-30): "Web search (all models)" $10.00 / 1k calls, search content tokens
@@ -115,10 +116,22 @@ def load_checkpoint(path: Path | None) -> dict | None:
 
 def _save(path: Path, value: dict) -> None:
     """Temp then replace: a checkpoint is never torn."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.tmp')
-    temp.write_text(json.dumps(value, indent=1, ensure_ascii=False), encoding='utf-8')
-    temp.replace(path)
+    atomic_write_text(path, json.dumps(value, indent=1, ensure_ascii=False))
+
+
+def append_ledger_row(ledger: Path, row: dict, *, already_locked: bool = False) -> None:
+    """Append one complete JSONL row under a cross-process ledger lock."""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(row) + '\n').encode('utf-8')
+    if already_locked:
+        with ledger.open('ab') as f:
+            f.write(line)
+            f.flush()
+        return
+    with locked(ledger.with_name(ledger.name + '.lock'), timeout=15):
+        with ledger.open('ab') as f:
+            f.write(line)
+            f.flush()
 
 
 def save_response(path: Path, data: dict, rid: str, *, model: str, note: dict | None = None,
@@ -303,12 +316,12 @@ def call(instruction: str, text: str, schema: dict, schema_name: str, tags: dict
     with LEDGER_LOCK:
         try:
             # The charge first: a store that fails below must not leave a paid call uncounted or its ceiling held.
-            ledger.parent.mkdir(parents=True, exist_ok=True)
-            with ledger.open('a', encoding='utf-8') as f:
-                f.write(json.dumps(dict(tags, at=time.time(), lane=lane, model=model, served_model=served_model,
-                                        model_mismatch=mismatch, receipt_id=rid, tier=tier, searches=searches,
-                                        usage=data.get('usage'), dollars=dollars, seconds=seconds,
-                                        status=status)) + '\n')
+            append_ledger_row(
+                ledger,
+                dict(tags, at=time.time(), lane=lane, model=model, served_model=served_model,
+                     model_mismatch=mismatch, receipt_id=rid, tier=tier, searches=searches,
+                     usage=data.get('usage'), dollars=dollars, seconds=seconds, status=status),
+            )
         finally:
             IN_FLIGHT.pop(me, None)
     wire = sb.chat_payload(body) if meta_block.get('protocol') == 'chat_completions' else body
@@ -412,11 +425,12 @@ def _local(logical, schema_name, tags, experiment, lane, checkpoint, note, *, pr
         save_response(checkpoint, data, rid, model=model, note=note, served_model=served_model, model_mismatch=mismatch)
     with LEDGER_LOCK:
         if ledger is not None:
-            ledger.parent.mkdir(parents=True, exist_ok=True)
-            with ledger.open('a', encoding='utf-8') as f:
-                f.write(json.dumps(dict(tags, at=time.time(), lane=lane, model=model, served_model=served_model,
-                                        model_mismatch=mismatch, receipt_id=rid, usage=data.get('usage'),
-                                        dollars=0.0, seconds=seconds, status=status)) + '\n')
+            append_ledger_row(
+                ledger,
+                dict(tags, at=time.time(), lane=lane, model=model, served_model=served_model,
+                     model_mismatch=mismatch, receipt_id=rid, usage=data.get('usage'),
+                     dollars=0.0, seconds=seconds, status=status),
+            )
     model_receipts.record_outcome(
         receipt_path,
         receipt_id=rid,

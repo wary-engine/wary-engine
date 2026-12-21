@@ -73,10 +73,7 @@ def _native_ref(kind: str, path: Path, raw: str, root: Path, conversation_id):
 def _excluded_source(raw: str, kind: str, entry: dict, path: Path) -> str | None:
     if kind == 'Codex session':
         meta = personal._sibling('load').codex_meta(raw)
-        if meta.get('parent_thread_id'):
-            return 'spawned agent conversation'
-        if meta.get('thread_source') in {'guardian_review', 'onboarding_checklist'}:
-            return 'guardian or onboarding conversation'
+        return personal.codex_non_human_reason(meta)
     if kind == 'Claude Code session':
         for line in raw.splitlines():
             if line.strip():

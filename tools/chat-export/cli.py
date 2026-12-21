@@ -275,14 +275,33 @@ def diff_listings(prev_path: Path, curr_path: Path) -> dict[str, Any]:
     }
 
 
-def find_previous_listing(runs_dir: Path, site: str, exclude: Path | None = None) -> Path | None:
+def find_previous_listing(
+    runs_dir: Path,
+    site: str,
+    exclude: Path | None = None,
+    *,
+    exclude_dir: Path | None = None,
+) -> Path | None:
     if not runs_dir.is_dir():
         return None
+    exclude_res = exclude.resolve() if exclude else None
+    exclude_dir_res = exclude_dir.resolve() if exclude_dir else None
+    seen: set[Path] = set()
     matches: list[Path] = []
-    for p in runs_dir.glob(f"chat-export-*/_listing-{site}-*.json"):
-        if exclude and p.resolve() == exclude.resolve():
-            continue
-        matches.append(p)
+    for pattern in (f"*/_listing-{site}-*.json", f"*/_incoming/_listing-{site}-*.json"):
+        for p in runs_dir.glob(pattern):
+            try:
+                res = p.resolve()
+            except OSError:
+                continue
+            if res in seen:
+                continue
+            if exclude_res is not None and res == exclude_res:
+                continue
+            if exclude_dir_res is not None and (res == exclude_dir_res or res.is_relative_to(exclude_dir_res)):
+                continue
+            seen.add(res)
+            matches.append(p)
     if not matches:
         return None
     matches.sort(key=lambda x: x.stat().st_mtime, reverse=True)
@@ -835,7 +854,12 @@ def cmd_bulk(args: argparse.Namespace) -> int:
         if args.prev_listing and len(sites) == 1:
             prev_listing = Path(args.prev_listing).resolve()
         elif args.prev_runs_dir:
-            prev_listing = find_previous_listing(Path(args.prev_runs_dir).resolve(), site, exclude=target_listing)
+            prev_listing = find_previous_listing(
+                Path(args.prev_runs_dir).resolve(),
+                site,
+                exclude=target_listing,
+                exclude_dir=export_root,
+            )
         if prev_listing and prev_listing.is_file():
             listing_diffs.append(diff_listings(prev_listing, target_listing))
 
@@ -846,7 +870,26 @@ def cmd_bulk(args: argparse.Namespace) -> int:
         and not any_signed_out
         and (finalize_result is None or finalize_result["ok"])
     )
-    can_advance_state = run_ok and args.max_chats is None
+    def _truncated_by_max_chats(rep: dict[str, Any], cap: int | None) -> bool:
+        if cap is None:
+            return False
+        lr = rep.get("list_result") or {}
+        if lr.get("truncated") is True or lr.get("capped") is True:
+            return True
+        if lr.get("complete") is False:
+            return True
+        to_export = lr.get("to_export")
+        if not isinstance(to_export, int):
+            return True
+        found = lr.get("found")
+        if isinstance(found, int):
+            unchanged = lr.get("unchanged") if isinstance(lr.get("unchanged"), int) else 0
+            skipped = lr.get("skipped") if isinstance(lr.get("skipped"), int) else 0
+            eligible = max(0, found - unchanged - skipped)
+            return eligible > to_export or to_export > cap
+        return to_export >= cap
+
+    can_advance_state = run_ok and all(not _truncated_by_max_chats(rep, args.max_chats) for rep in site_reports)
     if args.update_state and state_path and can_advance_state:
         old_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
         per_site = old_state.setdefault("sites", {})

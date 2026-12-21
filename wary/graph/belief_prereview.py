@@ -211,6 +211,41 @@ def read_driver(uri, database):
     return ReadDriver()
 
 
+_EDGE_SIDE_FIELDS = (
+    'logical', 'uuid', 'record', 'source', 'revision', 'kind', 'fact',
+    'valid_at', 'subject', 'actor_role', 'evidence', 'adoption',
+)
+_ALLOWED_SIDE_KEYS = frozenset(_EDGE_SIDE_FIELDS) | {'content', 'project_names', 'conversation_title'}
+
+
+def _same_edge_side(live_side: dict, selected_side: dict) -> bool:
+    """Compare live Neo4j edge fields against a selected side that may also carry hydrated referent context."""
+    if not isinstance(live_side, dict) or not isinstance(selected_side, dict):
+        return False
+    if not set(selected_side) <= _ALLOWED_SIDE_KEYS:
+        return False
+    if any(k not in selected_side for k in (*_EDGE_SIDE_FIELDS, 'content')):
+        return False
+    if 'project_names' in selected_side:
+        raw_projects = selected_side['project_names']
+        if not isinstance(raw_projects, list) or not raw_projects or any(not isinstance(p, str) for p in raw_projects):
+            return False
+        if raw_projects != currency._clean_project_names(raw_projects):
+            return False
+    if 'conversation_title' in selected_side:
+        raw_title = selected_side['conversation_title']
+        if not isinstance(raw_title, str) or not raw_title or raw_title != currency._clean_conversation_title(raw_title):
+            return False
+    try:
+        if currency.content_hash(selected_side) != selected_side['content']:
+            return False
+        if any(live_side.get(k) != selected_side.get(k) for k in _EDGE_SIDE_FIELDS):
+            return False
+        return currency.edge_content_hash(live_side) == currency.edge_content_hash(selected_side)
+    except (KeyError, TypeError):
+        return False
+
+
 async def selected_families(group, sides, subjects):
     """Resolve each distinct selection once. Review never stamps changed content or a partial family."""
     cfg = owner.neo4j_settings()
@@ -228,7 +263,7 @@ async def selected_families(group, sides, subjects):
             result = await assemble(driver, group, subject, _DISCOVER, [uid], policy, identity.REGISTRY)
             if result['status'] != 'ready_for_review':
                 pins[uid] = dict(hold=result['holds'])
-            elif result['sides'][0]['side'] != side:
+            elif not _same_edge_side(result['sides'][0]['side'], side):
                 pins[uid] = dict(hold='selected endpoint changed; reselect this pair')
             else:
                 pins[uid] = dict(family=result['sides'][0]['family'])

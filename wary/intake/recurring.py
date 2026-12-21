@@ -274,6 +274,21 @@ def _ingest_command(config: dict, directory: Path, refs: list[str], *, dry: bool
     return command
 
 
+def _site_has_watermark(state_file: Path, site: str) -> bool:
+    if not state_file.is_file():
+        return False
+    try:
+        doc = json.loads(state_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    site_entry = (doc.get('sites') or {}).get(site) if isinstance(doc.get('sites'), dict) else None
+    if isinstance(site_entry, dict) and str(site_entry.get('next_updated_since') or '').strip():
+        return True
+    return bool(str(doc.get('next_updated_since') or '').strip())
+
+
 def _export(config: dict, directory: Path) -> list[dict]:
     outcomes = []
     for private, sites in ((False, config.get('browser_sites', [])), (True, config.get('private_browser_sites', []))):
@@ -286,7 +301,7 @@ def _export(config: dict, directory: Path) -> list[dict]:
                        '--inventory', str(directory / f'export-{lane}.json'),
                        '--incremental', '--state-file', str(state_file),
                        '--prev-runs-dir', str(destination.parent), '--update-state']
-            if config.get('since') and not state_file.is_file():
+            if config.get('since') and not _site_has_watermark(state_file, site):
                 command += ['--updated-since', f"{config['since']}T00:00:00Z"]
             if config.get('max_sources'):
                 command += ['--max-chats', str(config['max_sources'])]
@@ -683,11 +698,13 @@ def configure_schedule_autostart(
         target_cmd = _windows_wary_target_cmd()
         launcher.write_text(
             '@echo off\r\n'
+            'chcp 65001 >nul\r\n'
             'REM Wary Engine: Nightly scheduled conversation capture and graph sync\r\n'
             'setlocal\r\n'
             f'set "WARY_STATE_ROOT={esc_state}"\r\n'
             f'{target_cmd} schedule run\r\n',
             encoding='utf-8',
+            newline='',
         )
         res = register_windows_user_task(
             task_name=task_name,
@@ -707,9 +724,12 @@ def configure_schedule_autostart(
         if disable:
             return unregister_darwin_launch_agent(plist_path=plist_path, label=label, runner=subprocess.run)
         plist_path.parent.mkdir(parents=True, exist_ok=True)
+        import shlex
         launcher = resolved_state / 'bin/run-schedule.sh'
         launcher.write_text(
-            f'#!/bin/sh\n# Wary Engine: Nightly scheduled conversation capture and graph sync\nexport WARY_STATE_ROOT="{resolved_state}"\nexec "{shim}" schedule run\n',
+            f'#!/bin/sh\n# Wary Engine: Nightly scheduled conversation capture and graph sync\n'
+            f'export WARY_STATE_ROOT={shlex.quote(str(resolved_state))}\n'
+            f'exec {shlex.quote(str(shim))} schedule run\n',
             encoding='utf-8',
         )
         launcher.chmod(0o755)
@@ -767,10 +787,13 @@ def configure_schedule_autostart(
             subprocess.run([systemctl, '--user', 'daemon-reload'], capture_output=True, text=True)
         return dict(platform='linux', service=str(service_path), timer=str(timer_path), enabled=False, removed=existed)
     unit_dir.mkdir(parents=True, exist_ok=True)
+    def _escape_systemd(val: str) -> str:
+        return val.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+
     service_path.write_text(
         '[Unit]\nDescription=Wary Engine Nightly Scheduled Capture\n\n'
-        f'[Service]\nType=oneshot\nEnvironment="WARY_STATE_ROOT={resolved_state}"\n'
-        f'ExecStart="{shim}" schedule run\n',
+        f'[Service]\nType=oneshot\nEnvironment="WARY_STATE_ROOT={_escape_systemd(str(resolved_state))}"\n'
+        f'ExecStart="{_escape_systemd(str(shim))}" schedule run\n',
         encoding='utf-8',
     )
     timer_path.write_text(

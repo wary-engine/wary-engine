@@ -120,7 +120,8 @@ class SecurityAndRuntimeSeamsTests(unittest.TestCase):
             self.assertIn(required, names)
         for legacy in serve.LEGACY_READ_TOOLS:
             self.assertNotIn(legacy, names)
-        # Explicit full profile exposes legacy Graphiti read tools cleanly alongside Wary tools.
+        self.assertNotIn('traverse_graph', names)
+        # Explicit full profile exposes traverse_graph and legacy Graphiti read tools cleanly alongside Wary tools.
         isolated_full = types.SimpleNamespace(
             mcp=serve.MCPServer('Wary Security Test Full', instructions=serve._build_mcp_instructions(tool_profile='full')),
             GraphitiService=type('DummyService', (), {'initialize': staticmethod(lambda self, **kw: None)}),
@@ -132,6 +133,7 @@ class SecurityAndRuntimeSeamsTests(unittest.TestCase):
         full_names = {t.name for t in isolated_full.mcp._tool_manager.list_tools()}
         for legacy in serve.LEGACY_READ_TOOLS:
             self.assertIn(legacy, full_names)
+        self.assertIn('traverse_graph', full_names)
         for tool in tools:
             ann = getattr(tool, 'annotations', None)
             self.assertIsNotNone(ann, f'{tool.name} missing annotations')

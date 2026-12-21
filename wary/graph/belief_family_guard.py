@@ -157,7 +157,7 @@ async def verify_reviewed_side(tx, driver, group, side, unit, eligibility, regis
                    adoption=json.loads(attrs.get(owner.prop('adoption')) or '[]'))
     if any(current[k] != side[k] for k in ('logical', 'uuid', 'record', 'source', 'revision')):
         raise FamilyHold('endpoint_identity_changed')
-    if currency.content_hash(current) != side['content']:
+    if currency.edge_content_hash(current) != currency.edge_content_hash(side):
         raise FamilyHold('endpoint_content_changed')
     best = unit.get('best_candidate_uuid')
     if not isinstance(best, str) or not best:
@@ -249,7 +249,7 @@ async def capture_side_state(tx, driver, group, side, unit, eligibility, registr
             adoption=json.loads(attrs.get(owner.prop('adoption')) or '[]'))
         if any(current[k] != side[k] for k in ('logical', 'uuid', 'record', 'source', 'revision')):
             raise FamilyHold('endpoint_identity_changed')
-        if currency.content_hash(current) != side['content']:
+        if currency.edge_content_hash(current) != currency.edge_content_hash(side):
             raise FamilyHold('endpoint_content_changed')
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
         raise FamilyHold('endpoint_evidence_malformed') from exc

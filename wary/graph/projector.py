@@ -901,6 +901,11 @@ def _verified_scrubbed_self_capture_item(ref: str, artifact: dict, scrubbed_path
         untimed=doc.get("untimed") or "untimed scrubbed self-capture",
         source_sha256=entry["sha256"],
         native_conversation_id=entry.get("native_session_id"),
+        held_out=False,
+        source_admission_required=False,
+        holdout_review_required=False,
+        provider_contract_verified=True,
+        accepted_coverage_gaps=[],
         source_admission=dict(selection=personal_sources.SELECTION, source_sha256=entry["sha256"],
                               native_session_id=entry.get("native_session_id")),
         scrubbed_masked_blocks=masked_blocks,
@@ -1305,10 +1310,6 @@ async def main(argv: list[str]) -> int:
     if not args.dry_run and not args.allow_load:
         ap.error("real ingestion requires --allow-load after retention/admission review")
     runtime_profile.configure(args.profile)
-    if runtime_profile.local() and owner.local_embedding_uses_gpu() and not args.dry_run and not args.relations:
-        # Only hold the machine GPU lease when the local embedder itself uses the card;
-        # Scrub summarization acquires gpu.owner() directly inside runtime_profile.scrub_source().
-        LEASE.enter_context(gpu.owner('wary.graph.projector'))
     configured_group = args.group or owner.configured_group()
     GROUP = configured_group or owner.DEFAULT_GROUP
     if runtime_profile.local():
@@ -1475,9 +1476,15 @@ async def main(argv: list[str]) -> int:
                 continue
             service = service or await graphiti(require_reranker=not bool(artifacts))
             try:
-                if artifacts:
-                    from wary.extract.ingest import group_lock
-                    with group_lock(GROUP, inherited=os.environ.get('WARY_INGEST_LOCK_TOKEN')):
+                from wary.extract.ingest import group_lock
+                gpu_ctx = (
+                    gpu.owner('wary.graph.projector')
+                    if (runtime_profile.local() and owner.local_embedding_uses_gpu())
+                    else contextlib.nullcontext()
+                )
+                # Lock order matches fold.py strictly: group ingest.lock BEFORE gpu.owner().
+                with group_lock(GROUP, inherited=os.environ.get('WARY_INGEST_LOCK_TOKEN')), gpu_ctx:
+                    if artifacts:
                         if args.identity_context == "legacy" and not args.identity_model and not source_manifests:
                             written = await publish_records(
                                 service, item, result, artifacts[item["ref"]], EpisodeType.message
@@ -1494,10 +1501,10 @@ async def main(argv: list[str]) -> int:
                                 identity_model=args.identity_model,
                                 source_manifest=source_manifests.get(item["ref"]),
                             )
-                    print(json.dumps({"status": "records_committed", **written}))
-                else:
-                    await publish(service, item, result, previous,
-                                  EpisodeType.text if result.status == "summarized" else EpisodeType.message)
+                        print(json.dumps({"status": "records_committed", **written}))
+                    else:
+                        await publish(service, item, result, previous,
+                                      EpisodeType.text if result.status == "summarized" else EpisodeType.message)
                 counts["loaded"] += 1
             except ReconciliationRequired as exc:
                 counts["reconciliation_required"] += 1
@@ -1514,6 +1521,7 @@ async def main(argv: list[str]) -> int:
     finally:
         if service is not None:
             await service.client.close()
+        LEASE.close()
     if args.ref and set(args.ref) - seen_refs:
         counts["unprocessed_requested_refs"] = len(set(args.ref) - seen_refs)
     print(json.dumps(counts))

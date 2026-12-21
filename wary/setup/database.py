@@ -427,6 +427,19 @@ def _clean_neo4j_env(home: Path, db_dir: Path, *, state_root: Path | None = None
     return env
 
 
+_WIN_CMD_UNSAFE_CHARS = frozenset('&|<>^%!"\r\n\x00')
+
+
+def _validate_windows_neo4j_password(password: str) -> None:
+    if os.name != "nt":
+        return
+    if any(ch in _WIN_CMD_UNSAFE_CHARS for ch in password) or password.endswith("\\"):
+        raise ValueError(
+            "Windows neo4j-admin.bat cannot safely accept shell metacharacters (& | < > ^ % ! \" CR LF) "
+            "or a trailing backslash. Choose a password without those characters or leave blank to auto-generate one."
+        )
+
+
 def _set_initial_password(
     home: Path,
     db_dir: Path,
@@ -438,11 +451,14 @@ def _set_initial_password(
     admin_bin = home / "bin" / ("neo4j-admin.bat" if os.name == "nt" else "neo4j-admin")
     if not admin_bin.is_file():
         return False
-    cmd = (
-        [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", str(admin_bin), "dbms", "set-initial-password", password]
-        if os.name == "nt"
-        else [str(admin_bin), "dbms", "set-initial-password", password]
-    )
+    if os.name == "nt":
+        if any(ch in _WIN_CMD_UNSAFE_CHARS for ch in str(admin_bin)):
+            raise ValueError("Neo4j home path contains unsupported Windows shell metacharacters.")
+        _validate_windows_neo4j_password(password)
+        comspec = os.environ.get("ComSpec", "cmd.exe")
+        cmd: list[str] | str = f'"{comspec}" /d /s /c ""{admin_bin}" dbms set-initial-password "{password}""'
+    else:
+        cmd = [str(admin_bin), "dbms", "set-initial-password", password]
     kwargs: dict[str, Any] = {
         "cwd": home,
         "env": _clean_neo4j_env(home, db_dir, state_root=state_root, java_home=java_home),
@@ -501,10 +517,14 @@ def _init_database_internal(
                 chosen_password = entered or secrets.token_urlsafe(32)
             else:
                 chosen_password = secrets.token_urlsafe(32)
+            _validate_windows_neo4j_password(chosen_password)
             storage = _store_or_fallback_password(resolved_state, chosen_password)
 
         if password is not None:
+            _validate_windows_neo4j_password(chosen_password)
             storage = _store_or_fallback_password(resolved_state, chosen_password)
+        elif not marker.is_file():
+            _validate_windows_neo4j_password(chosen_password)
 
         for sub in ("conf", "data", "logs", "run", "plugins", "import", "transaction.logs.root"):
             (db_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -757,6 +777,7 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
         target_cmd = _windows_wary_target_cmd()
         launcher.write_text(
             "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
             "REM Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\r\n"
             "setlocal\r\n"
             f'set "WARY_STATE_ROOT={esc_state}"\r\n'
@@ -764,6 +785,7 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
             "if errorlevel 1 exit /b %errorlevel%\r\n"
             f"{target_cmd} serve --transport http --host 127.0.0.1 --port 18090\r\n",
             encoding="utf-8",
+            newline="",
         )
         return register_windows_user_task(
             task_name=task_name,
@@ -780,10 +802,18 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
         if disable:
             return unregister_darwin_launch_agent(plist_path=plist_path, label=label, runner=subprocess.run)
         plist_path.parent.mkdir(parents=True, exist_ok=True)
+        import shlex
         launcher = resolved_state / "bin/start-services.sh"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        q_state = shlex.quote(str(resolved_state))
+        q_shim = shlex.quote(str(shim))
         launcher.write_text(
-            f'#!/bin/sh\n# Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\nexport WARY_STATE_ROOT="{resolved_state}"\n"{shim}" database start || exit $?\nexec "{shim}" serve --transport http --host 127.0.0.1 --port 18090\n',
+            f"#!/bin/sh\n# Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\n"
+            f"export WARY_STATE_ROOT={q_state}\n"
+            f"{q_shim} database start || exit $?\n"
+            f"exec {q_shim} serve --transport http --host 127.0.0.1 --port 18090\n",
             encoding="utf-8",
+            newline="",
         )
         launcher.chmod(0o755)
         plist_path.write_text(
@@ -795,6 +825,7 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
             '  <key>RunAtLoad</key><true/>\n'
             '</dict></plist>\n',
             encoding="utf-8",
+            newline="",
         )
         res = register_darwin_launch_agent(plist_path=plist_path, label=label, runner=subprocess.run)
         res["launcher"] = str(launcher)
@@ -832,11 +863,26 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
         if systemctl:
             subprocess.run([systemctl, "--user", "daemon-reload"], capture_output=True, text=True)
         return {"platform": "linux", "unit": str(unit_path), "enabled": False, "removed": existed}
+    import shlex
+    launcher = resolved_state / "bin/start-services.sh"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    q_state = shlex.quote(str(resolved_state))
+    q_shim = shlex.quote(str(shim))
+    launcher.write_text(
+        f"#!/bin/sh\n# Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\n"
+        f"export WARY_STATE_ROOT={q_state}\n"
+        f"{q_shim} database start || exit $?\n"
+        f"exec {q_shim} serve --transport http --host 127.0.0.1 --port 18090\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    esc_state_sd = str(resolved_state).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    esc_launcher_sd = str(launcher).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     unit_path.parent.mkdir(parents=True, exist_ok=True)
     unit_path.write_text(
         "[Unit]\nDescription=Wary Engine Neo4j and Read-Only MCP Reader\n\n"
-        f'[Service]\nEnvironment="WARY_STATE_ROOT={resolved_state}"\nExecStartPre="{shim}" database start\n'
-        f'ExecStart="{shim}" serve --transport http --host 127.0.0.1 --port 18090\nRestart=on-failure\n\n'
+        f'[Service]\nEnvironment="WARY_STATE_ROOT={esc_state_sd}"\n'
+        f'ExecStart="{esc_launcher_sd}"\nRestart=on-failure\n\n'
         "[Install]\nWantedBy=default.target\n",
         encoding="utf-8",
     )
@@ -921,10 +967,16 @@ def init_local_embeddings(state_root: Path, *, config_path: Path | None = None) 
                 for k, v in dotenv_values(target_env).items():
                     if k and k != "WARY_STATE_ROOT" and v is not None:
                         os.environ.setdefault(k, v)
+                password = _resolve_neo4j_password(resolved_state)
             elif not using_override:
                 os.environ.pop("WARY_ENV_FILE", None)
+                # Resolve OS credential vault password before muting ambient .env fallback.
+                password = _resolve_neo4j_password(resolved_state)
                 os.environ["WARY_NO_DOTENV"] = "1"
-        password = _resolve_neo4j_password(resolved_state)
+            else:
+                password = _resolve_neo4j_password(resolved_state)
+        else:
+            password = _resolve_neo4j_password(resolved_state)
         owner._CONFIG_CACHE = None
         return asyncio.run(
             runtime_profile.initialize_empty_local_embedding_registry(

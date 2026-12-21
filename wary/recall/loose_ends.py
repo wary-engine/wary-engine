@@ -408,6 +408,10 @@ def render(report: dict) -> str:
 
 
 def notice(event: dict, state: Path | None = None) -> str:
+    if (owner.env('HOOK_ENABLED') or '').strip().lower() in ('0', 'false', 'off', 'no'):
+        return ''
+    if (owner.env('LOOSE_ENDS_HOOK') or '').strip().lower() in ('0', 'false', 'off', 'no'):
+        return ''
     state = state or state_dir()
     if not (SOURCES.is_file() or (state / CATALOG).is_file() or (state / 'latest.json').is_file()):
         return ''

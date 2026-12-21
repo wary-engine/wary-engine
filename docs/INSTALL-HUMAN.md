@@ -1,6 +1,6 @@
 # Install Wary Engine
 
-This guide covers installing Wary Engine on Windows, macOS, or Linux from PyPI (`wary-engine[local]==1.0.0a54`) or the release ZIP (`dist/wary_engine-1.0.0a54-py3-none-any.whl`). Start with the offline example (`wary example` or `python example/run.py`), then set up one approved conversation, a disposable local graph, and a question the next chat should be able to answer. Use the same database, group and registry throughout. [Versions and prereleases](VERSIONING.md)
+This guide covers installing Wary Engine on Windows, macOS, or Linux from PyPI (`wary-engine[local]==1.0.0a55`) or the release ZIP (`dist/wary_engine-1.0.0a55-py3-none-any.whl`). Start with the offline example (`wary example` or `python example/run.py`), then set up one approved conversation, a disposable local graph, and a question the next chat should be able to answer. Use the same database, group and registry throughout. [Versions and prereleases](VERSIONING.md)
 
 ## 1. Requirements and choices
 
@@ -12,15 +12,15 @@ Install the prebuilt wheel from PyPI (or from `dist/` inside the extracted relea
 
 ```powershell
 py -3 -m venv "$env:LOCALAPPDATA\Wary\.venv"
-& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a54"
-# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a54-py3-none-any.whl[local]"
+& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a55"
+# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a55-py3-none-any.whl[local]"
 & "$env:LOCALAPPDATA\Wary\.venv\Scripts\wary.exe" setup --init --install-skills
 ```
 
 ```sh
 python3 -m venv "$HOME/.local/share/wary/.venv"   # macOS: "$HOME/Library/Application Support/Wary/.venv"
-"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a54"
-# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"
+"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a55"
+# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a55-py3-none-any.whl[local]"
 "$HOME/.local/share/wary/.venv/bin/wary" setup --init --install-skills
 ```
 
@@ -110,8 +110,8 @@ For a custom hosted endpoint (such as xAI / Grok at `https://api.x.ai/v1` with `
 
 ### Configure local inference
 
-Install the local extra (`pip install "wary-engine[local]==1.0.0a54"` or `pip install "dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"`) and keep the two provider choices at `local`.
-- **With a suitable GPU (recommended):** start a loopback OpenAI-compatible chat runtime (`llama-server`, Ollama, or LM Studio, for example on port `18082`) and set `WARY_LOCAL_LLM_URL`, `WARY_LOCAL_LLM_MODEL`, and (when your launcher sets `--api-key`) `WARY_LOCAL_LLM_API_KEY` (Wary sends `local-loopback` by default). Pair it either with a loopback `llama-server` Nomic embedding server on `18081` (`768` dims + `POST /tokenize`) plus MiniLM ONNX, or run `wary setup --download-cpu-onnx` to use in-process CPU ONNX Nomic embeddings alongside your GPU chat model without running a second embedding daemon.
+Install the local extra (`pip install "wary-engine[local]==1.0.0a55"` or `pip install "dist/wary_engine-1.0.0a55-py3-none-any.whl[local]"`) and keep the two provider choices at `local`.
+- **With a suitable GPU (recommended):** start a loopback OpenAI-compatible chat runtime (`:18082`, Ollama `:11434`, LM Studio `:1234`, or `llama-server` `:8080`). `wary setup --status` (add `--probe-local` on no-GPU machines) auto-discovers responding loopback servers and available model IDs, and `wary setup --init` seeds the discovered `llm.providers.local.api_url` and `model` into `config/wary.yaml` automatically; you can also override them explicitly with `WARY_LOCAL_LLM_URL`, `WARY_LOCAL_LLM_MODEL`, and (when your launcher sets `--api-key`) `WARY_LOCAL_LLM_API_KEY` (Wary sends `local-loopback` by default). Pair it either with a loopback `llama-server` Nomic embedding server on `18081` (`768` dims + `POST /tokenize`) plus MiniLM ONNX, or run `wary setup --download-cpu-onnx` to use in-process CPU ONNX Nomic embeddings alongside your GPU chat model without running a second embedding daemon.
 - **Without a suitable GPU (CPU ONNX fallback):** run `wary setup --download-cpu-onnx` to download `nomic-embed-text-v1.5` (`model_quantized.onnx` + `tokenizer.json`) and `ms-marco-MiniLM-L6-v2` into `<state>/models/` and enable `embedder.local.backend: onnx` (`WARY_LOCAL_EMBEDDING_BACKEND=onnx`, `WARY_EMBEDDER_DIR`), eliminating the need for `llama-server` on CPU laptops.
 - **Initialize a fresh empty local database before starting `wary serve`:** once your local embedding backend (`onnx` or `:18081`) is configured, run `wary database init-embeddings` on a verified-empty database to build Graphiti indexes and write `embedding-profile.json` (refuses populated unregistered or incompatible databases; do not run this on an `--profile api` OpenAI database).
 
@@ -227,7 +227,7 @@ On Windows, stop any running `wary serve` process (including one launched by `wa
 
 1. Stop `wary serve` (and pause `Wary Services` autostart if enabled).
 2. **If upgrading from `alpha.47` or earlier (`wary` -> `wary-engine` migration):** uninstall the legacy `wary` distribution inside `<WARY_ROOT>/.venv` *before* installing `wary-engine` so only one distribution owns `wary/` (`python -m pip uninstall -y wary`). If both were accidentally installed, run `python -m pip uninstall -y wary wary-engine` first. Your private `<WARY_ROOT>/data/` state (including `data/screen.txt`) stays untouched.
-3. Install the new wheel inside your `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a54"` (or `"dist/wary_engine-1.0.0a54-py3-none-any.whl[local]"` from a release ZIP) and verify `wary --version` prints `wary 1.0.0a54`. If an earlier interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a54"`.
+3. Install the new wheel inside your `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a55"` (or `"dist/wary_engine-1.0.0a55-py3-none-any.whl[local]"` from a release ZIP) and verify `wary --version` prints `wary 1.0.0a55`. If an earlier interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a55"`.
 4. Run `wary setup --install-skills` and `wary connect --register-hook` to refresh global skills, clean up unmodified retired skill names, and update Claude Code's plugin cache.
 5. Restart `wary serve` (and re-enable `wary database autostart` if used).
 

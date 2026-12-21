@@ -56,6 +56,86 @@ WIDE_TURNS = 4        # recent user turns searched individually when wide search
 WIDE_TURN_FLOOR = 40  # minimum turn length included in wide search
 WIDE_CANDIDATES = 60  # candidate pool cap when wide search is active
 
+# Deterministic short-confirmation quiet pre-gate: short-circuits trivial ack/go-ahead/choice turns
+# before query planning, MCP socket open, or judge inference; strictly fail-open on any substantive content.
+QUIET_CONFIRMATION_PREGATE = True
+QUIET_CONFIRMATION_MAX_CHARS = 48
+
+_QUIET_PUNCT_ONLY = re.compile(r'^[?!.,;:\-\u2013\u2014\u2026\s]+$')
+_QUIET_FORBIDDEN = re.compile(r'[@/\\$`<>\[\]{}()"=*_|~:;]|\w\.\w')
+_QUIET_LEAD_IN = (
+    r'(?:yes|yeah|yep|yup|ya|ok|okay|sure|great|nice|cool|awesome|perfect|'
+    r'right|alright|all right|good|fine|nope|no|nah)'
+)
+_QUIET_CHOICE = (
+    r'(?:option\s+#?(?:[a-d]|[1-9])|#[1-9]|[1-9]|'
+    r'(?:option\s+)?(?:[a-d]|#?[1-9])\s+sounds\s+(?:better|good|great)|'
+    r'(?:go|run|stick)\s+with\s+(?:option\s+)?(?:[a-d]|#?[1-9]))'
+)
+_QUIET_CORE = (
+    r'(?:'
+    r'go(?:\s+ahead|\s+for\s+it)?|'
+    r'(?:(?:can\s+you|you\s+can|let\'?s)\s+)?run\s+with\s+it|'
+    r'(?:please\s+)?(?:proceed|continue)|'
+    r'keep\s+(?:going|it\s+rolling)|'
+    r'approved(?:\s+as[\s-]is)?|'
+    r'lgtm|ge|good\s+enough|'
+    r'(?:looks|sounds)\s+(?:good|great)(?:\s+to\s+me)?|'
+    r'(?:that\s+)?(?:works(?:\s+for\s+me)?|makes\s+sense)|'
+    r'fair\s+enough|got\s+it|gotcha|'
+    r'thank\s+you|thanks|thx|'
+    r'done|all\s+(?:set|good)|'
+    r'(?:i\'?m\s+)?(?:signed\s+in|logged\s+in|ready)|'
+    r'sent|'
+    r'ship\s+it|send\s+it|do\s+it|please\s+do(?:\s+it)?|try\s+it|'
+    r'no\s+(?:thanks|thank\s+you)|'
+    r'never\s?mind|'
+    r'let\'?s\s+(?:go|do\s+it|roll)|'
+    + _QUIET_CHOICE +
+    r')'
+)
+_QUIET_TAIL = r'(?:please|thanks|thank\s+you|thx)'
+_QUIET_SEP = r'(?:\s*[,\-\u2013\u2014.!…]+\s*|\s+)'
+_QUIET_CONFIRMATION_RE = re.compile(
+    rf'^(?:{_QUIET_LEAD_IN}(?:{_QUIET_SEP}{_QUIET_CORE})?|{_QUIET_CORE})'
+    rf'(?:{_QUIET_SEP}{_QUIET_TAIL})?[?!.,\-\u2013\u2014\u2026\s]*$',
+    re.IGNORECASE,
+)
+
+
+def _quiet_pregate_enabled() -> bool:
+    raw_env = owner.env('HOOK_QUIET_PREGATE')
+    if raw_env is not None and raw_env.strip().lower() in ('0', 'false', 'off', 'no'):
+        return False
+    if not QUIET_CONFIRMATION_PREGATE:
+        return False
+    return bool(_override('QUIET_CONFIRMATION_PREGATE', QUIET_CONFIRMATION_PREGATE))
+
+
+def is_quiet_confirmation(prompt: str) -> bool:
+    """True only for trivial short confirmations, acknowledgements, or bare choice selectors.
+
+    Strictly fail-open (returns False) on annotated prompts, mentions, URLs, paths, slash/dollar
+    skills, backticks, open/continuation questions, prompts over 48 chars, or any word outside the
+    bounded closed confirmation grammar.
+    """
+    if not isinstance(prompt, str) or not _quiet_pregate_enabled():
+        return False
+    if parser_sections(prompt) is not None:
+        return False
+    stripped = prompt.strip()
+    if not stripped:
+        return True
+    if len(stripped) > QUIET_CONFIRMATION_MAX_CHARS:
+        return False
+    if _QUIET_FORBIDDEN.search(stripped):
+        return False
+    if _QUIET_PUNCT_ONLY.fullmatch(stripped):
+        return True
+    normalized = stripped.replace('’', "'").replace('‘', "'")
+    normalized = re.sub(r'\s+', ' ', normalized)
+    return bool(_QUIET_CONFIRMATION_RE.fullmatch(normalized))
+
 
 def _turn_pattern() -> re.Pattern[str]:
     return re.compile(rf'(?:\A|\n\n)({owner.owner_names_pattern()}|Assistant): ')

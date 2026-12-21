@@ -79,6 +79,7 @@ _FACT_METADATA = frozenset({
     'record', 'logical', 'uuid', 'statement', 'source_ref', 'evidence', 'extraction',
     'review', 'reviewed', 'assertion', 'duplicates', 'rerank_score', 'rerank_floor',
     'project_match', 'subject_discovery', 'subject_discoveries', 'via_node', 'tier',
+    'superseded_match', 'graph_placement',
 })
 
 
@@ -181,8 +182,72 @@ def sibling_note(c: dict) -> str:
     return (' | the same assertion is also recorded as: ' + '; '.join(parts)) if parts else ''
 
 
+def neutral_placement_enabled() -> bool:
+    """Opt-in flag (`WARY_HOOK_NEUTRAL_PLACEMENT=1`, default off) for factual `child PART_OF parent` context."""
+    return (owner.env('HOOK_NEUTRAL_PLACEMENT', '0') or '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _extract_part_of_pair(entry: dict) -> tuple[int, str, str] | None:
+    if not isinstance(entry, dict):
+        return None
+    if entry.get('type') not in (None, 'PART_OF'):
+        return None
+    fn = entry.get('from_name')
+    tn = entry.get('to_name')
+    if not isinstance(fn, str) or not fn.strip():
+        from_node = entry.get('from_node')
+        fn = from_node.get('name') if isinstance(from_node, dict) else None
+    if not isinstance(tn, str) or not tn.strip():
+        to_node = entry.get('to_node')
+        tn = to_node.get('name') if isinstance(to_node, dict) else None
+    if not isinstance(fn, str) or not fn.strip() or not isinstance(tn, str) or not tn.strip():
+        return None
+    reviewed = 0 if entry.get('contract') == owner.contract('concept-correspondence-1') else 1
+    return (reviewed, fn.strip(), tn.strip())
+
+
+def neutral_placement_note(c: dict, *, max_pairs: int = 2) -> str:
+    """Render concise factual `child PART_OF parent` placement context with zero editorial warning banners."""
+    raw_entries: list[dict] = []
+    gp = c.get('graph_placement')
+    if isinstance(gp, list):
+        raw_entries.extend(gp)
+    elif isinstance(gp, dict):
+        raw_entries.append(gp)
+    sd = c.get('subject_discovery')
+    if isinstance(sd, dict):
+        placements = sd.get('placements')
+        if isinstance(placements, list):
+            raw_entries.extend(placements)
+        via = sd.get('via_link')
+        if isinstance(via, dict) and via.get('type') == 'PART_OF':
+            raw_entries.append(via)
+
+    pairs: list[tuple[int, str, str]] = []
+    for entry in raw_entries:
+        parsed = _extract_part_of_pair(entry)
+        if parsed is not None:
+            pairs.append(parsed)
+    if not pairs:
+        return ''
+    pairs.sort(key=lambda item: (item[0], item[2], item[1]))
+    seen: set[tuple[str, str]] = set()
+    parts: list[str] = []
+    for _, child, parent in pairs:
+        key = (child, parent)
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(f'{child} PART_OF {parent}')
+        if len(parts) >= max_pairs:
+            break
+    return '; '.join(parts)
+
+
 def structural_route(link: dict) -> str:
     text = f"{link['from_node']['name']} {link['type']} {link['to_node']['name']}"
+    if link.get('type') == 'PART_OF' and neutral_placement_enabled():
+        return text
     if link.get('contract') == owner.contract('concept-correspondence-1'):
         text = f"{link.get('fact') or text} (reviewed structural relationship; navigation {link['navigation_direction']}; no owner adoption asserted)"
         if link.get('uncertainty'):
@@ -192,7 +257,8 @@ def structural_route(link: dict) -> str:
         if link.get('uncertainty'):
             text += f"; {link['uncertainty']}"
         witness = link.get('witness') or {}
-        text += f"; cited {witness.get('kind')}: {witness.get('statement')}"
+        if witness:
+            text += f"; cited {witness.get('kind')}: {witness.get('statement')}"
     return text
 
 
@@ -211,19 +277,24 @@ def judge_line(label: str, c: dict) -> str:
     if (q := c.get('preceding_question')):
         from wary.recall.decision_context import exchange as format_exchange
         exchange = ' | Source exchange: ' + format_exchange(q)
+    neutral_placement = neutral_placement_enabled()
+    placement = neutral_placement_note(c) if neutral_placement else ''
     if selection_representation.mode() == 'qualified' and (not any((k in c for k in ('artifact', 'passage', 'source_window')))):
         via = (c.get('subject_discovery') or {}).get('via_link')
-        route = f' | structural route: {structural_route(via)}' if via else ''
+        route = f' | structural route: {structural_route(via)}' if via and (not (neutral_placement and via.get('type') == 'PART_OF')) else ''
+        placement_seg = f' | graph placement: {placement}' if placement else ''
         facet = typed_edge_facet(c)
-        return (f'[{label}] qualified record: {selection_representation.text(c)}{sibling_note(c)}{route}' + (f' | {facet}' if facet else '') + exchange).replace('\n', ' ')
+        return (f'[{label}] qualified record: {selection_representation.text(c)}{sibling_note(c)}{route}{placement_seg}' + (f' | {facet}' if facet else '') + exchange).replace('\n', ' ')
     day = f" ({str(c['valid_at'])[:10]})" if c.get('valid_at') else ''
     description = 'case-study evidence (proposed classification)' if c.get('contract') == owner.contract('observation') else 'derived statement'
     line = f"[{label}] {c['kind']}{day} - {description}: {c['statement']}"
     if (facet := typed_edge_facet(c)):
         line += f' | {facet}'
     via = (c.get('subject_discovery') or {}).get('via_link')
-    if via:
+    if via and (not (neutral_placement and via.get('type') == 'PART_OF')):
         line += f' | structural route: {structural_route(via)}'
+    if placement:
+        line += f' | graph placement: {placement}'
     for link in c.get('relations') or []:
         note = f": {link['why']}" if link.get('why') else ''
         line += f' | {relation_phrase(link)}{note}'
@@ -254,8 +325,9 @@ def _structural_evidence(via: dict | None) -> list[str]:
                              f"{e.get('locator')}, characters {e.get('start')}:{e.get('end')}: \"{e.get('quote')}\"")
         elif via['type'] == 'PART_OF':
             witness = via.get('witness') or {}
-            lines.append(f"    placement witness source: {witness.get('source_ref')}, valid_at {witness.get('valid_at')}")
-            lines.extend(f"    placement witness evidence: {evidence_ref(e)}" for e in witness.get('evidence') or [])
+            if witness:
+                lines.append(f"    placement witness source: {witness.get('source_ref')}, valid_at {witness.get('valid_at')}")
+                lines.extend(f"    placement witness evidence: {evidence_ref(e)}" for e in witness.get('evidence') or [])
         else:
             lines.append('    structural link, no source quote')
     return lines
@@ -723,11 +795,26 @@ def artifact_log(found: dict, supplied: list[dict]) -> dict:
     return out
 
 
+def _note_dedupe_key(passage: dict) -> str | None:
+    """Normalize matched note text so duplicate note snapshots do not take multiple judge slots."""
+    if passage.get('kind') != 'note':
+        return None
+    raw = passage.get('match_text') or passage.get('text') or ''
+    norm = ' '.join(str(raw).split()).casefold()
+    return norm if len(norm) >= 16 else None
+
+
 def artifacts_over(found: dict) -> list[dict]:
     """Artifact passages over the pre-filter, best first. None without a cross-encoder score, as for articles."""
     out = []
+    seen_note_texts: set[str] = set()
     for p in found.get('artifacts') or []:
         if (p.get('rerank_score') or 0) >= ARTIFACT_FLOOR:
+            note_key = _note_dedupe_key(p)
+            if note_key and note_key in seen_note_texts:
+                continue
+            if note_key:
+                seen_note_texts.add(note_key)
             out.append(p)
     return out
 

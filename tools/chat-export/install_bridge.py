@@ -133,7 +133,14 @@ def _write_launcher(state_dir: Path, python_exe: Path, bridge_script: Path) -> P
     state_dir.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
         launcher = state_dir / "wary_chat_export_host.cmd"
-        content = f'@echo off\r\n"{python_exe}" -u "{bridge_script}" --state-dir "{state_dir}" %*\r\n'
+        esc_py = str(python_exe).replace("%", "%%")
+        esc_script = str(bridge_script).replace("%", "%%")
+        esc_state = str(state_dir).replace("%", "%%")
+        content = (
+            "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
+            f'"{esc_py}" -u "{esc_script}" --state-dir "{esc_state}" %*\r\n'
+        )
         launcher.write_text(content, encoding="utf-8", newline="")
         return launcher
     launcher = state_dir / "wary_chat_export_host.sh"
