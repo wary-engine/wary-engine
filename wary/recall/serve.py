@@ -13,8 +13,11 @@ import asyncio
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import json
+import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -1824,9 +1827,216 @@ def _register_health_route(server):
         return JSONResponse(payload, status_code=503)
 
 
+def _find_windows_task_conhost() -> tuple[int, float] | None:
+    """Return `(pid, create_time)` for a Wary `start-services.cmd` Windows headless conhost ancestor, else None."""
+    if os.name != "nt":
+        return None
+    try:
+        import psutil
+    except ImportError:
+        return None
+    explicit_watch = (os.environ.get("WARY_WATCH_TASK_HOST") or "").strip().lower() in ("1", "true", "yes", "on")
+    try:
+        parents = psutil.Process().parents()
+    except (psutil.Error, OSError):
+        return None
+    for parent in parents:
+        try:
+            if parent.name().lower() != "conhost.exe":
+                continue
+            cmdline = parent.cmdline()
+            if not any(arg.lower() == "--headless" for arg in cmdline):
+                continue
+            if explicit_watch or any(Path(arg).name.lower() == "start-services.cmd" for arg in cmdline):
+                return (parent.pid, float(parent.create_time()))
+        except (psutil.Error, OSError):
+            continue
+    return None
+
+
+def _start_windows_task_host_watcher(
+    on_host_exit,
+    *,
+    stop_event: threading.Event | None = None,
+    target: tuple[int, float] | None = None,
+) -> threading.Thread | None:
+    """Watch the Windows Scheduled Task's `conhost.exe --headless` ancestor so `Stop-ScheduledTask` stops `wary serve` cleanly."""
+    if os.name != "nt":
+        return None
+    host = _find_windows_task_conhost() if target is None else target
+    if host is None:
+        return None
+    pid, expected_ctime = host
+
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        import psutil
+    except ImportError:
+        psutil = None  # type: ignore[assignment]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    SYNCHRONIZE = 0x00100000
+    WAIT_OBJECT_0 = 0x00000000
+    WAIT_TIMEOUT = 0x00000102
+    ERROR_ACCESS_DENIED = 5
+
+    handle = k32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == ERROR_ACCESS_DENIED and psutil is not None:
+            def _poll_host() -> None:
+                while stop_event is None or not stop_event.is_set():
+                    try:
+                        proc = psutil.Process(pid)
+                        if not proc.is_running() or abs(float(proc.create_time()) - expected_ctime) >= 0.5:
+                            break
+                    except psutil.AccessDenied:
+                        pass
+                    except (psutil.Error, OSError):
+                        break
+                    if stop_event is not None:
+                        if stop_event.wait(0.5):
+                            return
+                    else:
+                        time.sleep(0.5)
+                if stop_event is None or not stop_event.is_set():
+                    on_host_exit()
+
+            thread = threading.Thread(target=_poll_host, name="wary-task-host-poll", daemon=True)
+            thread.start()
+            return thread
+
+        def _already_gone() -> None:
+            if stop_event is None or not stop_event.is_set():
+                on_host_exit()
+
+        thread = threading.Thread(target=_already_gone, name="wary-task-host-gone", daemon=True)
+        thread.start()
+        return thread
+
+    if psutil is not None:
+        try:
+            if abs(float(psutil.Process(pid).create_time()) - expected_ctime) >= 0.5:
+                k32.CloseHandle(handle)
+                thread = threading.Thread(
+                    target=lambda: None if (stop_event is not None and stop_event.is_set()) else on_host_exit(),
+                    name="wary-task-host-reused",
+                    daemon=True,
+                )
+                thread.start()
+                return thread
+        except psutil.NoSuchProcess:
+            k32.CloseHandle(handle)
+            thread = threading.Thread(
+                target=lambda: None if (stop_event is not None and stop_event.is_set()) else on_host_exit(),
+                name="wary-task-host-exited",
+                daemon=True,
+            )
+            thread.start()
+            return thread
+        except (psutil.AccessDenied, psutil.Error, OSError):
+            pass
+
+    def _watch_handle() -> None:
+        exited = False
+        try:
+            while stop_event is None or not stop_event.is_set():
+                rc = k32.WaitForSingleObject(handle, 500)
+                if rc == WAIT_OBJECT_0:
+                    exited = True
+                    break
+                if rc != WAIT_TIMEOUT:
+                    return
+        finally:
+            k32.CloseHandle(handle)
+        if exited and (stop_event is None or not stop_event.is_set()):
+            on_host_exit()
+
+    thread = threading.Thread(target=_watch_handle, name="wary-task-host-watch", daemon=True)
+    thread.start()
+    return thread
+
+
+def _build_mcp_app(app_factory, *, host: str):
+    """Invoke MCPServer or FastMCP app factory, passing `host=` only when supported."""
+    try:
+        params = inspect.signature(app_factory).parameters
+    except (TypeError, ValueError):
+        return app_factory()
+    if "host" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return app_factory(host=host)
+    return app_factory()
+
+
+async def _serve_http_or_sse(
+    mcp_server,
+    *,
+    transport: str,
+    host: str,
+    port: int,
+    task_host: tuple[int, float] | None = None,
+) -> None:
+    """Serve StreamableHTTP or SSE transport while honoring Windows Scheduled Task host termination."""
+    stop_event = threading.Event()
+    exited_event = threading.Event()
+    resolved_host = _find_windows_task_conhost() if task_host is None else task_host
+    app_factory_name = "sse_app" if transport == "sse" else "streamable_http_app"
+    app_factory = getattr(mcp_server, app_factory_name, None)
+    if callable(app_factory):
+        import uvicorn
+
+        starlette_app = _build_mcp_app(app_factory, host=host)
+        log_level = str(getattr(getattr(mcp_server, "settings", None), "log_level", "info") or "info").lower()
+        server = uvicorn.Server(uvicorn.Config(starlette_app, host=host, port=port, log_level=log_level))
+
+        def _on_host_exit() -> None:
+            server.should_exit = True
+            if not exited_event.wait(timeout=3.0):
+                os._exit(0)
+
+        if resolved_host is not None:
+            _start_windows_task_host_watcher(_on_host_exit, stop_event=stop_event, target=resolved_host)
+        try:
+            await server.serve()
+        finally:
+            exited_event.set()
+            stop_event.set()
+        return
+
+    def _on_host_exit_fallback() -> None:
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        except Exception:
+            pass
+        if not exited_event.wait(timeout=3.0):
+            os._exit(0)
+
+    if resolved_host is not None:
+        _start_windows_task_host_watcher(_on_host_exit_fallback, stop_event=stop_event, target=resolved_host)
+    try:
+        if transport == "sse":
+            await mcp_server.run_sse_async(host=host, port=port)
+        else:
+            await mcp_server.run_streamable_http_async(host=host, port=port)
+    finally:
+        exited_event.set()
+        stop_event.set()
+
+
 async def _run_server() -> None:
     import argparse
-    import os
+
+    # Capture any Windows Scheduled Task conhost ancestor immediately before slow Neo4j/embedding warmup.
+    task_host = _find_windows_task_conhost()
 
     global config, graphiti_service, mcp, MCP_INSTRUCTIONS, SOURCE_METADATA_FIELDS
     parser = argparse.ArgumentParser(description="Run the Wary Engine read-only MCP server")
@@ -1894,10 +2104,13 @@ async def _run_server() -> None:
         await mcp.run_stdio_async()
     else:
         graphiti_service.recall_readiness = await _warm_recall(graphiti_service, config.graphiti.group_id, mcp)
-        if config.server.transport == "sse":
-            await mcp.run_sse_async(host=config.server.host, port=config.server.port)
-        else:
-            await mcp.run_streamable_http_async(host=config.server.host, port=config.server.port)
+        await _serve_http_or_sse(
+            mcp,
+            transport=config.server.transport,
+            host=config.server.host,
+            port=config.server.port,
+            task_host=task_host,
+        )
 
 
 def main() -> None:

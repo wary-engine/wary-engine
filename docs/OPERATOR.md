@@ -1,6 +1,6 @@
 # Operating Wary Engine
 
-[Installation guide](INSTALL.md) · [Human setup](INSTALL-HUMAN.md) · [Agent-assisted setup](INSTALL-AGENT.md) · [Architecture](ARCHITECTURE.md) · [Versioning](VERSIONING.md)
+[Installation guide](INSTALL.md) · [Agent-assisted setup](INSTALL-AGENT.md) · [Architecture](ARCHITECTURE.md) · [Versioning](VERSIONING.md)
 
 ## Common workflows
 
@@ -198,6 +198,6 @@ Fresh `wary connect --register-hook` installs enable readable Markdown receipts 
 
 ## Verify an installation
 
-Test one decision from an approved conversation. Ask a relevant question in fresh chats with memory off and on, compare the first replies with the source, then use an unrelated question to check that the hook stays quiet. Record the revision, route, spend and wait time with the results. [First-recall walkthrough](INSTALL-HUMAN.md#7-connect-your-client-and-test-real-recall)
+Test one decision from an approved conversation. Ask a relevant question in fresh chats with memory off and on, compare the first replies with the source, then use an unrelated question to check that the hook stays quiet. Record the revision, route, spend and wait time with the results. [First-recall walkthrough](INSTALL-AGENT.md#verify-a-fresh-chat)
 
 When validating maintenance on a disposable graph, rerun unchanged dialogue and check for zero new inference. Append a real turn, approve the new bytes and verify coverage. Interrupt and resume a bounded run, checking the ledger for unresolved reservations. For a correction, read the current and historical evidence before and after applying and undoing it. For recovery, verify a scratch restore against its backup. For withdrawal, verify both the removed source and a surviving source, then account for retained copies. The sections above give the commands and expected results.

@@ -400,6 +400,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "pid": b.info.get("pid"),
             "extension_id": ping.get("extension_id"),
             "version": ping.get("version"),
+            "incognito_allowed": ping.get("incognito_allowed"),
             "open_tabs": ping.get("open_tabs"),
             "active_jobs": ping.get("active_jobs"),
             "auth": auth_map,
@@ -409,7 +410,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": all_signed_in, "bridges": results}, indent=2))
     else:
         for r in results:
-            print(f"Bridge: {r['browser']} (pid={r['pid']}, ext={r['extension_id']}, v{r['version']})")
+            inc = r.get("incognito_allowed")
+            inc_tag = f", incognito={'allowed' if inc else 'disabled'}" if isinstance(inc, bool) else ""
+            print(f"Bridge: {r['browser']} (pid={r['pid']}, ext={r['extension_id']}, v{r['version']}{inc_tag})")
             for s, a in r["auth"].items():
                 if a.get("signed_in"):
                     state = f"SIGNED IN (user_id={a.get('user_id')})"

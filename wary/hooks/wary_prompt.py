@@ -344,7 +344,12 @@ def antigravity_user_text(content: str, *, include_mentions: bool = True) -> str
     if not isinstance(content, str) or not content.strip():
         return None
     req_match = USER_REQ_RE.search(content)
-    request = req_match.group(1).strip() if req_match else content.strip()
+    if req_match:
+        before = content[:req_match.start()].strip()
+        req = req_match.group(1).strip()
+        request = '\n\n'.join(part for part in (before, req) if part)
+    else:
+        request = content.strip()
     if include_mentions:
         mentions_match = META_MENTIONS_RE.search(content)
         if mentions_match and mentions_match.group(1).strip():

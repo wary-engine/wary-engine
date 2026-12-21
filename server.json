@@ -3,7 +3,7 @@
   "name": "io.github.wary-engine/wary-engine",
   "title": "Wary Engine",
   "description": "Local, read-only temporal memory graph for AI agents with verbatim quote verification.",
-  "version": "1.0.0a55",
+  "version": "1.0.0a56",
   "websiteUrl": "https://waryengine.com/",
   "repository": {
     "url": "https://github.com/wary-engine/wary-engine",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "wary-engine",
-      "version": "1.0.0a55",
+      "version": "1.0.0a56",
       "runtimeHint": "uvx",
       "runtimeArguments": [
         {

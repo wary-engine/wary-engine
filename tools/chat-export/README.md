@@ -40,7 +40,7 @@ Runs identically from Antigravity, Codex, Claude Code, Cursor, terminal, or Task
    python tools/chat-export/install_bridge.py install
    ```
 2. Open `brave://extensions`, `chrome://extensions`, or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select `tools/chat-export/extension/`.
-   `extension/manifest.json` includes a **public** RSA `"key"` (not a secret) so Chrome, Edge, and Brave assign the deterministic unpacked extension ID `bdaginmdpkmhpbeidkhcjkdonhnemlhk` and bind automatically on load.
+   `extension/manifest.json` includes a **public** RSA `"key"` (not a secret) so Chrome, Edge, and Brave assign the deterministic unpacked extension ID `bdaginmdpkmhpbeidkhcjkdonhnemlhk` and bind automatically on load. On a fresh install, the extension automatically opens its Details page (`chrome://extensions/?id=bdaginmdpkmhpbeidkhcjkdonhnemlhk`) so you can flip **Allow in Incognito** (Brave: **Allow in Private**, Edge: **Allow in InPrivate**) in one click; Chromium does not permit extensions to enable private-window access without that user toggle.
 3. Verify connectivity and sign-in state (pass `--site chatgpt`, `claude`, `gemini`, or `muse` if you only use a subset of sites):
    ```bash
    python tools/chat-export/cli.py status --site chatgpt
@@ -48,7 +48,7 @@ Runs identically from Antigravity, Codex, Claude Code, Cursor, terminal, or Task
 
 ### Two ChatGPT accounts
 
-The CLI selects normal browser windows by default. Pass `--incognito` **before** the command to use only an already-open private window, for example `python cli.py --incognito status --site chatgpt`. Enable the bridge extension in private windows first, then reload the extension after installing an update. An unavailable private session fails instead of switching to the normal account.
+The CLI selects normal browser windows by default. Pass `--incognito` **before** the command to use only an already-open private window, for example `python cli.py --incognito status --site chatgpt`. If private-window access is still off, the extension opens its Details page directly on fresh install (or via **Enable in Private / Incognito** in the toolbar popup, or on the first `--incognito` command without `--no-open`) so you can flip the browser toggle in one click. Reload the extension after installing an update. An unavailable private session fails instead of switching to the normal account.
 
 Use a separate destination, inventory, and state file for each account. A bulk run binds its checkpoint to the site's native user ID before exporting and refuses to continue if another account is signed in. Checkpoints without an account ID require a full account-bound listing before incremental capture can advance. Keep private-account listing comparisons in a separate run directory too.
 
@@ -77,7 +77,7 @@ If you stop a bulk pull, rerun the same command with the same destination and st
 
 ## Manual Console Fallback — Single-Chat Export
 
-**Recommended first path.** This limits scope and makes it easier to match the exported conversation with its owner, source identity, and native timestamps. If you only need one example for the [installation walkthrough](../../docs/INSTALL-HUMAN.md), don't start with an account-wide export.
+**Recommended first path.** This limits scope and makes it easier to match the exported conversation with its owner, source identity, and native timestamps. If you only need one example for the [installation walkthrough](../../docs/INSTALL-AGENT.md), don't start with an account-wide export.
 
 
 1. Open a signed-in tab on `https://chatgpt.com`, `https://claude.ai`, `https://gemini.google.com`, or a visible foreground `https://muse.ai` tab.

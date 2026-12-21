@@ -9,7 +9,7 @@ The commands below are explicit operator actions. Transfer the completed private
 directories over your chosen private medium. They contain conversations and
 memory; keep them on private storage. Transfers use your chosen medium rather
 than a network sync service. A collection-only machine can export chat files
-and transfer them privately for [admission and extraction](INSTALL-HUMAN.md) on
+and transfer them privately for [admission and extraction](INSTALL-AGENT.md#screen-and-admit-one-source) on
 an extraction machine.
 
 Use `wary exchange` from the installed Wary virtual environment on Windows, macOS, or Linux.

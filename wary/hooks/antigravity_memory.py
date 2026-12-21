@@ -317,6 +317,31 @@ def report(record: dict, log: Path) -> None:
     sys.stdout.flush()
 
 
+def _latest_explicit_user_content(transcript: str) -> str | None:
+    """If the very latest transcript line is an explicit USER_INPUT step, return its raw content."""
+    if not transcript:
+        return None
+    path = Path(transcript)
+    if not path.is_file():
+        return None
+    try:
+        with path.open('rb') as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            for line in _iter_transcript_lines_reverse(stream, size):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get('type') == 'USER_INPUT' and entry.get('source') == 'USER_EXPLICIT':
+                    raw_content = entry.get('content')
+                    return raw_content if isinstance(raw_content, str) and raw_content.strip() else None
+                return None
+    except OSError:
+        return None
+    return None
+
+
 def _current_step_id(payload: dict, dedup_token: str) -> str | None:
     """Return the current Antigravity USER_INPUT step_index as a prompt_id when available."""
     raw_step = payload.get('stepIndex')
@@ -356,6 +381,11 @@ def run(*, session_holder: dict | None = None) -> None:
     raw_input = str(payload.get('lastUserInput') or payload.get('prompt') or '')
     prompt = antigravity_user_text(raw_input) or raw_input.strip()
     transcript = payload.get('transcriptPath') or payload.get('transcript_path')
+    if not prompt and transcript:
+        latest_raw = _latest_explicit_user_content(str(transcript))
+        if latest_raw:
+            raw_input = latest_raw
+            prompt = antigravity_user_text(latest_raw) or ''
     if not session or not prompt:
         _emit_stdout('{}')
         return

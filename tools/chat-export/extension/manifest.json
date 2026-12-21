@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Wary Chat Export Bridge",
-  "version": "1.2.2",
+  "version": "1.2.3",
+  "incognito": "spanning",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5APOheXjSL1x/H9pPMAkFI03PWpPRQM2qEi5WlrZjb4ZQuZhGV8scMmM/9fpGF0cErn8KMAGmHLZqInjinP5ACPkLRvYpAxtTFFWZNj0yPYTpiwSU/soSI0o8QHX53GU+KDF4lAMoo3m7ZLGgJ0LgiS05VAqqJqkbqRks2HFR42SdGI6lLZ4aq4AYwPGtm+gOvXMRwjTZic+05lVhTN13mi+mP/ajsyYUDgMT3fUFcEDOBQOwB6CqimEhCNGIILAHlbA5ptgjFY3C4GqdIXn+o3n/pBRYH/2HoSJb4KrSVAY8Jm2RreLrXJjheUgb2Y+k2z9kRWhRVc/mQirJFhemQIDAQAB",
   "description": "Local-only Native Messaging bridge for autonomous chat exports from signed-in chatgpt.com, claude.ai, gemini.google.com, and muse.ai tabs. Never accesses other sites or transmits session tokens.",
   "icons": {

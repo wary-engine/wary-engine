@@ -15,7 +15,7 @@ body:
     attributes:
       label: Wary Engine version
       description: Output of `wary --version`
-      placeholder: "wary 1.0.0a55"
+      placeholder: "wary 1.0.0a56"
     validations:
       required: true
 

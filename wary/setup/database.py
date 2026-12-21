@@ -781,6 +781,7 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
             "REM Wary Engine: Sign-in launcher for local Neo4j graph and read-only MCP memory reader\r\n"
             "setlocal\r\n"
             f'set "WARY_STATE_ROOT={esc_state}"\r\n'
+            'set "WARY_WATCH_TASK_HOST=1"\r\n'
             f"{target_cmd} database start\r\n"
             "if errorlevel 1 exit /b %errorlevel%\r\n"
             f"{target_cmd} serve --transport http --host 127.0.0.1 --port 18090\r\n",

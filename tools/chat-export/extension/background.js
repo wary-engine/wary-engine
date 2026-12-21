@@ -32,9 +32,81 @@ let nativeConnected = false;
 let lastNativeError = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 2000;
+let incognitoPrompted = false;
 
 const relayPortsByTab = new Map();
 const jobTabs = new Map();
+
+function extensionDetailsUrl() {
+  return `chrome://extensions/?id=${chrome.runtime.id}`;
+}
+
+async function isIncognitoAllowed() {
+  try {
+    const fn = chrome.extension?.isAllowedIncognitoAccess;
+    if (typeof fn !== 'function') return false;
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(Boolean(val));
+        }
+      };
+      try {
+        const res = fn((val) => finish(val));
+        if (res && typeof res.then === 'function') {
+          res.then(finish, () => finish(false));
+        }
+      } catch (_) {
+        try {
+          Promise.resolve(fn()).then(finish, () => finish(false));
+        } catch (__) {
+          finish(false);
+        }
+      }
+    });
+  } catch (_) {
+    return false;
+  }
+}
+
+async function openExtensionDetails() {
+  const url = extensionDetailsUrl();
+  try {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const activeUrl = String(active?.url || '');
+    const idMatch = activeUrl.match(/^(?:chrome|brave|edge):\/\/extensions\/\?id=([a-p]{32})(?:&.*)?$/i);
+    if (idMatch && idMatch[1].toLowerCase() === String(chrome.runtime.id || '').toLowerCase()) {
+      return true;
+    }
+    if (active?.id != null && /^(?:chrome|brave|edge):\/\/extensions\/?$/i.test(activeUrl)) {
+      await chrome.tabs.update(active.id, { url });
+      return true;
+    }
+  } catch (_) { }
+  await chrome.tabs.create({ url });
+  return true;
+}
+
+async function promptEnableIncognitoIfNeeded() {
+  if (await isIncognitoAllowed()) return false;
+  incognitoPrompted = true;
+  await openExtensionDetails();
+  return true;
+}
+
+async function requireIncognitoAccess({ openSettings = false } = {}) {
+  if (await isIncognitoAllowed()) return;
+  if (openSettings && !incognitoPrompted) {
+    incognitoPrompted = true;
+    await openExtensionDetails().catch(() => { });
+  }
+  throw new Error(
+    `Private/Incognito access is disabled for Wary Chat Export Bridge. ` +
+    `Enable "Allow in Incognito" (Brave: "Allow in Private", Edge: "Allow in InPrivate") at ${extensionDetailsUrl()}`
+  );
+}
 
 function randomNonce() {
   const buf = new Uint8Array(16);
@@ -102,10 +174,12 @@ function connectNative() {
       const brands = Array.isArray(navigator.userAgentData?.brands)
         ? navigator.userAgentData.brands.map(b => String(b?.brand || '')).filter(Boolean)
         : [];
+      const incognitoAllowed = await isIncognitoAllowed();
       sendNative({
         type: 'hello',
         extension_id: chrome.runtime.id,
         version: chrome.runtime.getManifest().version,
+        incognito_allowed: incognitoAllowed,
         user_agent: navigator.userAgent,
         browser_hint: isBrave ? 'brave' : null,
         browser_brands: brands,
@@ -149,6 +223,9 @@ async function raiseTab(tab) {
 async function ensureSiteTab(site, { openIfMissing = true, incognito = false } = {}) {
   const cfg = SITES[site];
   if (!cfg) throw new Error(`unsupported site: ${site}`);
+  if (incognito) {
+    await requireIncognitoAccess({ openSettings: openIfMissing });
+  }
   const tabs = (await chrome.tabs.query({ url: cfg.patterns })).filter(t => t.incognito === incognito);
   const usable = tabs.find(t => t.id != null && !t.discarded) || tabs.find(t => t.id != null);
   if (usable) {
@@ -193,6 +270,9 @@ async function openConversationTab(site, id, incognito) {
   if (site !== 'chatgpt' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id || '')) {
     throw new Error('opening a conversation page requires one native ChatGPT conversation ID');
   }
+  if (incognito) {
+    await requireIncognitoAccess({ openSettings: true });
+  }
   const windows = await chrome.windows.getAll();
   const target = windows.find(w => w.type === 'normal' && w.incognito === incognito);
   if (!target) throw new Error('no browser window in the requested account context');
@@ -229,13 +309,24 @@ async function handleRpc(method, params = {}) {
     const claudeTabs = await chrome.tabs.query({ url: SITES.claude.patterns });
     const geminiTabs = await chrome.tabs.query({ url: SITES.gemini.patterns });
     const museTabs = await chrome.tabs.query({ url: SITES.muse.patterns });
+    const incognitoAllowed = await isIncognitoAllowed();
     return {
       browser_context_selection: true,
       conversation_page_open: true,
+      incognito_allowed: incognitoAllowed,
       extension_id: chrome.runtime.id,
       version: chrome.runtime.getManifest().version,
       open_tabs: { chatgpt: gptTabs.length, claude: claudeTabs.length, gemini: geminiTabs.length, muse: museTabs.length },
       active_jobs: [...jobTabs.keys()],
+    };
+  }
+
+  if (method === 'open_incognito_settings') {
+    await openExtensionDetails();
+    return {
+      ok: true,
+      url: extensionDetailsUrl(),
+      incognito_allowed: await isIncognitoAllowed(),
     };
   }
 
@@ -436,14 +527,24 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'popup_status') {
-    sendResponse({
-      browser_context_selection: true,
-      extension_id: chrome.runtime.id,
-      version: chrome.runtime.getManifest().version,
-      connected: nativeConnected,
-      last_error: lastNativeError,
-      active_jobs: [...jobTabs.keys()],
+    isIncognitoAllowed().then((incognitoAllowed) => {
+      sendResponse({
+        browser_context_selection: true,
+        incognito_allowed: incognitoAllowed,
+        extension_id: chrome.runtime.id,
+        version: chrome.runtime.getManifest().version,
+        connected: nativeConnected,
+        last_error: lastNativeError,
+        active_jobs: [...jobTabs.keys()],
+      });
     });
+    return true;
+  }
+  if (msg?.type === 'popup_open_incognito') {
+    openExtensionDetails().then(
+      (opened) => sendResponse({ ok: opened }),
+      (err) => sendResponse({ ok: false, error: String(err?.message || err) }),
+    );
     return true;
   }
   if (msg?.type === 'popup_reconnect') {
@@ -453,8 +554,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       nativeConnected = false;
     }
     connectNative();
-    setTimeout(() => {
+    setTimeout(async () => {
       sendResponse({
+        incognito_allowed: await isIncognitoAllowed(),
         extension_id: chrome.runtime.id,
         connected: nativeConnected,
         last_error: lastNativeError,
@@ -476,9 +578,12 @@ chrome.runtime.onStartup.addListener(() => {
   connectNative();
 });
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
   chrome.alarms.create('wary-keepalive', { periodInMinutes: 1 });
   connectNative();
+  if (details?.reason === 'install') {
+    promptEnableIncognitoIfNeeded().catch(() => { });
+  }
 });
 
 chrome.alarms.create('wary-keepalive', { periodInMinutes: 1 });

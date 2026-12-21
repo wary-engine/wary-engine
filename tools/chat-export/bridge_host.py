@@ -205,6 +205,7 @@ class BridgeHost:
 
         self.extension_id: str | None = None
         self.extension_version: str | None = None
+        self.incognito_allowed: bool | None = None
         self.browser: str = "chromium"
         self.connected: bool = False
 
@@ -405,6 +406,8 @@ class BridgeHost:
             with self.state_lock:
                 self.extension_id = msg.get("extension_id")
                 self.extension_version = msg.get("version")
+                raw_incognito = msg.get("incognito_allowed")
+                self.incognito_allowed = raw_incognito if isinstance(raw_incognito, bool) else None
                 self.browser = detect_browser_name(
                     str(msg.get("user_agent") or ""),
                     browser_hint=msg.get("browser_hint") if isinstance(msg.get("browser_hint"), str) else None,
@@ -475,6 +478,7 @@ class BridgeHost:
                 "browser": self.browser,
                 "extension_id": self.extension_id,
                 "extension_version": self.extension_version,
+                "incognito_allowed": self.incognito_allowed,
                 "host_version": HOST_VERSION,
                 "started_at": self.started_at,
                 "connected": self.connected,
@@ -531,6 +535,7 @@ class BridgeHost:
                             "browser": host_ref.browser,
                             "extension_id": host_ref.extension_id,
                             "extension_version": host_ref.extension_version,
+                            "incognito_allowed": host_ref.incognito_allowed,
                             "host_version": HOST_VERSION,
                             "connected": host_ref.connected,
                             "active_jobs": [jid for jid, j in host_ref.jobs.items() if not j["done"]],

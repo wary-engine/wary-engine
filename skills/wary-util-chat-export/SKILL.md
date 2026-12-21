@@ -30,7 +30,7 @@ Works from any terminal, AI coding harness, or scheduled task without triggering
    - Open `brave://extensions`, `chrome://extensions`, or `edge://extensions`.
    - Turn on **Developer mode**.
    - Click **Load unpacked** and select `tools/chat-export/extension/`.
-   - The manifest pins deterministic extension ID `bdaginmdpkmhpbeidkhcjkdonhnemlhk`, so it binds automatically to `dev.wary.chat_export`.
+   - The manifest pins deterministic extension ID `bdaginmdpkmhpbeidkhcjkdonhnemlhk`, so it binds automatically to `dev.wary.chat_export`. On a fresh install, the extension opens its Details page (`chrome://extensions/?id=bdaginmdpkmhpbeidkhcjkdonhnemlhk`) automatically so the user can flip **Allow in Incognito** (Brave: **Allow in Private**, Edge: **Allow in InPrivate**) in one click; the toolbar popup also exposes **Enable in Private / Incognito** whenever disabled.
 3. **Verify bridge connectivity and sign-in state** (pass `--site chatgpt|claude|gemini|muse` if you only use specific sites; `--site all` checks ChatGPT, Claude, and Gemini together):
    ```sh
    python tools/chat-export/install_bridge.py status

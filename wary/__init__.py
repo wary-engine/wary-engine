@@ -1,7 +1,7 @@
 """Wary Engine — local-first, evidence-anchored personal memory engine."""
 import os
 
-__version__ = '1.0.0a55'
+__version__ = '1.0.0a56'
 
 
 def _no_dotenv() -> bool:

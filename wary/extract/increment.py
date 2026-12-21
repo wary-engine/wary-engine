@@ -130,7 +130,8 @@ def _sanitized_covered_map(rows) -> dict[str, set[str]]:
     """Map hashed native block id -> committed `block_fingerprint` set across published `sanitized_note` rows."""
     from wary.intake import owner
     covered: dict[str, set[str]] = {}
-    for row in rows:
+    for raw_row in rows:
+        row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
         props = row.get('props') if 'props' in row else row
         status = row.get('screen_status') if 'screen_status' in row else (props or {}).get(owner.prop('screen_status'))
         if status != 'sanitized_note':
@@ -148,23 +149,34 @@ def _sanitized_covered_map(rows) -> dict[str, set[str]]:
     return covered
 
 
-def episode_delta_from_rows(ref, parts, blocks, rows, *, replay=False):
+def episode_delta_from_rows(
+    ref,
+    parts,
+    blocks,
+    rows,
+    *,
+    replay=False,
+    raw_block_fingerprints: list[str] | None = None,
+):
     """Compare native messages to published episode bodies given pre-fetched published episode rows.
 
     Supports both verbatim `screen_passed` episodes and `sanitized_note` episodes anchored via
-    `wary_message_ids` + `wary_covered_blocks` hashes.
+    `wary_message_ids` + `wary_covered_blocks` hashes. When `raw_block_fingerprints` is supplied
+    (for masked scrubbed blocks), sanitized coverage matches strictly against those pinned raw
+    fingerprints rather than fingerprinting masked text.
     """
     from collections import Counter, defaultdict
     from wary.extract import prepare
     from wary.graph import records
+    row_dicts = [row if isinstance(row, dict) else dict(row) for row in rows]
     stored = defaultdict(Counter)
     legacy = Counter()
-    sanitized = _sanitized_covered_map(rows)
-    use_digest = any('body_sha256' in row.keys() for row in rows)
-    for row in rows:
+    sanitized = _sanitized_covered_map(row_dicts)
+    use_digest = any('body_sha256' in row for row in row_dicts)
+    for row in row_dicts:
         if row.get('screen_status') == 'sanitized_note':
             continue
-        if 'body_sha256' in row.keys():
+        if 'body_sha256' in row:
             body_key = row['body_sha256']
         else:
             raw_body = row['body']
@@ -189,15 +201,29 @@ def episode_delta_from_rows(ref, parts, blocks, rows, *, replay=False):
         remaining = +remaining
         if not remaining:
             continue
-        if sanitized and id_digest in sanitized and prepare.block_fingerprint(block) in sanitized[id_digest]:
-            continue
+        if sanitized and id_digest in sanitized:
+            if raw_block_fingerprints is not None:
+                block_fp = raw_block_fingerprints[n - 1] if n - 1 < len(raw_block_fingerprints) else None
+            else:
+                block_fp = prepare.block_fingerprint(block)
+            if block_fp and block_fp in sanitized[id_digest]:
+                continue
         if remaining != bodies and not replay:
             raise ValueError(f'{ref}: message {n} contains both published and new episode parts')
         fresh.append(n)
     return fresh
 
 
-async def episode_delta(driver, group, ref, parts, blocks, *, replay=False):
+async def episode_delta(
+    driver,
+    group,
+    ref,
+    parts,
+    blocks,
+    *,
+    replay=False,
+    raw_block_fingerprints: list[str] | None = None,
+):
     """Compare native messages to published episode bodies across all revisions of this source."""
     from wary.graph import records
     from wary.recall.node_reads import published_episode
@@ -207,7 +233,14 @@ async def episode_delta(driver, group, ref, parts, blocks, *, replay=False):
             ' RETURN ep.wary_message_ids AS ids, ep.content AS body, ep.valid_at AS at, '
             'ep.wary_screen_status AS screen_status, ep.wary_covered_blocks AS covered_blocks'),
         group=group, prefix=owner.EP_PREFIX + records.digest(ref) + ':', routing_='r')
-    return episode_delta_from_rows(ref, parts, blocks, rows, replay=replay)
+    return episode_delta_from_rows(
+        ref,
+        parts,
+        blocks,
+        rows,
+        replay=replay,
+        raw_block_fingerprints=raw_block_fingerprints,
+    )
 
 
 async def fetch_published_episode_index(driver, group: str) -> dict[str, list[dict]]:
@@ -324,32 +357,72 @@ async def known(
                 await drv.close()
         stored_rows = [dict(r) for r in stored]
         sanitized_map = _sanitized_covered_map(stored_rows)
-        has_raw_committed = any(
-            (r.get('props') or {}).get(owner.prop('screen_status')) == 'screen_passed'
-            for r in stored_rows
-            if (r.get('props') or {}).get(owner.prop('committed')) is True
-        )
-        if sanitized_map and not has_raw_committed:
-            covered_nums = []
-            for n, b in enumerate(blocks, 1):
-                fp_set = sanitized_map.get(records.digest(str(b['id'])), set())
-                if prepare.block_fingerprint(b) in fp_set:
-                    covered_nums.append(n)
-            if not covered_nums:
+        if sanitized_map:
+            raw_stored = [
+                r for r in stored_rows
+                if (r.get('props') or {}).get(owner.prop('screen_status')) != 'sanitized_note'
+            ]
+            done_raw = committed_names(raw_stored, latest_committed)
+            expected_raw = {part['name'] for part in parts}
+            gone_raw = sorted(done_raw - expected_raw)
+            if gone_raw:
                 plan = dict(messages=len(blocks), covered=[], mode='changed',
-                            reason='committed sanitized episodes no longer match current messages',
+                            reason=f"{len(gone_raw)} committed episode(s) not in tonight's parse (a message edited, deleted or moved)",
                             new=list(range(1, len(blocks) + 1)))
-            elif covered_nums != list(range(1, len(covered_nums) + 1)):
-                plan = dict(messages=len(blocks), covered=covered_nums, mode='changed',
-                            reason='committed sanitized messages are not the first messages of the source',
-                            new=list(range(1, len(blocks) + 1)))
-            elif len(covered_nums) == len(blocks):
-                plan = dict(messages=len(blocks), covered=covered_nums, mode='unchanged',
-                            reason='every message is covered by committed sanitized episode(s)', new=[])
             else:
-                plan = dict(messages=len(blocks), covered=covered_nums, mode='grown',
-                            reason=f'{len(blocks) - len(covered_nums)} new message(s) after {len(covered_nums)} sanitized committed',
-                            new=list(range(len(covered_nums) + 1, len(blocks) + 1)))
+                by_name = {r['name']: r for r in raw_stored}
+                planned_by_msg: dict = {}
+                for part in parts:
+                    if part['messages']:
+                        planned_by_msg.setdefault(part['messages'][0], []).append(part)
+                covered_nums = []
+                matched_ids: set[str] = set()
+                provenance_mismatch = False
+                for n, b in enumerate(blocks, 1):
+                    id_digest = records.digest(str(b['id']))
+                    raw_parts = planned_by_msg.get(b['id'], [])
+                    raw_ok = bool(raw_parts) and all(p['name'] in done_raw for p in raw_parts)
+                    if raw_ok:
+                        for p in raw_parts:
+                            row = by_name[p['name']]
+                            at = row['valid_at']
+                            if hasattr(at, 'to_native'):
+                                at = at.to_native()
+                            if at != p['at'] or not records.episode_as_planned(row, p):
+                                provenance_mismatch = True
+                                raw_ok = False
+                                break
+                    if provenance_mismatch:
+                        break
+                    fp_set = sanitized_map.get(id_digest, set())
+                    san_ok = prepare.block_fingerprint(b) in fp_set
+                    if raw_ok or san_ok:
+                        covered_nums.append(n)
+                        matched_ids.add(id_digest)
+                gone_sanitized = [ident for ident in sanitized_map if ident not in matched_ids]
+                if provenance_mismatch:
+                    plan = dict(messages=len(blocks), covered=[], mode='changed',
+                                reason='native dialogue identity or provenance changed',
+                                new=list(range(1, len(blocks) + 1)))
+                elif gone_sanitized:
+                    plan = dict(messages=len(blocks), covered=[], mode='changed',
+                                reason=f"{len(gone_sanitized)} committed sanitized message(s) edited or deleted",
+                                new=list(range(1, len(blocks) + 1)))
+                elif not covered_nums:
+                    plan = dict(messages=len(blocks), covered=[], mode='changed',
+                                reason='committed sanitized episodes no longer match current messages',
+                                new=list(range(1, len(blocks) + 1)))
+                elif covered_nums != list(range(1, len(covered_nums) + 1)):
+                    plan = dict(messages=len(blocks), covered=covered_nums, mode='changed',
+                                reason='committed sanitized messages are not the first messages of the source',
+                                new=list(range(1, len(blocks) + 1)))
+                elif len(covered_nums) == len(blocks):
+                    plan = dict(messages=len(blocks), covered=covered_nums, mode='unchanged',
+                                reason='every message is covered by committed episode(s)', new=[])
+                else:
+                    plan = dict(messages=len(blocks), covered=covered_nums, mode='grown',
+                                reason=f'{len(blocks) - len(covered_nums)} new message(s) after {len(covered_nums)} committed',
+                                new=list(range(len(covered_nums) + 1, len(blocks) + 1)))
         else:
             plan = reconcile(parts, stored_rows, latest_committed)
             if plan['mode'] in ('unchanged', 'grown'):

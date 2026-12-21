@@ -35,6 +35,14 @@ CODE_BLOCKS = re.compile(r'<CodeBlock(?:\s+language="([^"]*)")?\s*>\n?(.*?)\n?</
 FENCE_LABELS = {'', 'json', CONTRACT}
 ASSISTANT_SPEAKERS = {'assistant', 'codex', 'claude', 'chatgpt', 'antigravity', 'agent', 'gemini', 'muse', 'grok'}
 USER_REQUEST_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
+ANTIGRAVITY_META_MENTIONS_RE = re.compile(
+    r'The user has mentioned some items in the form @\[ITEM\]\.[^\n]*\n+(.*?)\s*</ADDITIONAL_METADATA>',
+    re.S,
+)
+ANTIGRAVITY_MENTION_HEADER_RE = re.compile(
+    r'(?m)^[ \t]*(?P<label>(?:@\[[^\]]+\]|/[A-Za-z0-9_.:-]+))\s+is\s+a\s+\[(?P<kind>[A-Za-z][A-Za-z0-9 _-]{0,30})\]:[ \t]*$'
+)
+_ANTIGRAVITY_QUOTE_KINDS = frozenset({'text block', 'quote'})
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 
 ROOT = owner.ROOT
@@ -227,6 +235,53 @@ def antigravity_worker_kind(step: dict) -> str | None:
     return None
 
 
+def extract_antigravity_quote_mentions(content: str) -> str:
+    """Extract @[Quote] [Text Block]/[Quote] expansions from Antigravity <ADDITIONAL_METADATA>,
+    dropping slash-command <SKILL> blocks, [Conversation] IDs, and redundant [File] path echoes."""
+    if not isinstance(content, str) or 'mentioned some items' not in content:
+        return ''
+    mm = ANTIGRAVITY_META_MENTIONS_RE.search(content)
+    if not mm:
+        return ''
+    body = mm.group(1)
+    headers = list(ANTIGRAVITY_MENTION_HEADER_RE.finditer(body))
+    if not headers:
+        return ''
+    kept: list[str] = []
+    for idx, hdr in enumerate(headers):
+        kind = hdr.group('kind').strip()
+        if kind.casefold() not in _ANTIGRAVITY_QUOTE_KINDS:
+            continue
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(body)
+        chunk = body[hdr.end():end].strip()
+        if chunk:
+            kept.append(f"{hdr.group('label').strip()} is a [{kind}]:\n{chunk}")
+    return '\n\n'.join(kept)
+
+
+def extract_antigravity_user_text(content: str, *, include_quotes: bool = True) -> str:
+    """Extract human-authored Antigravity USER_INPUT text cleanly.
+
+    Preserves text placed before <USER_REQUEST> (such as inline `Comments on artifact URI:` reviews
+    when <USER_REQUEST> is empty or carries an additional note) and optionally appends @[Quote]
+    [Text Block]/[Quote] referents from <ADDITIONAL_METADATA> while dropping harness metadata.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return ''
+    m = USER_REQUEST_RE.search(content)
+    if m:
+        before = content[:m.start()].strip()
+        req = m.group(1).strip()
+        base = '\n\n'.join(part for part in (before, req) if part)
+    else:
+        base = content.strip()
+    if include_quotes:
+        quotes = extract_antigravity_quote_mentions(content)
+        if quotes:
+            base = f'{base}\n\n{quotes}' if base else quotes
+    return base
+
+
 def antigravity_dialogue(raw: str) -> tuple[str | None, list[dict], bool, bool]:
     """Parse an Antigravity `transcript_full.jsonl` into native user and assistant turns.
     Returns `(title, messages, is_headless_extractor, is_subagent)`."""
@@ -252,8 +307,7 @@ def antigravity_dialogue(raw: str) -> tuple[str | None, list[dict], bool, bool]:
         if not isinstance(content, str) or not content.strip():
             continue
         if stype == 'USER_INPUT':
-            m = USER_REQUEST_RE.search(content)
-            user_text = m.group(1).strip() if m else content.strip()
+            user_text = extract_antigravity_user_text(content, include_quotes=True)
             messages.append(dict(
                 id=step_id, role='user', speaker=owner_label, text=user_text,
                 raw_text=content, at=at, native_created_at=at,

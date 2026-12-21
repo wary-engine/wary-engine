@@ -26,7 +26,7 @@ Discover the local inference setup before asking the user to choose a route. Run
 
 Then inspect the installation:
 
-- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a55"`) or from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a55-py3-none-any.whl[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; avoid `pip install .` from a bare GitHub clone during alpha; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
+- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a56"`) or from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a56-py3-none-any.whl[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; avoid `pip install .` from a bare GitHub clone during alpha; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
 - Check effective environment overrides (`WARY_*`, `NEO4J_*`, `GRAPHITI_GROUP_ID`) so an ambient variable does not redirect to another database or group.
 - Run read-only smoke checks (`wary setup --status --json` also reports `seat_auth` sign-in state for detected Claude/Codex CLIs):
 
@@ -129,7 +129,7 @@ Explain transparently why this step includes one manual click: **Chrome, Edge, a
 
 ### 5. Preview and admit one clean starter transcript
 
-If the user has named a chat, use it. Otherwise, offer a recent completed human chat from the active harness. Use timestamps and native session metadata to skip the current chat and automated or subagent sessions. Screen the candidate with Step 3. If the user wants a different chat, offer the next one. For the recall demonstration, identify an actual correction or decision in the approved source before choosing the follow-up question. [Supported transcript formats](../../docs/INSTALL-HUMAN.md#4-choose-a-source-adapter-format)
+If the user has named a chat, use it. Otherwise, offer a recent completed human chat from the active harness. Use timestamps and native session metadata to skip the current chat and automated or subagent sessions. Screen the candidate with Step 3. If the user wants a different chat, offer the next one. For the recall demonstration, identify an actual correction or decision in the approved source before choosing the follow-up question. [Supported transcript formats](../../docs/INSTALL-AGENT.md#choose-a-source-adapter-format)
 
 Preview first and confirm the native identity, message count, and SHA-256 with the user before passing `--approve`:
 
@@ -141,7 +141,7 @@ wary preflight --details data/walkthrough-preflight.json
 
 Preview resolved inference routes and cost/call caps before dispatching model calls:
 
-- **Local or Hosted/BYOM batch extraction:** run `wary ingest ... --dry-run` with explicit `--profile`, `--provider`, `--group wary-dev-walkthrough`, `--registry data/state/identity-walkthrough`, `--ref <kind>:<id>`, and an approved `--calls` cap and `--dollars` ceiling (use `0` for local-only work) (see [Agent installation playbook](../../docs/INSTALL-AGENT.md#ingest-and-read-back) and [OpenAI walkthrough](../../docs/INSTALL-HUMAN.md#use-openai-with-a-personal-graph)).
+- **Local or Hosted/BYOM batch extraction:** run `wary ingest ... --dry-run` with explicit `--profile`, `--provider`, `--group wary-dev-walkthrough`, `--registry data/state/identity-walkthrough`, `--ref <kind>:<id>`, and an approved `--calls` cap and `--dollars` ceiling (use `0` for local-only work) (see [Agent installation playbook](../../docs/INSTALL-AGENT.md#ingest-and-read-back) and [OpenAI setup](../../docs/INSTALL-AGENT.md#use-openai-with-a-personal-graph)).
 
 ### 6. Run bounded trial ingestion and verify readback
 

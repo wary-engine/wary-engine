@@ -2194,12 +2194,27 @@ def shared_agents_skill_root(*, home: Path | None = None) -> Path:
     return (user_home / ".agents/skills").resolve()
 
 
+def antigravity_config_dir(*, home: Path | None = None) -> Path:
+    """Return Antigravity's active config dir (`~/.gemini/config`, falling back to `~/.gemini/antigravity` when unmigrated)."""
+    user_home = (home or Path.home()).expanduser()
+    modern_dir = user_home / ".gemini/config"
+    legacy_dir = user_home / ".gemini/antigravity"
+    modern_active = (
+        (modern_dir / ".migrated").exists()
+        or (modern_dir / "mcp_config.json").is_file()
+        or (modern_dir / "skills").exists()
+    )
+    if legacy_dir.is_dir() and not modern_active:
+        return legacy_dir.resolve()
+    return modern_dir.resolve()
+
+
 def client_skill_root(client: str, *, home: Path | None = None, codex_home: Path | None = None) -> Path:
     user_home = (home or Path.home()).expanduser()
     roots = {
         "codex": Path(codex_home or (os.environ.get("CODEX_HOME") if home is None else None) or (user_home / ".codex")) / "skills",
         "claude": Path((os.environ.get("CLAUDE_CONFIG_DIR") if home is None else None) or (user_home / ".claude")) / "skills",
-        "antigravity": (user_home / ".gemini/config/skills"),
+        "antigravity": antigravity_config_dir(home=home) / "skills",
         "copilot": Path((os.environ.get("COPILOT_HOME") if home is None else None) or (user_home / ".copilot")) / "skills",
         "cursor": (user_home / ".cursor/skills"),
         "gemini-cli": (user_home / ".gemini/skills"),

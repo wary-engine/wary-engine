@@ -24,6 +24,7 @@ Keep transcript ingestion (Part A) cleanly separated from live turn-time hooks (
 2. **Real native metadata only:** Anchor `ref` and `native_session_id` on the client's real session or conversation ID, never an ancestor folder UUID or process-assigned numbering. Parse timestamps via `_parse_native_time()` (timezone-aware ISO or finite epoch seconds); never invent missing timestamps.
 3. **Exact byte pinning:** Read admitted files exclusively through `_read_admitted_bytes()` so any unapproved byte change fails closed with a hash mismatch.
 4. **Reject automated workers:** Detect and reject subagent, headless extractor, or system-only logs so automated traffic is never admitted as human dialogue.
+5. **Audit every human-input surface, not just the chat box:** Scan real native client logs before stripping wrapper tags. Preserve human text placed outside the primary request tag (inline artifact or response review comments), quoted referents carried in companion metadata (`@[Quote]` / reply quotes), mid-turn queued prompts, and interactive picker answers. Drop only verified harness boilerplate (`<SKILL>`, `[Slash Command]`, `<environment_context>`, `AGENTS.md` injections), and share one user-text extractor across ingestion, hooks, and any secondary session scanners so parsers cannot drift.
 
 ### Files to Wire
 
@@ -52,6 +53,7 @@ Keep transcript ingestion (Part A) cleanly separated from live turn-time hooks (
    - Delegate retrieval, retention, and switch handling to `wary.hooks.wary_prompt.hook_main(reporter=..., event=...)`.
    - Reuse `wary.hooks.codex_memory` helpers (`receipt_payload`, `delivery_envelope`, `should_surface`, `selection_status`) for consistent Markdown receipts and `<wary-delivery>` envelopes.
    - Translate only the client's stdin event JSON and stdout response envelope (including any host-specific protobuf/schema constraints).
+   - Handle comment-only turns where the hook stdin `prompt` / `lastUserInput` arrives blank while the comments sit in the latest transcript step: recover only when the final transcript entry is a fresh explicit user step so mid-turn continuations still stay silent.
    - Expose `cli(argv=None) -> int` supporting `-h` / `--help`.
 2. **`wary/hooks/wary_prompt.py`:**
    - If the client supplies `transcript_path`, teach `conversation_text()`, `previous_prompt()`, and `compacted_at()` how to extract user/assistant dialogue and compaction boundaries while reading at most `CONVERSATION_TAIL` / `SCAN` bytes from the end of the file.
@@ -60,7 +62,7 @@ Keep transcript ingestion (Part A) cleanly separated from live turn-time hooks (
 
 ## Part C: Client MCP, Onboarding, and Documentation
 
-1. **`docs/INSTALL-HUMAN.md` and `docs/INSTALL-AGENT.md`:** Document the client's read-only MCP registration (`http://127.0.0.1:18090/mcp/` or `stdio`), hook config snippet, and adapter `--kind <slug>` format.
+1. **`docs/INSTALL.md` and `docs/INSTALL-AGENT.md`:** Document the client's read-only MCP registration (`http://127.0.0.1:18090/mcp/` or `stdio`), hook config snippet, and adapter `--kind <slug>` format.
 2. **`skills/wary-util-onboard/SKILL.md`:** Add the client's global skill directory to Step 2 if it uses a distinct path, and add `<slug>` to the supported `--kind` list in Step 5.
 3. **Never edit a user's live client settings files without explicit confirmation.**
 
@@ -73,6 +75,7 @@ Run only the checks that match the parts you added:
   2. `wary admit --kind <slug> --path <sample> --approve` then `wary preflight --profile api`: confirms clean admission and screening.
   3. Mutate 1 byte of a temporary copy and rerun `wary preflight`: confirms `source_parse` failure with `hash mismatch` and unchanged manifest.
   4. Confirm worker/subagent transcripts and missing-timestamp records fail closed, and an ancestor directory UUID cannot hijack native session identity.
+  5. Run a real-archive sweep over actual native client sessions (not synthetic happy-path samples alone) and verify zero unexpected `0`-char user turns: inspect every dropped or empty user entry to confirm it is pure harness boilerplate rather than inline comments, quotes, or attachments.
 - **Part B (Live Hook):**
   1. `wary hook <client> --help` exits `0`.
   2. Pipe a sample hook JSON payload with an unreachable loopback `WARY_MCP_URL` (e.g. `http://127.0.0.1:19999/mcp/`) and isolated `WARY_STATE_ROOT`: confirms exit `0`, valid client JSON, fail-open within 3s, and one turn receipt written under `WARY_STATE_ROOT/data/state/memory/turns/<session>/`.
@@ -85,3 +88,4 @@ Run only the checks that match the parts you added:
 - **Invented timestamps or IDs:** Filling missing timestamps with `datetime.now()` or deriving session identity from a parent directory path instead of native log metadata.
 - **Stdout contamination:** Printing warnings or logging to stdout in a hook script, corrupting the client's JSON parser.
 - **Blocking on offline MCP:** Letting a timeout or connection error raise an unhandled traceback or emit a non-zero exit code that blocks the user's prompt.
+- **Wrapper-tag tunnel vision (`0`-char turns and orphaned quotes):** Extracting only the primary request tag (e.g., `<USER_REQUEST>`) and silently discarding pre-tag inline comments or companion-metadata quote referents, or maintaining separate regex parsers across ingestion, hooks, and secondary session scanners.

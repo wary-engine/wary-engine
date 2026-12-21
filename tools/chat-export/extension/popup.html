@@ -96,6 +96,11 @@
       color: var(--wary-gules);
       border: 1px solid #E2B3BC;
     }
+    .warn {
+      background: #FBF3DF;
+      color: #7A540E;
+      border: 1px solid #E3CA8B;
+    }
     code {
       display: block;
       background: #FFFFFF;
@@ -139,6 +144,15 @@
     #reconnectBtn:hover {
       background: #1C3150;
     }
+    #incognitoBtn {
+      width: 100%;
+      border: 1px solid var(--wary-gold);
+      background: #FBF3DF;
+      color: var(--wary-navy);
+    }
+    #incognitoBtn:hover {
+      background: #F5E6C2;
+    }
     .error-box {
       padding: 6px 8px;
       background: #F8E3E7;
@@ -170,6 +184,13 @@
       <span id="status" class="badge err">Checking...</span>
     </div>
     <div id="errorRow" class="row error-box" style="display:none"></div>
+    <div class="row status-line">
+      <span class="label">Private Windows</span>
+      <span id="incognitoStatus" class="badge warn">Checking...</span>
+    </div>
+    <div id="incognitoAction" class="row" style="display:none">
+      <button id="incognitoBtn" type="button">Enable in Private / Incognito</button>
+    </div>
     <div class="row">
       <div class="label">Extension ID</div>
       <code id="extId">-</code>

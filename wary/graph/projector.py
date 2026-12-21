@@ -780,12 +780,15 @@ async def publish_records(
                 if scrub.screen_record_fields(rec, active_screen).flagged:
                     raise ReconciliationRequired("scrub_residual_screen_match")
             pin = artifact.get("source_pin") or {}
+            raw_blocks = None
             if item.get("scrubbed_masked_blocks") is not None:
                 blocks = [
                     dict(m, at=_parse_iso_dt(m.get("at")))
                     for m in item["scrubbed_masked_blocks"]
                 ]
                 raw_fps = list(item.get("raw_block_fingerprints") or [])
+                if item.get("raw_blocks") is not None:
+                    raw_blocks = list(item["raw_blocks"])
             else:
                 raw_blocks = item["dialogue"](item["raw"])
                 masked = scrub.redact_messages(raw_blocks, active_screen)
@@ -794,6 +797,8 @@ async def publish_records(
                 if len(raw_fps) != len(blocks):
                     raise ReconciliationRequired("scrub_block_count_mismatch")
                 item = dict(item, raw_dialogue_sha256=_prepare.dialogue_sha256(raw_blocks))
+            if pin.get("block_fingerprints") is not None and list(pin["block_fingerprints"]) != raw_fps:
+                raise records.ProjectionRefused("accepted artifact block fingerprints differ from source")
             new_nums = pin.get("new_messages") or list(range(1, len(blocks) + 1))
             covered_ids = [blocks[n - 1]["id"] for n in new_nums]
             covered_fps = [raw_fps[n - 1] for n in new_nums]
@@ -815,6 +820,8 @@ async def publish_records(
             )
             source_hash = item.get("source_hash") or digest(item["raw"] + "\n" + item["context"])
             proj_kw = {"expected_pairs": active_expected} if active_expected is not None else {}
+            if raw_blocks is not None:
+                proj_kw["raw_blocks"] = raw_blocks
             return await records.project(service, GROUP, item, artifact, parts, blocks, episode_metadata,
                                          persist_episode_metadata, source_type, source_hash, **proj_kw)
         # Note-only legacy/strict Scrub fallback: carries zero records.
@@ -909,6 +916,7 @@ def _verified_scrubbed_self_capture_item(ref: str, artifact: dict, scrubbed_path
         source_admission=dict(selection=personal_sources.SELECTION, source_sha256=entry["sha256"],
                               native_session_id=entry.get("native_session_id")),
         scrubbed_masked_blocks=masked_blocks,
+        raw_blocks=prefix,
         raw_dialogue_sha256=doc["raw_dialogue_sha256"],
         raw_block_fingerprints=fps,
         source_hash=doc.get("source_hash"),

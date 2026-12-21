@@ -51,6 +51,7 @@ LIVE_LIBRARIAN = Path(__file__).resolve().with_name('live_librarian.py')
 DEFAULT_BACKUP = Path(owner.env('RECONCILE_BACKUP') or (ROOT / 'data/backups/latest'))
 DEFAULT_MERGE_READINESS = Path(owner.env('MERGE_READINESS') or (ROOT / 'data/runs/reconcile/merge-readiness.json'))
 LATEST_POINTER = ROOT / 'data/runs/reconciliation-latest.json'
+WORKSPACE_EXCLUDES_NAME = 'excluded_packets.txt'
 YIELD_EXIT_CODE = 75
 GPU_BUSY_EXIT_CODE = 76  # Child exit only. A deferred reconciliation wave exits 0.
 DEFERRED_PASS_STATUSES = frozenset({'yielded_to_owner', 'gpu_busy'})
@@ -803,7 +804,8 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
                            sources: dict[str, list[dict]],
                            source_label: str, backup_path: Path, *, project_topology=None,
                            excluded_packets: list[str] | None = None,
-                           unmatched_exclude_packets: list[str] | None = None):
+                           unmatched_exclude_packets: list[str] | None = None,
+                           workspace_exclude_file: str | None = None):
     """Validate and prepare one packet's executable operations in isolation so any blocker stays localized."""
     exec_decisions = [
         d for d in decisions
@@ -972,10 +974,12 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
         existing_backup=str(backup_path.resolve()),
         topology='complete-group-part-of',
     )
-    if excluded_packets or unmatched_exclude_packets:
+    if excluded_packets or unmatched_exclude_packets or workspace_exclude_file:
         source_meta['excluded_packets'] = sorted(dict.fromkeys(excluded_packets or ()))
         if unmatched_exclude_packets:
             source_meta['unmatched_exclude_packets'] = sorted(dict.fromkeys(unmatched_exclude_packets))
+        if workspace_exclude_file:
+            source_meta['workspace_exclude_file'] = workspace_exclude_file
     prepared = fold_mod.prepare_reviewed_plan(
         manifest, sources, cc_decisions, read, source_meta,
         reviewed_operations=operations,
@@ -1068,9 +1072,15 @@ def _load_excluded_packet_ids(exclude_packets=None, exclude_file=None) -> list[s
         if file_item is None:
             continue
         path = Path(file_item)
-        if not path.is_file():
+        if not path.exists():
             raise SystemExit(f'Exclude file not found: {path}')
-        for line in path.read_text(encoding='utf-8-sig').splitlines():
+        if path.is_dir() or not path.is_file():
+            raise SystemExit(f'Exclude path is not a regular file: {path}')
+        try:
+            text = path.read_text(encoding='utf-8-sig')
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SystemExit(f'Failed to read exclude file {path}: {exc}') from exc
+        for line in text.splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith('#'):
                 continue
@@ -1081,11 +1091,57 @@ def _load_excluded_packet_ids(exclude_packets=None, exclude_file=None) -> list[s
     return sorted(requested)
 
 
-def cmd_stage(args):
-    requested_excludes = _load_excluded_packet_ids(
+def _load_stage_excludes(args) -> tuple[list[str], list[str], str | None]:
+    """Load explicit CLI excludes and optional persistent workspace excludes (<workspace>/excluded_packets.txt)."""
+    cli_excludes = _load_excluded_packet_ids(
         getattr(args, 'exclude_packets', None),
         getattr(args, 'exclude_file', None),
     )
+    ws_excludes: list[str] = []
+    workspace_exclude_file: str | None = None
+    if not getattr(args, 'no_workspace_excludes', False):
+        ws_path = Path(args.workspace) / WORKSPACE_EXCLUDES_NAME
+        if ws_path.is_symlink():
+            raise SystemExit(f'Workspace exclude file must not be a symlink: {ws_path}')
+        if ws_path.exists():
+            if not ws_path.is_file():
+                raise SystemExit(f'Workspace exclude path is not a regular file: {ws_path}')
+            ws_excludes = _load_excluded_packet_ids(exclude_file=[ws_path])
+            workspace_exclude_file = _display_path(ws_path)
+    return cli_excludes, ws_excludes, workspace_exclude_file
+
+
+def _validate_workspace_excludes(
+    ws_excludes: list[str],
+    workspace_exclude_file: str | None,
+    *,
+    applied_pids: set[str],
+    run_pids: set[str],
+    pkt_meta_by_id: dict[str, dict],
+    prior_exc_pids: set[str],
+) -> None:
+    """Fail closed if persistent <workspace>/excluded_packets.txt cites already-applied or unknown packet IDs."""
+    if not ws_excludes:
+        return
+    ws_set = set(ws_excludes)
+    already_applied = sorted(ws_set & applied_pids)
+    unknown = sorted(
+        pid for pid in ws_set - applied_pids
+        if pid not in run_pids and pid not in pkt_meta_by_id and pid not in prior_exc_pids
+    )
+    problems = []
+    if already_applied:
+        problems.append('already-applied packet ID(s): ' + ', '.join(already_applied))
+    if unknown:
+        problems.append('unknown packet ID(s) not in runs/ or packets.json: ' + ', '.join(unknown))
+    if problems:
+        label = workspace_exclude_file or WORKSPACE_EXCLUDES_NAME
+        raise SystemExit(f"Workspace exclude file {label} failed validation ({'; '.join(problems)}).")
+
+
+def cmd_stage(args):
+    cli_excludes, ws_excludes, workspace_exclude_file = _load_stage_excludes(args)
+    requested_excludes = sorted(set(cli_excludes) | set(ws_excludes))
     req = _active_owner_yield()
     if req is not None:
         summary = _yield_summary('stage', req, workspace=_display_path(Path(args.workspace)))
@@ -1098,10 +1154,12 @@ def cmd_stage(args):
             summary = _yield_summary('stage', req, workspace=_display_path(Path(args.workspace)))
             print(json.dumps(summary, indent=2))
             return summary
-        # Withdraw the prior publication before inspecting a single packet. A failed
-        # or interrupted replacement can never leave its predecessor executable.
-        _withdraw_stage(staged)
-        return _stage_locked(args, requested_excludes=requested_excludes)
+        return _stage_locked(
+            args,
+            requested_excludes=requested_excludes,
+            ws_excludes=ws_excludes,
+            workspace_exclude_file=workspace_exclude_file,
+        )
 
 
 def _publish_json(path, value):
@@ -1114,12 +1172,19 @@ def _publish_json(path, value):
         temp.unlink(missing_ok=True)
 
 
-def _stage_locked(args, *, requested_excludes: list[str] | None = None):
-    if requested_excludes is None:
-        requested_excludes = _load_excluded_packet_ids(
-            getattr(args, 'exclude_packets', None),
-            getattr(args, 'exclude_file', None),
-        )
+def _stage_locked(
+    args,
+    *,
+    requested_excludes: list[str] | None = None,
+    ws_excludes: list[str] | None = None,
+    workspace_exclude_file: str | None = None,
+):
+    if requested_excludes is None and ws_excludes is None and workspace_exclude_file is None:
+        cli_excludes, ws_excludes, workspace_exclude_file = _load_stage_excludes(args)
+        requested_excludes = sorted(set(cli_excludes) | set(ws_excludes))
+    else:
+        ws_excludes = list(ws_excludes or [])
+        requested_excludes = sorted(set(requested_excludes or []) | set(ws_excludes))
     requested_exclude_set = set(requested_excludes)
     matched_excludes: set[str] = set()
     applied_pids: set[str] = set()
@@ -1147,7 +1212,8 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
     already_linked_noops: list[dict] = []
     stale_decisions = []
 
-    run_dirs = sorted(runs_root.glob('*')) if runs_root.exists() else []
+    run_dirs = [pdir for pdir in (sorted(runs_root.glob('*')) if runs_root.exists() else []) if pdir.is_dir()]
+    run_pids = {pdir.name for pdir in run_dirs}
     already_applied_packets = 0
     prior_exc_path = staged_dir / 'exceptions.json'
     prior_exceptions: dict[str, dict] = {}
@@ -1162,6 +1228,28 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
             if ex.get('exception_id'):
                 archived_stale[ex['exception_id']] = ex
 
+    for pdir in run_dirs:
+        applied_file = pdir / 'applied.json'
+        if applied_file.exists():
+            applied = json.loads(applied_file.read_text(encoding='utf-8'))
+            scope_verified = _check_scope(applied, scope) and scope_verified
+            already_applied_packets += 1
+            applied_pids.add(pdir.name)
+
+    _validate_workspace_excludes(
+        ws_excludes,
+        workspace_exclude_file,
+        applied_pids=applied_pids,
+        run_pids=run_pids,
+        pkt_meta_by_id=pkt_meta_by_id,
+        prior_exc_pids={ex['packet_id'] for ex in prior_exceptions.values() if ex.get('packet_id')},
+    )
+
+    # Withdraw the prior publication after workspace metadata, scope, and
+    # exclude preflight pass, and before opening Neo4j or inspecting packet
+    # passes so a failed replacement cannot leave a stale predecessor executable.
+    _withdraw_stage(staged_dir)
+
     with backup.driver() as driver, driver.session(database=scope['database'], default_access_mode='READ') as session:
         project_topology = None  # read once per wave, from the live group, independently of the backup
         for pdir in run_dirs:
@@ -1170,14 +1258,8 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
                 summary = _yield_summary('stage', req, workspace=_display_path(ws), inspected_packets=inspected_packets)
                 print(json.dumps(summary, indent=2))
                 return summary
-            if not pdir.is_dir():
-                continue
             pid = pdir.name
-            if (pdir / 'applied.json').exists():
-                applied = json.loads((pdir / 'applied.json').read_text(encoding='utf-8'))
-                scope_verified = _check_scope(applied, scope) and scope_verified
-                already_applied_packets += 1
-                applied_pids.add(pid)
+            if pid in applied_pids:
                 continue
             if pid in requested_exclude_set:
                 matched_excludes.add(pid)
@@ -1357,6 +1439,9 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
             pid = ex.get('packet_id')
             if pid and pid in requested_exclude_set and pid not in applied_pids:
                 matched_excludes.add(pid)
+        for pid in requested_exclude_set:
+            if pid in pkt_meta_by_id and pid not in applied_pids:
+                matched_excludes.add(pid)
         excluded_packets = sorted(matched_excludes)
         unmatched_exclude_packets = sorted(requested_exclude_set - matched_excludes)
 
@@ -1412,6 +1497,7 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
                     f'staged-batch:{ws.name}', backup_path, project_topology=project_topology,
                     excluded_packets=excluded_packets,
                     unmatched_exclude_packets=unmatched_exclude_packets,
+                    workspace_exclude_file=workspace_exclude_file,
                 )
             except (cc.CorrespondenceRefused, fold_mod.rc.Refused, ValueError) as exc:
                 unified = dict(status='exception', reason=str(exc))
@@ -1434,7 +1520,6 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
 
     # Re-evaluation replaces earlier queue entries. Keep open deferrals for other packets,
     # and retain archived rows even after their run directory is gone.
-    run_pids = {pdir.name for pdir in run_dirs if pdir.is_dir()}
     merged_exc_map = {}
     for exc_id, ex in prior_exceptions.items():
         pid = ex.get('packet_id')
@@ -1490,6 +1575,7 @@ def _stage_locked(args, *, requested_excludes: list[str] | None = None):
         ),
         plan_digest=(combined_plan or {}).get('plan_digest'),
         plan_path=_display_path(staged_dir / 'plan.json') if combined_plan else None,
+        workspace_exclude_file=workspace_exclude_file,
         excluded_packets=excluded_packets,
         unmatched_exclude_packets=unmatched_exclude_packets,
         operations=staged_operations_preview,
@@ -1576,6 +1662,8 @@ def _write_markdown_report(path: Path, packets_manifest: dict, summary: dict, ex
               f"- {c.get('transient_gpu_busy_deferred', 0)} Librarian attempts deferred due to GPU contention.",
               f"- {len(summary.get('archived_stale_exceptions', []))} stale exceptions archived.",
               f"- Plan digest `{summary.get('plan_digest') or 'none'}`."]
+    if summary.get('workspace_exclude_file'):
+        lines.append(f"- Workspace exclude file loaded: `{summary['workspace_exclude_file']}`.")
     if summary.get('excluded_packets'):
         lines.append(
             f"- Explicitly excluded {len(summary['excluded_packets'])} packet(s) by owner request: "
@@ -1684,6 +1772,8 @@ def cmd_sweep(args):
     if args.auto_apply and args.skip_backup_verification:
         raise SystemExit('Delegated reconciliation requires a verified backup; remove --skip-backup-verification.')
     ws = Path(args.workspace)
+    cli_excludes, ws_excludes, workspace_exclude_file = _load_stage_excludes(args)
+    excluded_set = set(cli_excludes) | set(ws_excludes)
     req = _active_owner_yield()
     if req is not None:
         return _yield_summary('sweep', req, workspace=_display_path(ws))
@@ -1692,6 +1782,31 @@ def cmd_sweep(args):
     if req is not None:
         return _yield_summary('sweep', req, workspace=_display_path(ws))
     manifest = json.loads((ws / 'packets.json').read_text(encoding='utf-8'))
+    if ws_excludes:
+        scope = _scope()
+        runs_root = ws / 'runs'
+        run_dirs = [p for p in sorted(runs_root.glob('*')) if p.is_dir()] if runs_root.exists() else []
+        run_pids = {p.name for p in run_dirs}
+        applied_pids: set[str] = set()
+        for pdir in run_dirs:
+            applied_file = pdir / 'applied.json'
+            if applied_file.exists():
+                _check_scope(json.loads(applied_file.read_text(encoding='utf-8')), scope)
+                applied_pids.add(pdir.name)
+        prior_exc_path = ws / 'staged' / 'exceptions.json'
+        prior_exc_pids: set[str] = set()
+        if prior_exc_path.exists():
+            prior_queue = json.loads(prior_exc_path.read_text(encoding='utf-8'))
+            prior_exc_pids = {ex['packet_id'] for ex in prior_queue.get('exceptions', []) if ex.get('packet_id')}
+        pkt_meta_by_id = {p['packet_id']: p for p in manifest.get('packets', [])}
+        _validate_workspace_excludes(
+            ws_excludes,
+            workspace_exclude_file,
+            applied_pids=applied_pids,
+            run_pids=run_pids,
+            pkt_meta_by_id=pkt_meta_by_id,
+            prior_exc_pids=prior_exc_pids,
+        )
     retryable = DEFERRED_PASS_STATUSES
     if getattr(args, 'retry_errors', False):
         retryable = retryable | {'process_error'}
@@ -1700,6 +1815,8 @@ def cmd_sweep(args):
         if len(untouched) >= args.limit:
             break
         if args.kind and row['kind'] != args.kind:
+            continue
+        if row['packet_id'] in excluded_set:
             continue
         pdir = ws / 'runs' / row['packet_id']
         if (pdir / 'applied.json').exists():
@@ -1722,7 +1839,13 @@ def cmd_sweep(args):
     req = _active_owner_yield()
     if req is not None:
         return _yield_summary('sweep', req, workspace=_display_path(ws))
-    summary = cmd_stage(argparse.Namespace(workspace=ws, backup=args.backup))
+    summary = cmd_stage(argparse.Namespace(
+        workspace=ws,
+        backup=args.backup,
+        exclude_packets=getattr(args, 'exclude_packets', []),
+        exclude_file=getattr(args, 'exclude_file', []),
+        no_workspace_excludes=getattr(args, 'no_workspace_excludes', False),
+    ))
     if isinstance(summary, dict) and summary.get('status') == 'yielded_to_owner':
         return summary
     if wave.get('status') == 'incomplete' or summary.get('status') == 'incomplete':
@@ -1790,6 +1913,11 @@ def main():
         default=[],
         help='UTF-8 text file listing packet IDs to exclude (one per line; blank lines and # comments ignored).',
     )
+    p_stage.add_argument(
+        '--no-workspace-excludes',
+        action='store_true',
+        help=f'Ignore persistent {WORKSPACE_EXCLUDES_NAME} in the workspace directory.',
+    )
     p_stage.set_defaults(func=cmd_stage)
 
     p_apply = sub.add_parser('apply', help='Human apply: --confirm and WARY_NAMED_FOLD_APPROVED must both match the digest')
@@ -1818,6 +1946,24 @@ def main():
     p_sweep.add_argument('--retry-errors', action='store_true',
                          help='Retry active packets whose latest Librarian attempt failed')
     p_sweep.add_argument('--skip-backup-verification', action='store_true')
+    p_sweep.add_argument(
+        '--exclude-packets',
+        action='append',
+        default=[],
+        help='Packet ID(s) to explicitly exclude from sweep execution and staging (comma-separated and/or repeatable).',
+    )
+    p_sweep.add_argument(
+        '--exclude-file',
+        type=Path,
+        action='append',
+        default=[],
+        help='UTF-8 text file listing packet IDs to exclude (one per line; blank lines and # comments ignored).',
+    )
+    p_sweep.add_argument(
+        '--no-workspace-excludes',
+        action='store_true',
+        help=f'Ignore persistent {WORKSPACE_EXCLUDES_NAME} in the workspace directory.',
+    )
     p_sweep.add_argument('--result', type=Path, help='Write this invocation outcome, including deferred work')
     p_sweep.set_defaults(func=cmd_sweep)
 

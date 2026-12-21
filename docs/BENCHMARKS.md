@@ -55,7 +55,7 @@ One Windows source-install walkthrough used `gpt-4.1` extraction, OpenAI embeddi
 | One unrelated control prompt | `no-match`, zero injected records, `2.64s` |
 | Re-prepare the unchanged source | Zero new extraction calls |
 
-See the [hosted walkthrough](INSTALL-HUMAN.md#use-openai-with-a-personal-graph), [comparison on your own decision](INSTALL-HUMAN.md#compare-the-first-replies-on-your-own-decision), and [shared recall budgets](OPERATOR.md#share-an-api-budget-with-the-reader).
+See the [hosted walkthrough](INSTALL-AGENT.md#use-openai-with-a-personal-graph), [comparison on your own decision](INSTALL-AGENT.md#compare-the-first-replies-on-your-own-decision), and [shared recall budgets](OPERATOR.md#share-an-api-budget-with-the-reader).
 
 ## Check the result in your own workflow
 

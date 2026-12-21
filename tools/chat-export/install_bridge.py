@@ -211,6 +211,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     print("\nOne-time browser step (Chrome, Edge, or Brave):")
     print("  1. Open brave://extensions, chrome://extensions, or edge://extensions and turn on Developer mode.")
     print(f"  2. Click 'Load unpacked' and select: {EXT_DIR}")
+    print("     (Extension Details opens automatically; toggle 'Allow in Incognito' / 'Allow in Private' / 'Allow in InPrivate' once if you use private-window accounts.)")
     print("  3. Verify with: python cli.py status")
     return 0
 
@@ -323,7 +324,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"Registered ({bname}): {val or 'NOT INSTALLED'}")
         if live:
             for b in live:
-                print(f"Live bridge:    {b.get('browser')} pid={b.get('pid')} ext={b.get('extension_id')} connected={b.get('connected')}")
+                inc = b.get('incognito_allowed')
+                inc_tag = f" incognito={'allowed' if inc else 'disabled'}" if isinstance(inc, bool) else ""
+                print(f"Live bridge:    {b.get('browser')} pid={b.get('pid')} ext={b.get('extension_id')} connected={b.get('connected')}{inc_tag}")
         else:
             print("Live bridge:    NONE (load the unpacked extension in Chrome, Edge, or Brave, or open the browser)")
     return 0 if live and all(parity.values()) else 1

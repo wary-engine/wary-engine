@@ -790,52 +790,71 @@ def verify_source_pin(item, artifact, blocks):
     return pin
 
 
-async def verify_increment_prefix(driver, group, pin, parts, blocks, *, replay=False):
+async def verify_increment_prefix(driver, group, pin, parts, blocks, *, replay=False, raw_blocks=None):
     if not pin or not pin.get('new_messages'):
         return
     if pin.get('episode_delta') is True:
         from wary.extract.increment import episode_delta
-        delta_blocks = blocks
-        if pin.get('scrubbed') and (item_raw_fps := pin.get('block_fingerprints')):
-            # Re-check scrubbed episode_delta using opaque raw block fingerprints when blocks are masked.
-            from wary.recall.node_reads import published_episode
-            rows, _, _ = await driver.execute_query(
-                'MATCH (ep:Episodic {group_id:$group}) WHERE ep.name STARTS WITH $prefix AND '
-                + published_episode('ep') + owner.schema_text(
-                    ' RETURN ep.wary_message_ids AS ids, ep.wary_screen_status AS screen_status, '
-                    'ep.wary_covered_blocks AS covered_blocks'),
-                group=group, prefix=owner.EP_PREFIX + digest(pin['ref']) + ':', routing_='r')
-            from wary.extract.increment import _sanitized_covered_map
-            sanitized = _sanitized_covered_map([dict(r) for r in rows])
-            fresh = [
-                n for n, b in enumerate(blocks, 1)
-                if not (sanitized and digest(str(b['id'])) in sanitized
-                        and n - 1 < len(item_raw_fps)
-                        and item_raw_fps[n - 1] in sanitized[digest(str(b['id']))])
-            ]
+        if pin.get('scrubbed'):
+            # Re-check scrubbed episode_delta against BOTH committed sanitized_note rows (via opaque raw
+            # block fingerprints, never fingerprinting masked blocks) and earlier verbatim screen_passed
+            # episodes (e.g. a previously clean conversation that later grew and triggered Scrub).
+            from wary.extract import prepare as _prepare
+            from wary.graph.projector import episode_parts
+            item_raw_fps = list(pin.get('block_fingerprints') or [])
+            if raw_blocks is not None:
+                if (len(raw_blocks) != len(blocks)
+                        or item_raw_fps != [_prepare.block_fingerprint(b) for b in raw_blocks]):
+                    raise ProjectionRefused('accepted artifact block fingerprints differ from source')
+            verbatim_blocks = raw_blocks if raw_blocks is not None else blocks
+            verbatim_parts = episode_parts(verbatim_blocks, 0)
+            try:
+                fresh = await episode_delta(
+                    driver,
+                    group,
+                    pin['ref'],
+                    verbatim_parts,
+                    verbatim_blocks,
+                    replay=replay,
+                    raw_block_fingerprints=item_raw_fps,
+                )
+            except ValueError as exc:
+                raise ProjectionRefused(str(exc)) from exc
         else:
-            fresh = await episode_delta(driver, group, pin['ref'], parts, delta_blocks, replay=replay)
+            try:
+                fresh = await episode_delta(driver, group, pin['ref'], parts, blocks, replay=replay)
+            except ValueError as exc:
+                raise ProjectionRefused(str(exc)) from exc
         expected = pin['new_messages']
         if not (set(fresh) <= set(expected) if replay else fresh == expected):
             raise ProjectionRefused('published native episode coverage changed after extraction')
         return
     if pin.get('scrubbed'):
         prefix_count = pin['new_messages'][0] - 1
-        item_raw_fps = pin.get('block_fingerprints') or []
-        from wary.recall.node_reads import published_episode
-        from wary.extract.increment import _sanitized_covered_map
-        rows, _, _ = await driver.execute_query(
-            'MATCH (ep:Episodic {group_id:$group}) WHERE ep.name STARTS WITH $prefix AND '
-            + published_episode('ep') + owner.schema_text(
-                ' RETURN ep.wary_message_ids AS ids, ep.wary_screen_status AS screen_status, '
-                'ep.wary_covered_blocks AS covered_blocks'),
-            group=group, prefix=owner.EP_PREFIX + digest(pin['ref']) + ':', routing_='r')
-        sanitized = _sanitized_covered_map([dict(r) for r in rows])
-        for n in range(1, prefix_count + 1):
-            id_digest = digest(str(blocks[n - 1]['id']))
-            fp = item_raw_fps[n - 1] if n - 1 < len(item_raw_fps) else None
-            if not fp or fp not in sanitized.get(id_digest, ()):
-                raise ProjectionRefused('incremental scrubbed artifact needs the verified published prefix in this group')
+        item_raw_fps = list(pin.get('block_fingerprints') or [])
+        from wary.extract import prepare as _prepare
+        from wary.extract.increment import episode_delta
+        from wary.graph.projector import episode_parts
+        if raw_blocks is not None:
+            if (len(raw_blocks) != len(blocks)
+                    or item_raw_fps != [_prepare.block_fingerprint(b) for b in raw_blocks]):
+                raise ProjectionRefused('accepted artifact block fingerprints differ from source')
+        verbatim_blocks = (raw_blocks if raw_blocks is not None else blocks)[:prefix_count]
+        verbatim_parts = episode_parts(verbatim_blocks, 0)
+        try:
+            uncovered = await episode_delta(
+                driver,
+                group,
+                pin['ref'],
+                verbatim_parts,
+                verbatim_blocks,
+                replay=replay,
+                raw_block_fingerprints=item_raw_fps[:prefix_count],
+            )
+        except ValueError as exc:
+            raise ProjectionRefused(str(exc)) from exc
+        if uncovered:
+            raise ProjectionRefused('incremental scrubbed artifact needs the verified published prefix in this group')
         return
     ids = {b['id'] for b in blocks[:pin['new_messages'][0]-1]}
     prefix = [p for p in parts if p['messages'] and p['messages'][0] in ids]
@@ -2686,7 +2705,7 @@ async def existing(driver, group, labels_uuids):
 
 async def project(service, group: str, item: dict, artifact: dict, parts: list[dict], blocks: list[dict],
                   episode_metadata, persist_episode_metadata, source_type, source_hash: str, *,
-                  expected_pairs: dict | None = None) -> dict:
+                  expected_pairs: dict | None = None, raw_blocks: list[dict] | None = None) -> dict:
     """Write one accepted artifact. Returns counts; raises ProjectionRefused on any mismatch."""
     from graphiti_core.nodes import EpisodicNode
     from wary.graph import graph_write, projection_target
@@ -2709,7 +2728,8 @@ async def project(service, group: str, item: dict, artifact: dict, parts: list[d
     client = service.client
     driver, embedder = client.driver, client.embedder
     await verify_increment_prefix(driver, group, pin, parts, blocks,
-                                  replay=bool(previous and previous['status'] in ('planned', 'committed')))
+                                  replay=bool(previous and previous['status'] in ('planned', 'committed')),
+                                  raw_blocks=raw_blocks)
     await inherit_annotations(driver, group, p)
     llm, client.llm_client = client.llm_client, NoInference()
     counts = dict(episodes=0, entities=0, edges=0, mentions=0, embeddings=0)

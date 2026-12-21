@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 from wary.intake import owner
-from wary.setup.connect import ALL_CONNECT_CLIENTS, DEFAULT_MCP_URL, connect_client
+from wary.setup.connect import ALL_CONNECT_CLIENTS, DEFAULT_MCP_URL, connect_client, inspect_config_warnings
 from wary.setup.database import _remove_env_keys, _resolve_neo4j_password, _target_env_file
 from wary.setup.platform import (
     SUPPORTED_CLIENTS,
@@ -916,6 +916,7 @@ def collect_status(
             onnx_smoke = local_profile.smoke_check_local_onnx(state_root=root)
         except Exception as exc:
             onnx_smoke = {"ok": False, "checked": [], "skipped": [], "errors": {"import": f"{type(exc).__name__}: {exc}"}}
+    config_warnings = inspect_config_warnings(state_root)
     return {
         "platform": sys.platform,
         "python": sys.version.split()[0],
@@ -940,6 +941,7 @@ def collect_status(
         "cpu_onnx_minilm_ready": minilm_ready,
         **({"seat_auth": seat_auth} if seat_auth else {}),
         **({"local_onnx_smoke": onnx_smoke} if onnx_smoke is not None else {}),
+        **({"config_warnings": config_warnings} if config_warnings else {}),
     }
 
 
@@ -985,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
     ))
 
     if args.status or not any_action:
-        report = collect_status(state_root=state_root, kit_root=kit_root, probe_local=args.probe_local)
+        report = collect_status(state_root=args.state_root, kit_root=kit_root, probe_local=args.probe_local)
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -1045,6 +1047,10 @@ def main(argv: list[str] | None = None) -> int:
                 if sm.get("errors"):
                     smoke_line += f" errors={sm['errors']}"
                 print(f"  local_onnx_smoke: {smoke_line}")
+            for warning in report.get("config_warnings") or []:
+                msg = warning.get("message") if isinstance(warning, dict) else str(warning)
+                if msg:
+                    print(f"  warning:          {msg}")
         return 0
 
     assert_not_dev_runtime(state_root)
@@ -1192,6 +1198,11 @@ def main(argv: list[str] | None = None) -> int:
                 register_hook=args.register_hook,
             )
 
+    if args.init or args.install_skills or args.connect or args.trust_mcp:
+        config_warnings = inspect_config_warnings(args.state_root)
+        if config_warnings:
+            summary["config_warnings"] = config_warnings
+
     path_reg = summary.get("path_registration") if isinstance(summary.get("path_registration"), dict) else None
     path_error = path_reg.get("error") if path_reg else None
 
@@ -1230,6 +1241,10 @@ def main(argv: list[str] | None = None) -> int:
             status_pairs = ", ".join(f"{k}={'set' if v else 'unset'}" for k, v in cfg_keys.items())
             vault_name = sec_info.get("vault") or sec_info.get("storage") or "os_credential_vault"
             print(f"  secrets:  {vault_name} ({status_pairs or 'unchanged'})")
+        for warning in summary.get("config_warnings") or []:
+            msg = warning.get("message") if isinstance(warning, dict) else str(warning)
+            if msg:
+                print(f"  warning:  {msg}")
 
     if path_error:
         detail = path_reg.get("action_required") or f"Failed to register {path_reg.get('bin_dir')} on user PATH ({path_error})."

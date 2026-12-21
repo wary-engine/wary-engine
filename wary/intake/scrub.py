@@ -2074,8 +2074,17 @@ def apply_post_check(
         if (updated.get("kind") == "PRINCIPLE"
                 and updated.get("stance") in ("stated", "adopted")
                 and (scrubbed_count > 0 or "statement" in fields_modified)):
-            updated["stance"] = "proposed"
-            fields_modified.append("stance")
+            if owner.is_owner_role(updated.get("actor_role") or ""):
+                updated["stance"] = "proposed"
+                fields_modified.append("stance")
+            elif updated.get("adoption"):
+                # Preserve the owner's adoption act and citation coverage as a scrubbed governing DECISION
+                # rather than wiping adoption or violating the non-owner PRINCIPLE contract.
+                updated["kind"] = "DECISION"
+                fields_modified.append("kind")
+            else:
+                updated["stance"] = "proposed"
+                fields_modified.append("stance")
 
         updated["scrub_impact"] = {
             "impacted": True,

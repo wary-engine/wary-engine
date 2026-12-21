@@ -30,6 +30,7 @@ def _open_loopback(req: Request, *, timeout: float):
 from wary.setup.platform import (
     RETIRED_MANAGED_SKILLS,
     SUPPORTED_CLIENTS,
+    antigravity_config_dir,
     default_state_root,
     detect_clients,
     normalize_executable_path,
@@ -858,9 +859,8 @@ def connect_antigravity(
     home: Path | None = None,
     trust_mcp: bool = True,
 ) -> dict[str, Any]:
-    """Configure Antigravity read-only MCP server in ~/.gemini/config/mcp_config.json."""
-    user_home = (home or Path.home()).expanduser()
-    cfg_path = (user_home / ".gemini/config/mcp_config.json").resolve()
+    """Configure Antigravity read-only MCP server in `~/.gemini/config/mcp_config.json` (or legacy `~/.gemini/antigravity` if unmigrated)."""
+    cfg_path = (antigravity_config_dir(home=home) / "mcp_config.json").resolve()
     doc = _load_json_dict(cfg_path)
     servers = doc.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
@@ -1144,7 +1144,97 @@ def _probe_reader_health(url: str, *, timeout: float = 0.5) -> dict[str, Any]:
         }
 
 
-def _format_connect_line(outcome: dict[str, Any]) -> list[str]:
+_OBSOLETE_CODEX_MODELS: frozenset[str] = frozenset({"gpt-5.4-mini"})
+
+
+def inspect_config_warnings(
+    state_root: Path | None = None,
+    *,
+    config_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect `<state_root>/config/wary.yaml` (or `WARY_CONFIG`/`CONFIG_PATH` when no explicit state root is passed) for upgrade hazards."""
+    if config_path is not None:
+        cfg_path = config_path.expanduser().resolve()
+    elif state_root is not None:
+        cfg_path = (state_root.expanduser().resolve() / "config/wary.yaml").resolve()
+    else:
+        env_cfg = (os.environ.get("WARY_CONFIG") or os.environ.get("CONFIG_PATH") or "").strip()
+        cfg_path = Path(env_cfg).expanduser().resolve() if env_cfg else (default_state_root() / "config/wary.yaml").resolve()
+    try:
+        if not cfg_path.is_file():
+            return []
+        import yaml
+
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+    if not isinstance(loaded, dict):
+        return []
+    llm = loaded.get("llm")
+    if not isinstance(llm, dict):
+        return []
+
+    def _is_obsolete_codex_model(raw: Any) -> bool:
+        return isinstance(raw, str) and raw.strip().lower() in _OBSOLETE_CODEX_MODELS
+
+    obsolete_locations: list[str] = []
+    role_routes = llm.get("role_routes")
+    if isinstance(role_routes, dict):
+        for role_name, entries in role_routes.items():
+            if not isinstance(entries, list):
+                continue
+            for idx, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    continue
+                prov = str(entry.get("provider") or "").strip().lower()
+                if prov == "codex-seat" and _is_obsolete_codex_model(entry.get("model")):
+                    obsolete_locations.append(f"llm.role_routes.{role_name}[{idx}].model")
+
+    providers = llm.get("providers")
+    if isinstance(providers, dict):
+        codex_cfg = providers.get("codex-seat")
+        if isinstance(codex_cfg, dict):
+            for field in ("model", "small_model"):
+                if _is_obsolete_codex_model(codex_cfg.get(field)):
+                    obsolete_locations.append(f"llm.providers.codex-seat.{field}")
+            codex_roles = codex_cfg.get("roles")
+            if isinstance(codex_roles, dict):
+                for role_name, model in codex_roles.items():
+                    if _is_obsolete_codex_model(model):
+                        obsolete_locations.append(f"llm.providers.codex-seat.roles.{role_name}")
+
+    if str(llm.get("provider") or "").strip().lower() == "codex-seat":
+        for field in ("model", "small_model"):
+            if _is_obsolete_codex_model(llm.get(field)):
+                obsolete_locations.append(f"llm.{field}")
+        roles = llm.get("roles")
+        if isinstance(roles, dict):
+            for role_name, model in roles.items():
+                if _is_obsolete_codex_model(model):
+                    obsolete_locations.append(f"llm.roles.{role_name}")
+
+    if not obsolete_locations:
+        return []
+    return [
+        {
+            "code": "obsolete_codex_model",
+            "path": str(cfg_path),
+            "obsolete_model": "gpt-5.4-mini",
+            "replacement_model": "codex-default",
+            "locations": obsolete_locations,
+            "message": (
+                f"{cfg_path} still pins obsolete Codex seat model `gpt-5.4-mini` "
+                f"({', '.join(obsolete_locations)}); replace it with `codex-default` so Codex CLI uses its active account model."
+            ),
+        }
+    ]
+
+
+def _format_connect_line(
+    outcome: dict[str, Any],
+    *,
+    seen_warnings: set[str] | None = None,
+) -> list[str]:
     lines: list[str] = []
     hook_note = ""
     if outcome.get("hook_registered"):
@@ -1182,6 +1272,12 @@ def _format_connect_line(outcome: dict[str, Any]) -> list[str]:
             "  warning: read-only MCP auto-approval is OFF; rerun `wary connect` without `--no-trust-mcp` "
             "so loopback read-only memory lookups do not prompt on every call."
         )
+    for warning in outcome.get("config_warnings") or []:
+        msg = warning.get("message") if isinstance(warning, dict) else str(warning)
+        if msg and (seen_warnings is None or msg not in seen_warnings):
+            if seen_warnings is not None:
+                seen_warnings.add(msg)
+            lines.append(f"  warning: {msg}")
     return lines
 
 
@@ -1237,6 +1333,15 @@ def connect_client(
     health = _probe_reader_health(clean_url)
     result["reader_reachable"] = bool(health.get("reachable"))
     result["reader_health"] = health
+    if state_root is not None:
+        warn_target: Path | None = state_root.expanduser().resolve()
+    elif home is not None:
+        warn_target = (home.expanduser() / "Wary").resolve()
+    else:
+        warn_target = None
+    config_warnings = inspect_config_warnings(warn_target)
+    if config_warnings:
+        result["config_warnings"] = config_warnings
     return result
 
 
@@ -1273,11 +1378,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps({"clients": targets, "connect_by_client": outcomes}, indent=2, ensure_ascii=False))
         else:
+            seen_warnings: set[str] = set()
             for outcome in outcomes.values():
                 if outcome.get("plugin_update_failed"):
                     print(f"Failed to refresh {outcome['client']} plugin for {outcome['url']}.", file=sys.stderr)
                 else:
-                    for line in _format_connect_line(outcome):
+                    for line in _format_connect_line(outcome, seen_warnings=seen_warnings):
                         print(line)
                 for path in outcome["files_modified"]:
                     print(f"  updated: {path}")
