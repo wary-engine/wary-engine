@@ -33,7 +33,7 @@ Guards, the same contract as the person cleanup (wary/graph/repair_common.py):
 - Manual apply needs --confirm and WARY_NAMED_FOLD_APPROVED to equal the plan's full digest. Only the Librarian's
   explicit delegated entry point accepts a staged reconciliation with pinned native witnesses for every effect.
   Both use the same transaction and rollback receipt. Rollback still requires both human confirmations.
-- apply needs a verified backup of the target group, at most 12 hours old, that holds every node and
+- apply needs a verified backup of the target group, at most 24 hours old, that holds every node and
   relationship the plan touches. --skip-backup-verification checks the manifest's group and records its hash,
   while bypassing the backup file checksums, freshness limit and scan for touched items.
 - apply re-reads every touched node and relationship and refuses if any differs from the plan's before-image.
@@ -308,10 +308,10 @@ def plan_groups(groups, read, source, problems, **extra):
     return plan
 
 
-def make_correspondence_plan(correspondence, sources, read, source):
+def make_correspondence_plan(correspondence, sources, read, source, *, _validated_nodes=None):
     """Adapt reviewed exact-ID correspondence; no label/name guess, new executor or writer change."""
     from wary.graph import concept_correspondence as cc
-    cc.validate_plan(correspondence, sources)
+    cc.validate_plan(correspondence, sources, _validated_nodes=_validated_nodes)
     if correspondence['group'] != GROUP or correspondence['status'] != 'ready':
         raise rc.Refused('refused: correspondence must be ready for the production group')
     if source.get('kind') not in ('backup', 'database') or not hasattr(read, 'project_topology'):
@@ -333,11 +333,29 @@ def make_correspondence_plan(correspondence, sources, read, source):
     topology = read.project_topology
     memberships = [dict(uuid=r['props']['uuid'], type=r['type'], source=r['start'], target=r['end'], properties=r['props'])
                    for r in topology]
-    manifest = cc.make_manifest(GROUP, correspondence['manifest']['nodes'], sources, memberships)
-    checked = cc.prepare_plan(manifest, sources, correspondence['decisions'],
-                              retire_self_part_of_uuids=correspondence.get('retired_self_part_of_uuids', ()))
-    if checked['status'] != 'ready' or checked['mapping'] != correspondence['mapping']:
-        raise rc.Refused(f"refused: complete-backup Project topology conflicts with correspondence: {checked['conflicts']}")
+    edge_ids = set()
+    for edge in memberships:
+        eid = cc._validate_relationship(edge)
+        if eid in edge_ids:
+            raise cc.CorrespondenceRefused('Relationships require unique UUID/type/endpoints')
+        edge_ids.add(eid)
+    sorted_memberships = sorted(memberships, key=lambda e: e['uuid'])
+    corr_manifest = correspondence['manifest']
+    sources_match = (
+        isinstance(sources, dict)
+        and sources.keys() == corr_manifest['sources'].keys()
+        and all(len(corr_manifest['sources'][ref]['source_native_ids']) == len(sources[ref]) for ref in sources)
+    )
+    if not (sources_match and sorted_memberships == corr_manifest['relationships']):
+        refreshed = cc.make_manifest(GROUP, corr_manifest['nodes'], sources, sorted_memberships)
+        refreshed_nodes = {node['uuid']: node for node in refreshed['nodes']}
+        checked = cc._prepare_plan_core(
+            refreshed, sources, correspondence['decisions'],
+            retire_self_part_of_uuids=correspondence.get('retired_self_part_of_uuids', ()),
+            _validated_nodes=refreshed_nodes,
+        )
+        if checked['status'] != 'ready' or checked['mapping'] != correspondence['mapping']:
+            raise rc.Refused(f"refused: complete-backup Project topology conflicts with correspondence: {checked['conflicts']}")
     groups = reviewed_groups(correspondence, by_uuid)
     updates = concept_property_updates(dict(groups=groups, correspondence=correspondence),
                                        [by_uuid[g['survivor']] for g in groups],
@@ -381,14 +399,18 @@ def prepare_reviewed_plan(manifest, sources, decisions, read, source, *, previou
     from wary.graph import concept_correspondence as cc
     correspondence = None
     try:
+        validated_nodes = cc.validate_manifest(manifest, sources)
         correspondence = cc.prepare_plan(manifest, sources, decisions, previous=previous,
-                                         retire_self_part_of_uuids=retire_self_part_of_uuids)
+                                         retire_self_part_of_uuids=retire_self_part_of_uuids,
+                                         _validated_nodes=validated_nodes)
         if correspondence['status'] != 'ready':
             return dict(status='blocked', correspondence=correspondence, effect_plan=None,
                         blockers=correspondence['conflicts'])
-        effect = make_correspondence_plan(correspondence, sources, read, source)
+        effect = make_correspondence_plan(correspondence, sources, read, source,
+                                          _validated_nodes=validated_nodes)
         if reviewed_operations:
-            operations = [cc.validate_operation(op, manifest, sources, structural_sources=structural_sources)
+            operations = [cc.validate_operation(op, manifest, sources, structural_sources=structural_sources,
+                                                _validated_nodes=validated_nodes)
                           for op in reviewed_operations]
             effect = add_reviewed_operations(effect, operations, read)
         if effect['problems']:
@@ -656,20 +678,26 @@ def add_reviewed_operations(plan, operations, read):
     dispositions.extend(edge_dispositions)
     # A new containment edge may close a path through existing edges or another
     # addition. Check it against the entire pinned topology, after fold mapping.
+    from wary.graph import concept_correspondence as cc
     remap = {u:g['survivor'] for g in plan['groups'] for u in g['retire']}
     adjacency = collections.defaultdict(set)
     for row in [*read.project_topology, *new]:
         adjacency[remap.get(row['start'], row['start'])].add(remap.get(row['end'], row['end']))
+    reachable_cache = {}
     for row in new:
-        pending, seen = [row['end']], set()
-        while pending:
-            uid = pending.pop()
-            if uid == row['start']:
-                raise rc.Refused('refused: reviewed structural PART_OF creates a cycle')
-            if uid not in seen:
-                seen.add(uid)
-                pending.extend(adjacency[uid] - seen)
-    out = copy.deepcopy(plan)
+        end = row['end']
+        seen = reachable_cache.get(end)
+        if seen is None:
+            pending, seen = [end], set()
+            while pending:
+                uid = pending.pop()
+                if uid not in seen:
+                    seen.add(uid)
+                    pending.extend(adjacency[uid] - seen)
+            reachable_cache[end] = seen
+        if row['start'] in seen:
+            raise rc.Refused('refused: reviewed structural PART_OF creates a cycle')
+    out = cc._clone_value(plan)
     out['before']['survivors'] = {n['uuid']:dig(n) for n in nodes}
     out['before']['survivor_relationships'] = fingerprints(nodes, rels)['relationships']
     out.update(reviewed_operations=operations, operation_property_updates=updates,
@@ -1256,6 +1284,7 @@ def apply_delegated_reconcile(a, *, sources):
         raise rc.Refused('refused: delegation requires a reviewed reconciliation with a preserved topology witness')
     cc.validate_plan(correspondence, sources)
     manifest = correspondence['manifest']
+    validated_nodes = {n['uuid']: n for n in manifest['nodes']}
     by_uuid = {n['uuid']: dict(labels=n['labels'], props=n['properties']) for n in manifest['nodes']}
     if plan['groups'] != reviewed_groups(correspondence, by_uuid):
         raise rc.Refused('refused: delegated fold groups differ from witnessed merge decisions')
@@ -1269,7 +1298,7 @@ def apply_delegated_reconcile(a, *, sources):
         if not (op['operation'] == 'retitle_node' or
                 (op['operation'] == 'add_relationship' and op.get('predicate') == 'PART_OF')):
             raise rc.Refused('refused: delegated operations are limited to retitle and PART_OF')
-        cc.validate_operation(op, manifest, sources)
+        cc.validate_operation(op, manifest, sources, _validated_nodes=validated_nodes)
         effects[op['operation_id']] = op['evidence']
     if plan.get('edge_property_updates') or (not operations and
             (plan.get('operation_property_updates') or plan.get('new_structural_relationships'))):
@@ -1301,6 +1330,26 @@ def _write_durable_json(path, payload):
         pending.unlink(missing_ok=True)
 
 
+def _backup_must_contain(plan: dict) -> list[str]:
+    """Return every UUID mutated by fold apply/rollback that the verified backup must hold.
+
+    Untouched `before['survivor_relationships']` stay enforced by live Neo4j
+    before/after boundary checks (`require_images` / `fingerprints`) but are
+    excluded from backup containment so live ingests onto active hubs after a
+    fresh backup do not invalidate an otherwise sound 24-hour backup window.
+    """
+    before = plan['before']
+    retire = sorted({u for g in plan['groups'] for u in g['retire']} | set(before['nodes']))
+    survivors = list(before['survivors'])
+    moved_rels = [k for k in before['relationships'] if '|' not in k]
+    patched_edges = [
+        op['edge_uuid']
+        for op in plan.get('reviewed_operations', [])
+        if op.get('operation') == 'edge_property_patch' and op.get('edge_uuid')
+    ]
+    return list(dict.fromkeys([*retire, *survivors, *moved_rels, *patched_edges]))
+
+
 def _apply(a, plan_path, plan, *, authorization):
     if plan.get('source', {}).get('scratch', False) is not False:
         raise rc.Refused('Refusing a legacy scratch plan against the configured database.')
@@ -1309,11 +1358,7 @@ def _apply(a, plan_path, plan, *, authorization):
         bk = _skip_backup_meta(a.backup)
         print(json.dumps(dict(disclosure='--skip-backup-verification used', bypassed=bk['bypassed_protection'])))
     else:
-        bk = rc.check_backup(a.backup, retire + list(plan['before']['survivors']) +
-                             [k for k in set(plan['before']['relationships']) |
-                               set(plan['before'].get('survivor_relationships', {})) if '|' not in k] +
-                              [op['edge_uuid'] for op in plan.get('reviewed_operations', [])
-                               if op['operation'] == 'edge_property_patch'],
+        bk = rc.check_backup(a.backup, _backup_must_contain(plan),
                              max_age_hours=rc.BACKUP_MAX_AGE_HOURS,
                              recovery_target=owner.neo4j_settings() if authorization == 'delegated_reconcile' else None)
     gpu_guard = (
@@ -1418,11 +1463,7 @@ def cmd_rollback(a):
         bk = _skip_backup_meta(receipt['backup']['dir'])
         print(json.dumps(dict(disclosure='--skip-backup-verification used', bypassed=bk['bypassed_protection'])))
     else:
-        bk = rc.check_backup(receipt['backup']['dir'], list(plan['before']['nodes']) + list(plan['before']['survivors']) +
-                             [k for k in set(plan['before']['relationships']) |
-                               set(plan['before'].get('survivor_relationships', {})) if '|' not in k] +
-                              [op['edge_uuid'] for op in plan.get('reviewed_operations', [])
-                               if op['operation'] == 'edge_property_patch'], max_age_hours=None)
+        bk = rc.check_backup(receipt['backup']['dir'], _backup_must_contain(plan), max_age_hours=None)
     # Older receipts use earlier prose for the skipped checks. Compare the
     # pinned manifest identity and verification mode independently of wording.
     if ({k: v for k, v in bk.items() if k != 'bypassed_protection'}

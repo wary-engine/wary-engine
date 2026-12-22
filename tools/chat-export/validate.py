@@ -24,7 +24,8 @@ def io_path(path):
     return Path(value)
 
 
-sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "").replace("-", "") != "utf8":
+    sys.stdout.reconfigure(encoding="utf-8", errors=getattr(sys.stdout, "errors", None))
 if any(a in ("-h", "--help") for a in sys.argv[1:]):
     print(__doc__.strip())
     sys.exit(0)

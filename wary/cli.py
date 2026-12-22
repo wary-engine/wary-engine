@@ -83,7 +83,24 @@ def _package_version() -> str:
         return '1.0.0'
 
 
-def _format_help() -> str:
+def _format_ops_help() -> str:
+    ops = (*OPS_COMMANDS, *_optional_commands())
+    lines = [
+        'usage: wary ops [<command> [args...]]',
+        '',
+        'Operations & review commands (also callable directly as `wary <command>`):',
+    ]
+    for name, _mod, _fn, desc in ops:
+        lines.append(f'  {name:<16} {desc}')
+    lines.extend([
+        '',
+        'Run `wary <command> --help` for command-specific options.',
+    ])
+    return '\n'.join(lines)
+
+
+def _format_help(*, show_all: bool = False) -> str:
+    ops = (*OPS_COMMANDS, *_optional_commands())
     lines = [
         'usage: wary [-h] [-V] <command> [args...]',
         '',
@@ -95,8 +112,13 @@ def _format_help() -> str:
         lines.append(f'  {name:<16} {desc}')
     lines.append('')
     lines.append('Operations & review commands:')
-    for name, _mod, _fn, desc in (*OPS_COMMANDS, *_optional_commands()):
-        lines.append(f'  {name:<16} {desc}')
+    if show_all:
+        for name, _mod, _fn, desc in ops:
+            lines.append(f'  {name:<16} {desc}')
+    else:
+        ops_names = ', '.join(name for name, _mod, _fn, _desc in ops)
+        lines.append(f'  {ops_names}')
+        lines.append('  Run `wary ops --help` (or `wary --help --all`) for descriptions; all commands also work directly.')
     lines.extend([
         '',
         'Hook adapters:',
@@ -108,6 +130,21 @@ def _format_help() -> str:
         'Run `wary <command> --help` for command-specific options.',
     ])
     return '\n'.join(lines)
+
+
+def _dispatch_ops(rest: list[str]) -> int:
+    if not rest or rest[0] in ('-h', '--help', 'help', 'list', '--all'):
+        print(_format_ops_help())
+        return 0
+    sub, sub_rest = rest[0], rest[1:]
+    ops_table = {name: (mod, fn, desc) for name, mod, fn, desc in (*OPS_COMMANDS, *_optional_commands())}
+    if sub not in ops_table:
+        print(f'wary ops: unknown command {sub!r}\n\n{_format_ops_help()}', file=sys.stderr)
+        return 2
+    mod_name, fn_name, _desc = ops_table[sub]
+    mod = import_module(mod_name)
+    fn = getattr(mod, fn_name)
+    return _invoke([f'wary {sub}', *sub_rest], fn)
 
 
 def _invoke(argv_for_cmd: list[str], fn, *args, **kwargs) -> int:
@@ -314,9 +351,13 @@ def main(argv: list[str] | None = None) -> int:
         from pathlib import Path as _Path
         os.environ['WARY_STATE_ROOT'] = str(_Path(raw_state).expanduser().resolve())
     if not args or args[0] in ('-h', '--help', 'help'):
-        if args and args[0] == 'help' and len(args) > 1:
+        if args and args[0] == 'help' and len(args) > 1 and not (len(args) == 2 and args[1] == '--all'):
+            if args[1] == '--all':
+                rest = [a for a in args[2:] if a != '--all']
+                return main([*rest, '--help'])
             return main([args[1], *args[2:], '--help'])
-        print(_format_help())
+        show_all = '--all' in args[1:]
+        print(_format_help(show_all=show_all))
         return 0
     if args[0] in ('-V', '--version'):
         print(f'wary {_package_version()}')
@@ -325,6 +366,8 @@ def main(argv: list[str] | None = None) -> int:
     cmd, rest = args[0], args[1:]
     if cmd == 'hook':
         return _dispatch_hook(rest)
+    if cmd == 'ops':
+        return _dispatch_ops(rest)
 
     commands = _all_commands()
     if cmd not in commands:

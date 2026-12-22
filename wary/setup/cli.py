@@ -187,7 +187,7 @@ def _apply_recommended_routes_to_yaml(raw: str, routes: dict[str, Any]) -> str:
     """
     import yaml
 
-    text = raw.replace("group_id: ${GRAPHITI_GROUP_ID}", "group_id: wary-dev-local")
+    text = raw.replace("group_id: ${GRAPHITI_GROUP_ID}", "group_id: wary-memory")
     if str(routes.get("embedder_backend") or "").strip().lower() == "onnx":
         if "backend: onnx" not in text and "# backend: http" in text:
             text = text.replace("# backend: http", "backend: onnx", 1)

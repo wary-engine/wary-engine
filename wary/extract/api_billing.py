@@ -34,7 +34,7 @@ OPENAI_URL = 'https://api.openai.com/v1'
 
 
 def is_openai_reasoning_model(model: str | None) -> bool:
-    return bool(model and re.match(r'^(?:o[134](?:$|-)|gpt-5(?:$|[.-]))', model.strip(), re.IGNORECASE))
+    return bool(model and re.match(r'^(?:o[134](?:$|-)|gpt-[56](?:$|[.-]))', model.strip(), re.IGNORECASE))
 
 
 def local_chat_url(model: str | None = None) -> str:
@@ -205,8 +205,13 @@ def antigravity_enabled(model=None, *, provider=None, profile=None) -> bool:
 
 DEFAULT_MODEL = owner.DEFAULT_API_MODEL
 MODEL = owner.env('DEFAULT_API_MODEL', DEFAULT_MODEL)
-RATES = dict(input=2.00, cached=0.50, write=2.00, output=8.00)
+RATES = dict(input=1.00, cached=0.05, write=1.00, output=5.00)
 MODEL_RATES = {
+    'gpt-6-luna': dict(input=0.10, cached=0.01, write=0.10, output=0.50),
+    'gpt-6.1-terra': dict(input=1.00, cached=0.05, write=1.00, output=5.00),
+    'gpt-6.1-sol': dict(input=2.00, cached=0.10, write=2.00, output=10.00),
+    'gpt-6.2-sol': dict(input=2.00, cached=0.10, write=2.00, output=10.00),
+    'gpt-6.3-astra': dict(input=8.00, cached=0.40, write=8.00, output=40.00),
     'gpt-4.1': dict(input=2.00, cached=0.50, write=2.00, output=8.00),
     'gpt-4.1-mini': dict(input=0.40, cached=0.10, write=0.40, output=1.60),
     'gpt-4.1-nano': dict(input=0.10, cached=0.025, write=0.10, output=0.40),

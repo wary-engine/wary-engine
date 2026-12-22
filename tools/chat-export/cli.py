@@ -988,8 +988,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "").replace("-", "") != "utf8":
+        sys.stdout.reconfigure(encoding="utf-8", errors=getattr(sys.stdout, "errors", None))
     parser = argparse.ArgumentParser(description="Autonomous provider-agnostic ChatGPT, Claude, Gemini, and Muse chat exporter.")
     parser.add_argument("--incognito", action="store_true", help="Use only an already-open private window; never fall back to the normal account")
     parser.add_argument("--state-dir", help="Override bridge state directory")

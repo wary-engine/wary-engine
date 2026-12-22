@@ -606,6 +606,7 @@ def _resolve_lens_packet(
         safe_note = _scrub.redact_context_text(note, screen_list)
     prefix = (safe_note.rstrip() + '\n\n') if safe_note.strip() else ''
 
+    owner_only = False
     if lens in ('governing', 'principles'):
         spec = pe.LAYERS[lens]
         instruction = spec['instruction'] + span_suffix
@@ -617,6 +618,7 @@ def _resolve_lens_packet(
         instruction = layer_standing.instruction(kinds) + span_suffix
         schema = evidence_spans.record_schema(layer_standing.schema(kinds))
         source_text = prefix + layer_standing.render(messages)
+        owner_only = True
     elif lens == 'open':
         open_layer = layer_open.VARIANTS.get(layer_open.STAGE_VARIANT, ['question'])[0]
         kinds = list(layer_open.kinds_of(open_layer))
@@ -632,7 +634,7 @@ def _resolve_lens_packet(
         f'(no prose before or after JSON). Write it to your assigned output path.\n\n'
         f'{source_text}'
     )
-    return {
+    packet = {
         'lens': lens,
         'kinds': kinds,
         'instruction': instruction,
@@ -643,6 +645,9 @@ def _resolve_lens_packet(
         'instruction_sha256': _sha256_text(instruction),
         'schema_sha256': _sha256_text(json.dumps(schema, sort_keys=True)),
     }
+    if owner_only:
+        packet['owner_only'] = True
+    return packet
 
 
 def _ensure_admitted(args) -> tuple[str | None, dict | None]:
@@ -1072,7 +1077,21 @@ def _cmd_prepare(args, claims) -> int:
             entry_meta['wording_reviewed'] = pkt['wording_reviewed']
         if pkt.get('dialogue_chars'):
             entry_meta['dialogue_chars'] = pkt['dialogue_chars']
-        if empty_owner_floor and (pkt.get('owner_only') or (lens == 'open' and pkt['kinds'] == ['QUESTION'])):
+        # Core owner-gated lenses cannot emit a valid record when new_only=True selects zero non-empty user turns:
+        # - standing: owner_only=True floor rendering + layer_standing.expand rejects non-user evidence (layer_standing.py:116,207)
+        # - governing (DECISION, CORRECTION): owner records require user evidence (records.py:423-424), non-owner DECISION
+        #   requires user adoption evidence (records.py:442-443,457-458,559-567), and CORRECTION is owner-only (principles_extract.py:90)
+        # - principles (PRINCIPLE): owner records require user evidence (records.py:423-424) + user-only verbatim for stated
+        #   (records.py:307,313), and non-owner PRINCIPLE is valid only when owner-adopted with user adoption evidence (records.py:435-458)
+        # - open (QUESTION): owner_only=True floor rendering (layer_open.py:260)
+        # deliverable remains un-gated (owner_only=False) because assistant-only turns can produce DELIVERABLE records.
+        owner_gated_core = (
+            lens == 'standing'
+            or (lens == 'governing' and set(pkt['kinds']) <= {'DECISION', 'CORRECTION'})
+            or (lens == 'principles' and pkt['kinds'] == ['PRINCIPLE'])
+            or (lens == 'open' and pkt['kinds'] == ['QUESTION'])
+        )
+        if empty_owner_floor and (pkt.get('owner_only') or owner_gated_core):
             entry_meta['empty_owner_floor'] = True
         if pkt.get('known_projects'):
             entry_meta['known_projects'] = pkt['known_projects']
@@ -1960,8 +1979,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == 'prepare':

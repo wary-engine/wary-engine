@@ -19,6 +19,11 @@ from wary.intake import holds, owner
 from wary.intake.process_lock import locked
 
 
+CURRENCY_MODES = ('off', 'select', 'judge')
+CURRENCY_FOLLOW_ON_GROUP_K = 15
+CURRENCY_FOLLOW_ON_MAX_PAIRS = 40
+
+
 def state_dir() -> Path:
     return owner.ROOT / 'data/state'
 
@@ -120,6 +125,9 @@ def _validate(config: dict) -> None:
     if since_val is not None:
         from wary.intake import recurring_sources
         recurring_sources._parse_since_cutoff(since_val)
+    currency_mode = config.get('currency')
+    if currency_mode is not None and currency_mode not in CURRENCY_MODES:
+        raise ValueError('currency must be one of: ' + ', '.join(CURRENCY_MODES))
 
 
 def _resolve_configure_window(args) -> tuple[str | None, int | None]:
@@ -167,6 +175,9 @@ def configure(args) -> dict:
     profile = args.profile or owner.default_profile(provider=args.provider)
     since_date, lookback_days = _resolve_configure_window(args)
     max_sources = getattr(args, 'max_sources', None)
+    currency_mode = getattr(args, 'currency', None)
+    if currency_mode is None:
+        currency_mode = 'judge'
     screen_policy = _require_schedule_screening(allow_zero_policy=True) if args.approve else _preview_screen_policy()
     def _state_path(path: Path) -> Path:
         expanded = path.expanduser()
@@ -181,6 +192,7 @@ def configure(args) -> dict:
                     neo4j_database=args.neo4j_database or neo4j['database'],
                     registry=str(registry_path),
                     dollars=args.dollars, calls=args.calls,
+                    currency=currency_mode,
                     screen_policy=screen_policy,
                     **({'since': since_date} if since_date is not None else {}),
                     **({'lookback_days': lookback_days} if lookback_days is not None else {}),
@@ -206,6 +218,9 @@ def configure(args) -> dict:
         _validate(validation)
     else:
         _validate(document)
+    if args.approve:
+        from wary.graph import records
+        records.dev_group(document['group'])
     with locked(state_dir() / 'recurring.lock') if args.approve else nullcontext():
         if args.approve:
             pending_path = state_dir() / 'recurring-pending.json'
@@ -380,8 +395,198 @@ def _daily_limits(config: dict, directory: Path, *, now: datetime | None = None)
     return limits
 
 
+def _currency_follow_on_mode(config: dict) -> str:
+    raw = config.get('currency')
+    return raw if raw in ('select', 'judge') else 'off'
+
+
+def _currency_follow_on_model(config: dict) -> str | None:
+    explicit_env = owner.env('CURRENCY_MODEL')
+    if explicit_env:
+        return explicit_env
+    provider = (config.get('route') or {}).get('provider') or config.get('provider')
+    if provider:
+        selected = owner._local_provider_name() if (provider == 'local' and owner.provider_is_local(provider)) else provider
+        settings = owner.provider_config(selected)
+        configured = (
+            owner._unexpanded((settings.get('roles') or {}).get('currency'))
+            or owner._unexpanded(settings.get('currency_model'))
+        )
+        if configured:
+            return configured
+    route_model = (config.get('route') or {}).get('model')
+    return str(route_model).strip() if route_model else None
+
+
+def _run_currency_follow_on(
+    config: dict,
+    directory: Path,
+    env: dict,
+    limits: dict,
+    mode: str,
+    state: dict,
+    path: Path,
+) -> bool:
+    """Run bounded read-only currency review staging (select -> [judge] -> review). Never calls apply."""
+    gate = holds.check_gate('nightly', state_dir=state_dir())
+    if not gate['allowed']:
+        state.update(status='pending', reason='nightly_gate', gate=gate)
+        _write(path, state)
+        return False
+    currency_dir = directory / 'currency'
+    log_path = directory / 'currency.log'
+    prior = state['stages'].get('currency', {})
+    attempts = list(prior.get('attempts', []))
+    entry = dict(status='running', mode=mode, attempts=attempts, path=str(currency_dir))
+    state['stages']['currency'] = entry
+    state.update(status='pending', active_stage='currency')
+    _write(path, state)
+
+    cur_env = dict(env)
+    provider = (config.get('route') or {}).get('provider') or config.get('provider')
+    if provider:
+        cur_env['WARY_PROVIDER'] = str(provider)
+        cur_env['WARY_LLM_PROVIDER'] = str(provider)
+    judge_model = _currency_follow_on_model(config)
+    if judge_model:
+        cur_env['WARY_CURRENCY_MODEL'] = judge_model
+
+    pairs_path = currency_dir / 'pairs.json'
+    select_rc = 0
+    reused_pairs = False
+    if pairs_path.is_file():
+        try:
+            existing_pairs = _read(pairs_path)
+            reused_pairs = existing_pairs.get('group') == config['group']
+        except (OSError, ValueError):
+            reused_pairs = False
+    if not reused_pairs:
+        select_cmd = [
+            sys.executable, '-B', '-m', 'wary.graph.currency', 'select',
+            '--group', config['group'], '--run', str(currency_dir),
+            '--group-k', str(CURRENCY_FOLLOW_ON_GROUP_K),
+            '--max-pairs', str(CURRENCY_FOLLOW_ON_MAX_PAIRS),
+        ]
+        with log_path.open('ab') as log:
+            select_proc = subprocess.run(select_cmd, cwd=owner.ROOT, env=cur_env, stdout=log, stderr=subprocess.STDOUT)
+        select_rc = select_proc.returncode
+    select_ok = select_rc == 0 and pairs_path.is_file()
+    pair_count = 0
+    if select_ok:
+        try:
+            pairs_doc = _read(pairs_path)
+            pair_count = len(pairs_doc.get('pairs') or [])
+            select_ok = pairs_doc.get('group') == config['group']
+        except (OSError, ValueError):
+            select_ok = False
+    if not select_ok:
+        outcome = dict(
+            step='select', exit_code=select_rc, at=datetime.now(timezone.utc).isoformat(),
+            log=str(log_path), status='incomplete',
+        )
+        attempts.append(outcome)
+        entry.update(status='incomplete', attempts=attempts)
+        state['status'] = 'pending'
+        _write(path, state)
+        return False
+
+    judge_rc: int | None = None
+    judge_stopped: str | None = None
+    judge_ok = True
+    if mode == 'judge' and pair_count > 0:
+        gate = holds.check_gate('nightly', state_dir=state_dir())
+        if not gate['allowed']:
+            state.update(status='pending', reason='nightly_gate', gate=gate)
+            _write(path, state)
+            return False
+        spent, used_calls = _usage(directory / 'ingest/budget.jsonl')
+        rem_dollars = max(0.0, round(float(limits['dollars']) - spent, 6))
+        rem_calls = max(0, int(limits['calls']) - used_calls)
+        if rem_calls <= 0:
+            outcome = dict(
+                step='judge', exit_code=None, at=datetime.now(timezone.utc).isoformat(),
+                pairs=pair_count, reason='daily_allowance_exhausted', log=str(log_path), status='incomplete',
+            )
+            attempts.append(outcome)
+            entry.update(status='incomplete', attempts=attempts)
+            state.update(status='pending', reason='daily_allowance_exhausted')
+            _write(path, state)
+            return False
+        # currency.judge() enforces --dollars/--calls against its own cumulative currency/budget.jsonl,
+        # so add prior cumulative currency usage when resuming across days while concurrent_budget on
+        # ingest/budget.jsonl still enforces the shared daily allowance.
+        cur_spent, cur_calls = _usage(currency_dir / 'budget.jsonl')
+        call_cap = min(rem_calls, CURRENCY_FOLLOW_ON_MAX_PAIRS)
+        judge_cmd = [
+            sys.executable, '-B', '-m', 'wary.graph.currency', 'judge',
+            '--run', str(currency_dir),
+            '--dollars', str(round(cur_spent + rem_dollars, 8)),
+            '--calls', str(cur_calls + call_cap),
+        ]
+        if judge_model:
+            judge_cmd += ['--model', judge_model]
+        with log_path.open('ab') as log:
+            judge_proc = subprocess.run(judge_cmd, cwd=owner.ROOT, env=cur_env, stdout=log, stderr=subprocess.STDOUT)
+        judge_rc = judge_proc.returncode
+        judged_path = currency_dir / 'judged.json'
+        if judged_path.is_file():
+            try:
+                judge_stopped = _read(judged_path).get('stopped')
+            except (OSError, ValueError):
+                judge_stopped = 'unreadable_judged_json'
+        judge_ok = judge_rc == 0 and judged_path.is_file()
+        if not judge_ok or judge_stopped:
+            outcome = dict(
+                step='judge',
+                mode=mode,
+                pairs=pair_count,
+                select_exit_code=select_rc,
+                judge_exit_code=judge_rc,
+                judge_stopped=judge_stopped,
+                applied_to_production=False,
+                at=datetime.now(timezone.utc).isoformat(),
+                log=str(log_path),
+                status='incomplete',
+            )
+            attempts.append(outcome)
+            entry.update(status='incomplete', attempts=attempts)
+            state['status'] = 'pending'
+            _write(path, state)
+            return False
+
+    review_cmd = [
+        sys.executable, '-B', '-m', 'wary.graph.currency', 'review',
+        '--group', config['group'], '--run', str(currency_dir),
+    ]
+    with log_path.open('ab') as log:
+        review_proc = subprocess.run(review_cmd, cwd=owner.ROOT, env=cur_env, stdout=log, stderr=subprocess.STDOUT)
+    review_json = currency_dir / 'review.json'
+    review_md = currency_dir / 'review.md'
+    review_ok = review_proc.returncode in (0, 2) and review_json.is_file()
+    complete = select_ok and judge_ok and not judge_stopped and review_ok
+    outcome = dict(
+        mode=mode,
+        pairs=pair_count,
+        select_exit_code=select_rc,
+        judge_exit_code=judge_rc,
+        judge_stopped=judge_stopped,
+        review_exit_code=review_proc.returncode,
+        review_json=str(review_json) if review_json.is_file() else None,
+        review_md=str(review_md) if review_md.is_file() else None,
+        applied_to_production=False,
+        at=datetime.now(timezone.utc).isoformat(),
+        log=str(log_path),
+        status='complete' if complete else 'incomplete',
+    )
+    attempts.append(outcome)
+    entry.update(status=outcome['status'], attempts=attempts)
+    state['status'] = 'pending'
+    _write(path, state)
+    return complete
+
+
 def _follow_on(config: dict, directory: Path) -> dict:
-    """Resume the required backup/guarded reconciliation without repeating ingestion."""
+    """Resume the required backup/guarded reconciliation (and optional read-only currency review) without repeating ingestion."""
     path = directory / 'follow-on.json'
     state = _read(path) if path.exists() else dict(status='pending', stages={})
     if config.get('follow_on_authorization') != 'fresh-backup-and-eight-guarded-reconciliation-packets':
@@ -391,9 +596,11 @@ def _follow_on(config: dict, directory: Path) -> dict:
         return state
     state.pop('reason', None)
     state.pop('next', None)
+    currency_mode = _currency_follow_on_mode(config)
+    required_stages = ('backup', 'reconciliation', 'currency') if currency_mode != 'off' else ('backup', 'reconciliation')
     if state['status'] == 'complete' and all(
             state['stages'].get(stage, {}).get('status') == 'complete'
-            for stage in ('backup', 'reconciliation')):
+            for stage in required_stages):
         return state
     try:
         env = holds.nightly_env(state_dir())
@@ -408,7 +615,7 @@ def _follow_on(config: dict, directory: Path) -> dict:
         return state
     state.pop('gate', None)
     prior_backup = state['stages'].get('backup', {})
-    if prior_backup.get('status') == 'complete':
+    if prior_backup.get('status') == 'complete' and state['stages'].get('reconciliation', {}).get('status') != 'complete':
         from wary.graph.repair_common import BACKUP_MAX_AGE_HOURS
         backup_path = prior_backup.get('path')
         manifest_path = Path(backup_path) / 'manifest.json' if backup_path else None
@@ -526,6 +733,9 @@ def _follow_on(config: dict, directory: Path) -> dict:
         state['status'] = 'pending'
         _write(path, state)
         if not complete:
+            return state
+    if currency_mode != 'off' and state['stages'].get('currency', {}).get('status') != 'complete':
+        if not _run_currency_follow_on(config, directory, env, limits, currency_mode, state, path):
             return state
     state.pop('active_stage', None)
     state['status'] = 'complete'
@@ -844,6 +1054,8 @@ def main(argv=None) -> int:
                                   help='Explicitly opt into scanning all historical conversations instead of the default lookback window')
     configure_parser.add_argument('--max-sources', type=int, default=20,
                                   help='Maximum newest sources admitted/exported per scheduled run (default: 20; 0 = unlimited)')
+    configure_parser.add_argument('--currency', choices=CURRENCY_MODES, default='judge',
+                                  help='Bounded read-only currency follow-on mode (default: judge; never runs apply automatically)')
     configure_parser.add_argument('--approve', action='store_true', help='Authorize all current and future owner conversations within these folders')
     actions.add_parser('run', help='Export, discover and ingest, resuming an unfinished inventory').add_argument('--dry-run', action='store_true')
     actions.add_parser('status', help='Show approval, pending work and last run result')

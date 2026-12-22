@@ -860,14 +860,20 @@ def connect_antigravity(
     trust_mcp: bool = True,
 ) -> dict[str, Any]:
     """Configure Antigravity read-only MCP server in `~/.gemini/config/mcp_config.json` (or legacy `~/.gemini/antigravity` if unmigrated)."""
-    cfg_path = (antigravity_config_dir(home=home) / "mcp_config.json").resolve()
+    user_home = (home or Path.home()).expanduser()
+    cfg_dir = antigravity_config_dir(home=home)
+    is_legacy_dir = cfg_dir != (user_home / ".gemini/config").resolve()
+    cfg_path = (cfg_dir / "mcp_config.json").resolve()
     doc = _load_json_dict(cfg_path)
     servers = doc.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError(f"Expected mcpServers object in {cfg_path}.")
     entry = dict(servers.get("wary") or {}) if isinstance(servers.get("wary"), dict) else {}
-    entry.pop("url", None)
-    entry["serverUrl"] = url
+    entry["url"] = url
+    if is_legacy_dir:
+        entry["serverUrl"] = url
+    else:
+        entry.pop("serverUrl", None)
     if trust_mcp:
         entry["disabled"] = False
     servers["wary"] = entry

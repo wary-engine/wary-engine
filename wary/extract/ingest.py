@@ -496,11 +496,11 @@ def communicate(cmd: list, cwd: Path, env: dict, timeout: float, label: str) -> 
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run(cmd: list, env: dict, cwd: Path = ROOT) -> str:
+def run(cmd: list, env: dict, cwd: Path = ROOT, *, ok_codes: tuple[int, ...] = (0,)) -> str:
     env = gpu.child_env(env)  # inside the writer lock the child runs under its lease; outside it, it takes its own
     effective_cwd = cwd if cwd.is_dir() else ROOT
     done = communicate([str(c) for c in cmd], effective_cwd, env, stage_timeout(env), Path(str(cmd[1])).name if len(cmd) > 1 else str(cmd[0]))
-    if done.returncode:  # a crash can exit with no output: name the exit code rather than fail on an empty list
+    if done.returncode not in ok_codes:  # a crash can exit with no output: name the exit code rather than fail on an empty list
         rows = json_rows(done.stdout)
         said = (done.stderr or done.stdout).strip().splitlines()
         # The stage's own class first (prepare.fail), then the loader's structured refusals; a trailing Neo4j INFO
@@ -1194,14 +1194,36 @@ def currency(d: Path, args, env: dict) -> dict:
     out = Path(args.currency_run).resolve() if getattr(args, 'currency_run', None) else d / 'currency'
     said = {}
     if args.currency in ('select', 'judge') or not (out / 'pairs.json').exists():
-        said['select'] = last_json(run([GRAPHITI, CURRENCY, 'select', '--group', args.group, '--run', out,
-                                        '--embedding-k', args.currency_embedding_k,
-                                        '--group-k', getattr(args, 'currency_group_k', 0)], env, SUBPROCESS_CWD), 'currency select')
+        select_cmd = [GRAPHITI, CURRENCY, 'select', '--group', args.group, '--run', out,
+                      '--embedding-k', args.currency_embedding_k,
+                      '--group-k', getattr(args, 'currency_group_k', 0)]
+        if getattr(args, 'currency_max_pairs', None) is not None:
+            select_cmd += ['--max-pairs', args.currency_max_pairs]
+        if getattr(args, 'currency_since', None):
+            select_cmd += ['--since', args.currency_since]
+        if getattr(args, 'currency_include_project_state', False):
+            select_cmd.append('--include-project-state')
+        said['select'] = last_json(run(select_cmd, env, SUBPROCESS_CWD), 'currency select')
     if args.currency == 'judge':
-        judged = run([STAGE_PYTHON, CURRENCY, 'judge', '--run', out, '--dollars', args.currency_dollars,
-                      '--calls', args.currency_calls], env)
+        judge_cmd = [STAGE_PYTHON, CURRENCY, 'judge', '--run', out, '--dollars', args.currency_dollars,
+                     '--calls', args.currency_calls]
+        if getattr(args, 'currency_max_tokens', None) is not None:
+            judge_cmd += ['--max-tokens', args.currency_max_tokens]
+        if getattr(args, 'currency_reasoning_effort', None):
+            judge_cmd += ['--reasoning-effort', args.currency_reasoning_effort]
+        judged = run(judge_cmd, env)
         said['judge'] = last_json(judged, 'currency judge')
-        said['review'] = last_json(run([GRAPHITI, CURRENCY, 'review', '--run', out], env, SUBPROCESS_CWD), 'currency review')
+        # Exit 2 on `currency review` means review.json/review.md were written with missing_families held (not a crash).
+        review_cmd = [GRAPHITI, CURRENCY, 'review', '--group', args.group, '--run', out]
+        try:
+            review_out = run(review_cmd, env, SUBPROCESS_CWD, ok_codes=(0, 2))
+        except TypeError as exc:
+            if 'ok_codes' not in str(exc):
+                raise
+            review_out = run(review_cmd, env, SUBPROCESS_CWD)
+        said['review'] = last_json(review_out, 'currency review')
+        said['review_md'] = str(out / 'review.md')
+        said['review_json'] = str(out / 'review.json')
         if said['judge'].get('stopped'):
             said['status'] = 'judge_stopped'
     if args.currency == 'apply':
@@ -2029,6 +2051,13 @@ def main(argv=None) -> int:
     ap.add_argument('--currency-embedding-k', type=int, default=0, help='stored-embedding fallback per new record; 0 off')
     ap.add_argument('--currency-group-k', type=int, default=0,
                     help='inside a project or increment group, the nearest K per new record by stored embedding; 0 all')
+    ap.add_argument('--currency-max-pairs', type=int, help='cap selected currency pairs to the most recent N')
+    ap.add_argument('--currency-since', help='only treat uncovered records at or after this ISO date/timestamp as currency seeds')
+    ap.add_argument('--currency-max-tokens', type=int, help='override structured output token cap for currency judge')
+    ap.add_argument('--currency-reasoning-effort', choices=['none', 'low', 'medium', 'high'],
+                    help='optional reasoning effort passed to currency judge')
+    ap.add_argument('--currency-include-project-state', action='store_true',
+                    help='opt in to include PROJECT_STATE records in currency pair selection')
     ap.add_argument('--currency-run', type=Path, help='the currency folder (default DIR/currency), e.g. an earlier '
                                                        'select/judge whose reviewed.json is to be applied')
     ap.add_argument('--whole', action='store_true', help='a grown source is processed whole, not for its new messages only '
@@ -2214,6 +2243,17 @@ def main(argv=None) -> int:
         if assignment and key != 'CURRENCY_MODEL':
             child_cfg[key] = assignment['model']
             continue
+        if key == 'CURRENCY_MODEL':
+            selected_provider = owner._local_provider_name() if (provider == 'local' and owner.provider_is_local(provider)) else provider
+            provider_settings = owner.provider_config(selected_provider)
+            explicit_currency = (
+                owner.env('CURRENCY_MODEL')
+                or owner._unexpanded((provider_settings.get('roles') or {}).get('currency'))
+                or owner._unexpanded(provider_settings.get('currency_model'))
+            )
+            if not explicit_currency and assignment:
+                child_cfg[key] = assignment['model']
+                continue
         child_cfg[key] = owner.role_model(key.removesuffix('_MODEL').lower(), key, default, provider=provider)
     if _links_active():
         resolved_link_model = _link_model_for(provider, assignment)

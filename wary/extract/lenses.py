@@ -1333,7 +1333,8 @@ def stage_lens(
 
 
 def main(argv: list[str] | None = None) -> int:
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     ap = argparse.ArgumentParser(prog='wary.extract.lenses', description='Clean-room lens batch runner (known|stage|merge)')
     sub = ap.add_subparsers(dest='cmd', required=True)
 

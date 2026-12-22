@@ -1007,18 +1007,18 @@ def require_complete(out, manifest, graph, *, schema_prefix=None):
         record = p[prop('record_id')].split(':')
         is_committed = bool(p.get(prop('committed')))
         if len(record) != 3 or record[:2] != [digest(ref)[:16], revision[:12]]:
-            raise SystemExit(f'incomplete backup: stored claim lacks its checkpoint or identity assignment: {p[prop('record_id')]}')
+            raise SystemExit(f"incomplete backup: stored claim lacks its checkpoint or identity assignment: {p[prop('record_id')]}")
         if is_committed:
             if ((record[2], p[prop('logical_id')]) not in assigned.get((ref, revision), set()) or
                     (ref, revision) not in committed):
-                raise SystemExit(f'incomplete backup: stored claim lacks its checkpoint or identity assignment: {p[prop('record_id')]}')
+                raise SystemExit(f"incomplete backup: stored claim lacks its checkpoint or identity assignment: {p[prop('record_id')]}")
         elif (ref, revision) not in planned:
             # Uncommitted staged claims left by an interrupted/refused projection never receive an 'assigned' row
             # (complete_identity runs post-commit), but must still trace to a recorded 'planned' checkpoint.
-            raise SystemExit(f'incomplete backup: uncommitted claim lacks its planned checkpoint: {p[prop('record_id')]}')
+            raise SystemExit(f"incomplete backup: uncommitted claim lacks its planned checkpoint: {p[prop('record_id')]}")
         citations = {e['episode'] for e in json.loads(p.get(prop('evidence')) or '[]') if e.get('episode')}
         if not (set(p.get('episodes') or []) | citations) <= episodes:
-            raise SystemExit(f'incomplete backup: missing witness episode for {p[prop('record_id')]}')
+            raise SystemExit(f"incomplete backup: missing witness episode for {p[prop('record_id')]}")
     boundary_rel = 'projection/' + ARTIFACT_BOUNDARY_FILE
     waived_revisions = frozenset()
     if boundary_rel in files:
@@ -1169,6 +1169,17 @@ def claim_fact_embedding_vector_index(dimensions: int) -> str:
     )
 
 
+def entity_name_embedding_vector_index(dimensions: int) -> str:
+    dim = int(dimensions)
+    if dim <= 0:
+        raise ValueError(f'Invalid embedding dimensions: {dimensions!r}')
+    return (
+        'CREATE VECTOR INDEX entity_name_embedding IF NOT EXISTS '
+        'FOR (n:Entity) ON (n.name_embedding) '
+        f"OPTIONS {{indexConfig: {{`vector.dimensions`: {dim}, `vector.similarity_function`: 'cosine'}}}}"
+    )
+
+
 def ensure_indexes(session, *, embedding_dim: int | None = None) -> None:
     """Create bundled Graphiti range/fulltext indexes and Wary indexes if absent (safe on blank Neo4j DBs)."""
     from graphiti_core import graph_queries
@@ -1181,6 +1192,7 @@ def ensure_indexes(session, *, embedding_dim: int | None = None) -> None:
     ]
     if isinstance(embedding_dim, int) and embedding_dim > 0:
         statements.append(claim_fact_embedding_vector_index(embedding_dim))
+        statements.append(entity_name_embedding_vector_index(embedding_dim))
     for cypher in statements:
         session.run(cypher).consume()
 
@@ -1729,5 +1741,6 @@ def main(argv):
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     raise SystemExit(main(sys.argv[1:]))

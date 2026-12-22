@@ -966,6 +966,7 @@ _RECEIPT_KEY_ORDER = (
     'artifacts',
     'context_accounts',
     'kept_nodes',
+    'post_pass1_hook',
     'branch_coverage',
     'window',
     'conversation_window',

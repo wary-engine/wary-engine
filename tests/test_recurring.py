@@ -11,6 +11,7 @@ from wary.intake import owner, personal_sources, recurring, recurring_sources
 
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
+    from wary.graph import records
     from wary.intake import scrub
 
     monkeypatch.setenv('WARY_NO_DOTENV', '1')
@@ -18,6 +19,8 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv('WARY_SCRUB_PATTERNS', raising=False)
     monkeypatch.delenv('WARY_ALLOW_NO_SCREEN_RULES', raising=False)
     monkeypatch.setattr(owner, 'ROOT', tmp_path)
+    monkeypatch.setattr(records, 'ROOT', tmp_path)
+    monkeypatch.setattr(records, 'DESTINATIONS', tmp_path / 'data/state/destinations.json')
     (tmp_path / 'data/state').mkdir(parents=True)
     screen_file = tmp_path / 'data/screen.txt'
     screen_file.write_text('pattern: (?i)MATTER-[0-9]{4}\n', encoding='utf-8')
@@ -46,7 +49,7 @@ def reservation(ledger, *, dollars=0., calls=0, limits=None, status='settled'):
 
 
 def test_preview_writes_no_configuration_and_requires_approval(isolated, capsys):
-    args = ['configure', '--source', 'codex=' + str(isolated), '--profile', 'local', '--dollars', '0', '--calls', '10']
+    args = ['configure', '--source', 'codex=' + str(isolated), '--group', 'wary-dev-recurring', '--profile', 'local', '--dollars', '0', '--calls', '10']
     assert recurring.main(args) == 0
     assert not recurring.config_path().exists()
     assert json.loads(capsys.readouterr().out)['status'] == 'preview'
@@ -62,7 +65,7 @@ def test_schedule_refuses_before_export_when_screen_unconfigured_and_honors_expl
     screen_file.write_text('# comments only\n', encoding='utf-8')
 
     # 1. configure --approve refuses when screening is unconfigured.
-    args = ['configure', '--source', 'codex=' + str(isolated), '--profile', 'local', '--dollars', '0', '--calls', '10']
+    args = ['configure', '--source', 'codex=' + str(isolated), '--group', 'wary-dev-recurring', '--profile', 'local', '--dollars', '0', '--calls', '10']
     assert recurring.main([*args, '--approve']) == 1
     assert not recurring.config_path().exists()
     capsys.readouterr()

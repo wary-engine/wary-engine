@@ -59,7 +59,7 @@ def queue_path() -> Path:
     return QUEUE
 
 
-KINDS = ('held', 'rejected', 'refused', 'stopped', 'resolved', 'ambiguous', 'unplaced', 'dropped')
+KINDS = ('held', 'rejected', 'refused', 'stopped', 'resolved', 'ambiguous', 'unplaced', 'dropped', 'currency')
 HELD = re.compile(r'held, not applied \((.*?)\): \S+', re.S)
 WORDS = 800  # characters of the source message shown in a row; the run directory has the whole message
 _LOCK = threading.Lock()
@@ -144,6 +144,19 @@ def decision(kind: str, why: str, item, group: str | None = None) -> dict:
                     proposal='Inspect the recorded refusal and run artifacts. After fixing the cause, explicitly retry '
                              'the affected source with wary ingest --ref and verify the result in this group.',
                     size='little' if dev else 'big', blocks='this source')
+    if kind == 'currency':
+        yes_count = (item or {}).get('yes')
+        review_md = (item or {}).get('review_md') or ''
+        return dict(
+            question=f'Review {yes_count} staged currency relation candidate(s) for this group?' if yes_count else 'Review staged currency relation candidates?',
+            proposal=(
+                f'Read {review_md or "currency/review.md"}, copy review.json to reviewed.json with explicit decisions '
+                '(replaces, refines, suspends, hold, or none) and reviewed_by, then run `wary currency apply`. '
+                'No graph relation is written automatically.'
+            ),
+            size='little',
+            blocks='nothing',
+        )
     if kind == 'stopped':
         budget = 'budget' in why
         return dict(question='Retry the remaining sources with an approved budget?' if budget else 'Retry the stopped batch?',
@@ -354,7 +367,8 @@ def rows() -> list[dict]:
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     if len(sys.argv) == 3 and sys.argv[1] == '--from-run':
         print(json.dumps(dict(added=from_run(Path(sys.argv[2])))))
     if len(sys.argv) in (4, 5) and sys.argv[1] == '--add-back':

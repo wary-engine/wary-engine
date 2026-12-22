@@ -72,10 +72,11 @@ _QUIET_CHOICE = (
     r'(?:option\s+)?(?:[a-d]|#?[1-9])\s+sounds\s+(?:better|good|great)|'
     r'(?:go|run|stick)\s+with\s+(?:option\s+)?(?:[a-d]|#?[1-9]))'
 )
+_QUIET_POLITE_GO_QUESTION = r'can\s+you\s+run\s+with\s+it'
 _QUIET_CORE = (
     r'(?:'
     r'go(?:\s+ahead|\s+for\s+it)?|'
-    r'(?:(?:can\s+you|you\s+can|let\'?s)\s+)?run\s+with\s+it|'
+    r'(?:(?:you\s+can|let\'?s)\s+)?run\s+with\s+it|'
     r'(?:please\s+)?(?:proceed|continue)|'
     r'keep\s+(?:going|it\s+rolling)|'
     r'approved(?:\s+as[\s-]is)?|'
@@ -96,9 +97,16 @@ _QUIET_CORE = (
 )
 _QUIET_TAIL = r'(?:please|thanks|thank\s+you|thx)'
 _QUIET_SEP = r'(?:\s*[,\-\u2013\u2014.!…]+\s*|\s+)'
+_QUIET_STATEMENT_END = r'[!.,\-\u2013\u2014\u2026\s]*'
+_QUIET_QUESTION_END = r'[?!.,\-\u2013\u2014\u2026\s]*'
 _QUIET_CONFIRMATION_RE = re.compile(
-    rf'^(?:{_QUIET_LEAD_IN}(?:{_QUIET_SEP}{_QUIET_CORE})?|{_QUIET_CORE})'
-    rf'(?:{_QUIET_SEP}{_QUIET_TAIL})?[?!.,\-\u2013\u2014\u2026\s]*$',
+    rf'^(?:'
+    rf'(?:{_QUIET_LEAD_IN}{_QUIET_SEP})?{_QUIET_POLITE_GO_QUESTION}'
+    rf'(?:{_QUIET_SEP}{_QUIET_TAIL})?{_QUIET_QUESTION_END}'
+    rf'|'
+    rf'(?:{_QUIET_LEAD_IN}(?:{_QUIET_SEP}{_QUIET_CORE})?|{_QUIET_CORE})'
+    rf'(?:{_QUIET_SEP}{_QUIET_TAIL})?{_QUIET_STATEMENT_END}'
+    rf')$',
     re.IGNORECASE,
 )
 

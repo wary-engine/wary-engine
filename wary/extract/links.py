@@ -929,14 +929,81 @@ def budget_stops() -> tuple:
     return BudgetStop, sb.NotSentExit
 
 
+LOCAL_DEFAULT_MAX_OUTPUT = 16_384
+LOCAL_DEFAULT_REASONING_EFFORT = 'low'
+
+
+def _parse_positive_int(raw: object, label: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f'{label} must be a positive integer, got {raw!r}')
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f'{label} must be a positive integer, got {raw!r}') from None
+    if value < 1:
+        raise ValueError(f'{label} must be a positive integer, got {raw!r}')
+    return value
+
+
+def _local_max_output(model_id: str) -> int:
+    """Resolve local output-token headroom (thinking + JSON) for links extraction calls.
+
+    Precedence:
+      1. `WARY_LINKS_MAX_TOKENS` environment variable
+      2. `links.max_tokens` in `wary.yaml`
+      3. `links_max_tokens` on the resolved local provider config (`llm.providers.<local>` or `llm`)
+      4. Explicit `max_tokens` on `llm.providers.<local>` (not top-level Graphiti `llm.max_tokens`)
+      5. `LOCAL_DEFAULT_MAX_OUTPUT` (16384), bounded to `ctx // 2` on smaller configured context
+         windows so `api_billing` context preflight (`prompt_tokens + max_tokens <= ctx_window`)
+         passes cleanly on 16K/32K setups.
+    """
+    env_raw = owner.env('LINKS_MAX_TOKENS')
+    if env_raw is not None:
+        return _parse_positive_int(env_raw, 'WARY_LINKS_MAX_TOKENS')
+    links_cfg_raw = owner.links_config().get('max_tokens')
+    if links_cfg_raw is not None and str(links_cfg_raw).strip():
+        return _parse_positive_int(links_cfg_raw, 'links.max_tokens')
+    local_name = owner._local_provider_name(model_id)
+    settings = owner.provider_config(local_name)
+    provider_links_raw = settings.get('links_max_tokens')
+    if provider_links_raw is not None and str(provider_links_raw).strip():
+        return _parse_positive_int(provider_links_raw, f'llm.providers.{local_name}.links_max_tokens')
+    raw_providers = owner.llm_config().get('providers') or {}
+    raw_entry = raw_providers.get(local_name) if isinstance(raw_providers, dict) else None
+    if isinstance(raw_entry, dict):
+        provider_max_raw = raw_entry.get('max_tokens')
+        if provider_max_raw is not None and str(provider_max_raw).strip():
+            return _parse_positive_int(provider_max_raw, f'llm.providers.{local_name}.max_tokens')
+    ctx = owner.local_context_size(model=model_id)
+    return min(LOCAL_DEFAULT_MAX_OUTPUT, max(1, ctx // 2))
+
+
+def _local_page_char_limit(model_id: str, *, fixed_chars: int = 0) -> int:
+    """Cap fetched page text so `reference_one` fits `ctx_window - max_output` under compat preflight."""
+    base = owner.local_window_chars(PAGE_CHARACTERS)
+    ctx = owner.local_context_size(model=model_id)
+    max_output = _local_max_output(model_id)
+    # Reserve max_output + system/framing tokens (2 bytes/token under estimate_chat_tokens) + margin.
+    instruction_chars = len(REFERENCE_SPAN_INSTRUCTION) + len(SELECTOR_INSTRUCTION) + 256
+    overhead_tokens = (instruction_chars + fixed_chars) // 2 + 1024
+    available_tokens = ctx - max_output - overhead_tokens
+    if available_tokens <= 0:
+        return 1
+    # Account for `[1.i] ` span tags and JSON escaping (~1.5 bytes/char -> 0.75 est tokens/char => 4/3 chars/token).
+    headroom_chars = max(1, (available_tokens * 4) // 3)
+    return min(base, headroom_chars)
+
+
 def call(instruction: str, text: str, schema: dict, schema_name: str, tags: dict, max_output: int,
          model: str | None = None, parts: list | None = None, tools: list | None = None, *,
-         lane: str = 'links', experiment: str | None = None) -> tuple[dict, str]:
+         lane: str = 'links', experiment: str | None = None,
+         local_default_effort: str | None = LOCAL_DEFAULT_REASONING_EFFORT) -> tuple[dict, str]:
     from wary.extract import calls
     resolved = model or current_model()
     return calls.call(
         instruction, text, schema, schema_name, tags, max_output, resolved,
         experiment=experiment or EXPERIMENT, lane=lane, parts=parts, tools=tools,
+        local_default_effort=local_default_effort,
     )
 
 
@@ -952,13 +1019,18 @@ def reference_input(save: dict, text: str, info: dict, account: dict | None) -> 
     if text:
         from wary.extract.calls import local
         model_id = current_model()
-        limit = owner.local_window_chars(PAGE_CHARACTERS) if local(model_id) else PAGE_CHARACTERS
+        clean_meta = _clean_html_meta(info.get('meta') or {}, save['url'])
+        meta_json = json.dumps(clean_meta, ensure_ascii=False)
+        limit = (
+            _local_page_char_limit(model_id, fixed_chars=len(head) + len(meta_json) + 128)
+            if local(model_id)
+            else PAGE_CHARACTERS
+        )
         source = [dict(n=1, text=text[:limit], role='source', speaker='Fetched page')]
         more = f"\n\n[page text cut at {limit:,} of {len(text):,} characters]" if len(text) > limit else ''
-        clean_meta = _clean_html_meta(info.get('meta') or {}, save['url'])
         return (
             head
-            + f"PARSED HTML META: {json.dumps(clean_meta, ensure_ascii=False)}\n\n"
+            + f"PARSED HTML META: {meta_json}\n\n"
             + f"TEXT OF THE PAGE (fetched {info.get('fetched_at', '')[:10]}):\n{render(source)}{more}"
         ), 'page', source
     source = [account]
@@ -1104,7 +1176,7 @@ def reference_one(run: Path, save: dict) -> str:
         if source_spans is not None:
             instruction += '\n\n' + SELECTOR_INSTRUCTION
         from wary.extract.calls import local as is_local_model
-        default_max_output = 4096 if is_local_model(model_id) else 3000
+        default_max_output = _local_max_output(model_id) if is_local_model(model_id) else 3000
         output, rid = call(
             instruction, prompt, schema, 'reference', dict(tags, **extra_tags),
             how.pop('max_output', default_max_output), model=model_id, **how,
@@ -1250,7 +1322,7 @@ def encounter_one(run: Path, ref: str, message_saves: list[dict]) -> str:
     links_list = '\n'.join(f'{i}. {u}' for i, u in enumerate(urls, 1))
     prompt = f'MESSAGE:\n{render([rendered_msg])}\n\nLINKS:\n{links_list}'
     from wary.extract.calls import local as is_local_model
-    max_output = 4096 if is_local_model(model_id) else 600
+    max_output = _local_max_output(model_id) if is_local_model(model_id) else 600
     output, rid = call(
         encounter_instruction(), prompt, ENCOUNTER_SCHEMA, 'encounter',
         dict(kind='encounter', ref=ref, message_id=first['message_id']), max_output, model=model_id,
@@ -2091,5 +2163,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     sys.exit(main())

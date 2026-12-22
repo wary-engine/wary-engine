@@ -44,6 +44,8 @@ TRAVERSE_MODES = ('neighborhood', 'bridges', 'claim_chain', 'conversation')
 RESOLVE_MODES = ('exact', 'hybrid')
 
 HUB_BARRIER_LABELS = frozenset({'User', 'Person', 'Actor', 'Assistant'})
+_BRIDGE_FORBIDDEN_LABELS = frozenset({'Person', 'User', 'Actor'})
+_UNSET = object()
 
 GOVERNING_KINDS = frozenset({
     'DECISION', 'CORRECTION', 'REQUIREMENT', 'PRINCIPLE', 'PREFERENCE', 'COMMITMENT',
@@ -55,6 +57,7 @@ DOMAIN_LINK_KINDS = frozenset({
 })
 DEFAULT_TRAVERSAL_KINDS = tuple(dict.fromkeys((
     'PART_OF',
+    *records.BRIDGE_KINDS,
     *sorted(DOMAIN_LINK_KINDS),
     *sorted(GOVERNING_KINDS),
     'HYPOTHESIS', 'QUESTION',
@@ -111,10 +114,19 @@ def _valid_bool(value: Any, name: str) -> bool:
     return value
 
 
-def _valid_kinds(kinds: list[str] | None, *, default: tuple[str, ...] | None = None) -> list[str] | None:
+def _valid_kinds(
+    kinds: list[str] | None,
+    *,
+    default: tuple[str, ...] | None = None,
+    include_bridges: bool = True,
+) -> list[str] | None:
     if kinds is None:
         return list(default) if default is not None else None
-    allowed = records.LIBRARIAN_KINDS
+    allowed = (
+        tuple(dict.fromkeys((*records.LIBRARIAN_KINDS, *records.BRIDGE_KINDS)))
+        if include_bridges
+        else records.LIBRARIAN_KINDS
+    )
     if not isinstance(kinds, list) or not kinds or any(not isinstance(k, str) or k not in allowed for k in kinds):
         raise ValueError(f'kinds must be a nonempty list drawn from {", ".join(allowed)}.')
     return list(dict.fromkeys(kinds))
@@ -130,7 +142,14 @@ def _json_list(raw: Any) -> list[dict]:
     return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
 
 
-def _edge_trust_tier(contract: str | None, kind: str | None) -> str:
+def _edge_trust_tier(contract: str | None, kind: str | None, *, stance: Any = _UNSET) -> str:
+    bridge_contract = owner.contract('librarian-bridge')
+    if contract == bridge_contract:
+        if kind in records.BRIDGE_KINDS and (stance is _UNSET or stance == 'reviewed'):
+            return 'reviewed_structural'
+        return 'unreviewed_placement'
+    if kind in records.BRIDGE_KINDS:
+        return 'unreviewed_placement'
     if contract == owner.contract('concept-correspondence-1'):
         return 'reviewed_structural'
     if contract == owner.contract('assistant-family') or kind == 'VARIANT_OF':
@@ -142,6 +161,99 @@ def _edge_trust_tier(contract: str | None, kind: str | None) -> str:
     if kind in DOMAIN_LINK_KINDS:
         return 'domain_link'
     return 'committed_record'
+
+
+def _bridge_edge_cypher(edge_alias: str, start_alias: str, end_alias: str, *, include_before: bool = True) -> str:
+    """Strict Cypher gate allowing valid reviewed structural bridges while rejecting malformed/unreviewed ones."""
+    before_guard = '$before IS NULL AND ' if include_before else ''
+    return (
+        owner.schema_text(
+            f'((coalesce({edge_alias}.wary_contract, "") <> $bridge_contract '
+            f'AND NOT ({edge_alias}.name IN $bridge_kinds)) OR ('
+            f'{before_guard}'
+            f'{edge_alias}.wary_contract = $bridge_contract '
+            f'AND {edge_alias}.name IN $bridge_kinds '
+            f'AND {edge_alias}.wary_committed = true '
+            f'AND {edge_alias}.wary_current = true '
+            f'AND {edge_alias}.invalid_at IS NULL '
+            f'AND {edge_alias}.wary_stance = "reviewed" '
+            f'AND coalesce(trim({edge_alias}.wary_reviewed_by), "") <> "" '
+            f'AND {edge_alias}.wary_source_time_known = false '
+            f'AND size(coalesce({edge_alias}.episodes, [])) > 0 '
+            f'AND {start_alias}.uuid <> {end_alias}.uuid '
+            f'AND NOT {start_alias}:Person AND NOT {end_alias}:Person '
+            f'AND NOT {start_alias}:User AND NOT {end_alias}:User '
+            f'AND NOT {start_alias}:Actor AND NOT {end_alias}:Actor '
+        )
+        + f'AND {published_node(start_alias)} AND {published_node(end_alias)}))'
+    )
+
+
+def _hop_row_bridge_ok(
+    row: Mapping[str, Any],
+    *,
+    bridge_contract: str,
+    before: str | None,
+    anchor_labels_by_uuid: Mapping[str, list[str]] | None = None,
+) -> bool:
+    """Defense-in-depth Python validation for reviewed structural bridges alongside Cypher."""
+    row_dict = dict(row)
+    contract = row_dict.get('contract')
+    kind = row_dict.get('kind')
+    is_bridge_contract = contract == bridge_contract
+    is_bridge_kind = kind in records.BRIDGE_KINDS
+    if not (is_bridge_contract or is_bridge_kind):
+        return True
+    if not (is_bridge_contract and is_bridge_kind):
+        return False
+    if before is not None:
+        return False
+    if row_dict.get('committed') is not True:
+        return False
+    raw_current = row_dict.get('raw_current') if 'raw_current' in row_dict else row_dict.get('current')
+    if raw_current is not True:
+        return False
+    if row_dict.get('invalid_at') is not None:
+        return False
+    if row_dict.get('stance') != 'reviewed':
+        return False
+    reviewed_by = row_dict.get('reviewed_by')
+    if not isinstance(reviewed_by, str) or not reviewed_by.strip():
+        return False
+    if row_dict.get('source_time_known') is not False:
+        return False
+    episodes = row_dict.get('episodes')
+    if not isinstance(episodes, list) or not episodes:
+        return False
+    for ep in episodes:
+        if not isinstance(ep, str):
+            return False
+        try:
+            if str(UUID(ep)) != ep:
+                return False
+        except (ValueError, AttributeError):
+            return False
+    src_uuid = row_dict.get('source_node_uuid')
+    dst_uuid = row_dict.get('target_node_uuid')
+    if (
+        not isinstance(src_uuid, str)
+        or not src_uuid.strip()
+        or not isinstance(dst_uuid, str)
+        or not dst_uuid.strip()
+        or src_uuid == dst_uuid
+    ):
+        return False
+    anchor = row_dict.get('anchor')
+    neighbor = row_dict.get('neighbor')
+    if anchor and neighbor and anchor == neighbor:
+        return False
+    anchor_labels = set(row_dict.get('anchor_labels') or ())
+    if anchor and anchor_labels_by_uuid and anchor in anchor_labels_by_uuid:
+        anchor_labels.update(anchor_labels_by_uuid[anchor] or ())
+    neighbor_labels = set(row_dict.get('neighbor_labels') or ())
+    if (_BRIDGE_FORBIDDEN_LABELS & anchor_labels) or (_BRIDGE_FORBIDDEN_LABELS & neighbor_labels):
+        return False
+    return True
 
 
 def _edge_weight(tier: str, *, current: bool = True) -> float:
@@ -341,12 +453,16 @@ async def _graph_distances(driver, group: str, center_uuid: str, candidate_uuids
         distances[center_uuid] = 0
     edge_ok = published_edge('r')
     not_susp = supersession.suspended_by_exclusion_cypher('r')
+    bridge_contract = owner.contract('librarian-bridge')
+    bridge_kinds = list(records.BRIDGE_KINDS)
+    bridge_ok = _bridge_edge_cypher('r', 'c', 't', include_before=False)
     rows1, _, _ = await driver.execute_query(
         owner.schema_text(
             'MATCH (c:Entity {group_id: $group, uuid: $center})-[r:RELATES_TO {group_id: $group}]-(t:Entity {group_id: $group}) '
             'WHERE t.uuid IN $targets AND coalesce(r.wary_current, true) = true AND r.invalid_at IS NULL AND '
-        ) + not_susp + ' AND ' + edge_ok + ' RETURN DISTINCT t.uuid AS uuid',
-        group=group, center=center_uuid, targets=targets, routing_='r',
+        ) + not_susp + ' AND ' + bridge_ok + ' AND ' + edge_ok + ' RETURN DISTINCT t.uuid AS uuid',
+        group=group, center=center_uuid, targets=targets,
+        bridge_contract=bridge_contract, bridge_kinds=bridge_kinds, routing_='r',
     )
     for row in rows1:
         distances[row['uuid']] = 1
@@ -356,18 +472,21 @@ async def _graph_distances(driver, group: str, center_uuid: str, candidate_uuids
         edge_ok2 = published_edge('r2')
         not_susp1 = supersession.suspended_by_exclusion_cypher('r1')
         not_susp2 = supersession.suspended_by_exclusion_cypher('r2')
+        bridge_ok1 = _bridge_edge_cypher('r1', 'c', 'm', include_before=False)
+        bridge_ok2 = _bridge_edge_cypher('r2', 'm', 't', include_before=False)
         rows2, _, _ = await driver.execute_query(
             owner.schema_text(
                 'MATCH (c:Entity {group_id: $group, uuid: $center})-[r1:RELATES_TO {group_id: $group}]-(m:Entity {group_id: $group}) '
                 'WHERE NONE(lbl IN labels(m) WHERE lbl IN ["User", "Person", "Actor", "Assistant"]) '
                 'AND coalesce(r1.wary_current, true) = true AND r1.invalid_at IS NULL AND '
-            ) + not_susp1 + ' AND ' + edge_ok1 + ' '
+            ) + not_susp1 + ' AND ' + bridge_ok1 + ' AND ' + edge_ok1 + ' '
             'WITH DISTINCT m LIMIT 64 '
             + owner.schema_text(
                 'MATCH (m)-[r2:RELATES_TO {group_id: $group}]-(t:Entity {group_id: $group}) '
                 'WHERE t.uuid IN $targets AND coalesce(r2.wary_current, true) = true AND r2.invalid_at IS NULL AND '
-            ) + not_susp2 + ' AND ' + edge_ok2 + ' RETURN DISTINCT t.uuid AS uuid',
-            group=group, center=center_uuid, targets=remaining, routing_='r',
+            ) + not_susp2 + ' AND ' + bridge_ok2 + ' AND ' + edge_ok2 + ' RETURN DISTINCT t.uuid AS uuid',
+            group=group, center=center_uuid, targets=remaining,
+            bridge_contract=bridge_contract, bridge_kinds=bridge_kinds, routing_='r',
         )
         for row in rows2:
             distances.setdefault(row['uuid'], 2)
@@ -674,9 +793,12 @@ async def _expand_one_hop(
     exclude_hub_neighbors: bool = False,
     allowed_hub_uuids: list[str] | None = None,
     include_variants: bool = True,
+    anchor_labels_by_uuid: Mapping[str, list[str]] | None = None,
 ) -> tuple[list[dict], bool]:
     temporal = _edge_temporal_filter('r', history=history, before=before)
     cc_contract = owner.contract('concept-correspondence-1')
+    bridge_contract = owner.contract('librarian-bridge')
+    bridge_kinds = list(records.BRIDGE_KINDS)
     proj_contract = owner.contract('project')
     hub_check = 'ANY(lbl IN labels(b) WHERE lbl IN ["User", "Person", "Actor", "Assistant"])'
     hub_filter = (
@@ -684,18 +806,23 @@ async def _expand_one_hop(
         if exclude_hub_neighbors
         else ''
     )
+    bridge_filter = _bridge_edge_cypher('r', 'a', 'b', include_before=True)
     query = (
         'UNWIND $frontier AS uid '
         'MATCH (a:Entity {group_id: $group, uuid: uid}) '
         'CALL (a) { '
         '  MATCH (a)-[r:RELATES_TO {group_id: $group}]-(b:Entity {group_id: $group}) '
         '  WHERE r.name IN $kinds AND '
-        + owner.schema_text('($before IS NULL OR coalesce(r.wary_contract, "") <> $cc_contract) AND ')
-        + temporal + hub_filter + ' AND ' + published_edge('r') + ' '
+        + owner.schema_text(
+            '($before IS NULL OR coalesce(r.wary_contract, "") <> $cc_contract) AND '
+            '($before IS NULL OR coalesce(r.wary_contract, "") <> $bridge_contract) AND '
+        )
+        + temporal + ' AND ' + bridge_filter + hub_filter + ' AND ' + published_edge('r') + ' '
         + owner.schema_text(
             '  WITH r, b, '
             f'  CASE WHEN {hub_check} THEN 3 '
             '       WHEN r.wary_contract = $cc_contract THEN 0 '
+            '       WHEN r.wary_contract = $bridge_contract AND r.name IN $bridge_kinds THEN 0 '
             '       WHEN r.wary_contract = $proj_contract AND r.name = "PART_OF" THEN 2 '
             '       ELSE 1 END AS tier_rank '
             '  ORDER BY tier_rank ASC, CASE WHEN r.valid_at IS NULL THEN 1 ELSE 0 END ASC, '
@@ -704,13 +831,16 @@ async def _expand_one_hop(
             '  RETURN r, b '
         ) +
         '} '
-        'RETURN a.uuid AS anchor, b.uuid AS neighbor, b.name AS neighbor_name, labels(b) AS neighbor_labels, '
+        'RETURN a.uuid AS anchor, labels(a) AS anchor_labels, '
+        'b.uuid AS neighbor, b.name AS neighbor_name, labels(b) AS neighbor_labels, '
         + owner.schema_text(
             'coalesce(b.wary_aliases, []) AS neighbor_aliases, '
             'r.uuid AS uuid, r.wary_logical_id AS logical, r.name AS kind, r.fact AS fact, '
             'startNode(r).uuid AS source_node_uuid, endNode(r).uuid AS target_node_uuid, '
             'r.wary_contract AS contract, r.wary_actor_role AS actor_role, r.wary_stance AS stance, '
-            'coalesce(r.wary_current, true) AS current, '
+            'r.wary_committed AS committed, '
+            'coalesce(r.wary_current, true) AS current, r.wary_current AS raw_current, '
+            'r.wary_reviewed_by AS reviewed_by, r.wary_source_time_known AS source_time_known, '
             "split(toString(r.valid_at), '[')[0] AS valid_at, "
             "split(toString(r.invalid_at), '[')[0] AS invalid_at, "
             'r.wary_relations AS relations, '
@@ -721,20 +851,26 @@ async def _expand_one_hop(
     rows, _, _ = await driver.execute_query(
         query,
         group=group, frontier=frontier, kinds=kinds, before=before,
-        cc_contract=cc_contract, proj_contract=proj_contract,
+        cc_contract=cc_contract, bridge_contract=bridge_contract,
+        bridge_kinds=bridge_kinds, proj_contract=proj_contract,
         allowed_hub_uuids=list(allowed_hub_uuids or ()),
         per_node_limit=per_node_limit, total_limit=total_limit + 1,
         routing_='r',
     )
     truncated = len(rows) > total_limit
     raw_rows = [dict(r) for r in rows[:total_limit]]
-    if not history:
-        out = [
-            row for row in raw_rows
-            if not supersession.is_actively_superseded(row.get('relations'), before=before)
-        ]
-    else:
-        out = raw_rows
+    out: list[dict] = []
+    for row in raw_rows:
+        if not _hop_row_bridge_ok(
+            row,
+            bridge_contract=bridge_contract,
+            before=before,
+            anchor_labels_by_uuid=anchor_labels_by_uuid,
+        ):
+            continue
+        if not history and supersession.is_actively_superseded(row.get('relations'), before=before):
+            continue
+        out.append(row)
 
     # Include assistant-family VARIANT_OF links only when allowed by `kinds`, hub barriers, and publication gates.
     if before is None and include_variants:
@@ -805,6 +941,7 @@ async def traverse_neighborhood(
         rows, step_trunc = await _expand_one_hop(
             driver, group, frontier, kinds=selected_kinds, history=history, before=before,
             include_variants=(kinds is None),
+            anchor_labels_by_uuid={uid: nodes[uid]['labels'] for uid in frontier if uid in nodes},
         )
         limit_hit |= step_trunc
         next_frontier: list[str] = []
@@ -837,7 +974,8 @@ async def traverse_neighborhood(
                 if len(edges) >= MAX_SUBGRAPH_EDGES:
                     limit_hit = True
                     continue
-                tier = _edge_trust_tier(row.get('contract'), row.get('kind'))
+                stance_arg = row['stance'] if 'stance' in row else _UNSET
+                tier = _edge_trust_tier(row.get('contract'), row.get('kind'), stance=stance_arg)
                 edges[edge_uid] = dict(
                     uuid=edge_uid,
                     logical=row.get('logical'),
@@ -849,11 +987,12 @@ async def traverse_neighborhood(
                     trust_tier=tier,
                     actor_role=row.get('actor_role'),
                     stance=row.get('stance'),
-                    current=bool(row.get('current', True)),
+                    current=bool(True if row.get('current') is None else row.get('current')),
                     valid_at=row.get('valid_at'),
                     invalid_at=row.get('invalid_at'),
                     episodes=list(row.get('episodes') or []),
                     hop=hop,
+                    **(dict(reviewed_by=row['reviewed_by']) if row.get('reviewed_by') else {}),
                 )
         frontier = next_frontier
 
@@ -975,6 +1114,7 @@ async def find_bridges(
                 per_node_limit=16, total_limit=160,
                 exclude_hub_neighbors=True, allowed_hub_uuids=allowed_endpoints,
                 include_variants=(kinds is None),
+                anchor_labels_by_uuid={uid: nodes_meta[uid]['labels'] for uid in frontier if uid in nodes_meta},
             )
             limit_hit |= step_trunc
             for u in frontier:
@@ -995,14 +1135,16 @@ async def find_bridges(
                         types=sorted(lbl for lbl in n_labels if lbl != 'Entity'),
                         aliases=list(row.get('neighbor_aliases') or []),
                     )
-                tier = _edge_trust_tier(row.get('contract'), row.get('kind'))
+                stance_arg = row['stance'] if 'stance' in row else _UNSET
+                tier = _edge_trust_tier(row.get('contract'), row.get('kind'), stance=stance_arg)
                 edge_rec = dict(
                     uuid=euid, kind=row.get('kind'), fact=row.get('fact'),
                     source_node_uuid=row.get('source_node_uuid'),
                     target_node_uuid=row.get('target_node_uuid'),
                     contract=row.get('contract'), trust_tier=tier,
-                    current=bool(row.get('current', True)),
+                    current=bool(True if row.get('current') is None else row.get('current')),
                     valid_at=row.get('valid_at'), episodes=list(row.get('episodes') or []),
+                    **(dict(reviewed_by=row['reviewed_by']) if row.get('reviewed_by') else {}),
                 )
                 if (a, b, euid) not in seen_adj_edges:
                     seen_adj_edges.add((a, b, euid))
@@ -1163,6 +1305,11 @@ async def trace_claim_chain(
         before = node_reads.normalize_before(before)
     before_dt = supersession.parse_instant(before) if before is not None else None
 
+    bridge_contract = owner.contract('librarian-bridge')
+    bridge_kinds = list(records.BRIDGE_KINDS)
+    bridge_exclude = owner.schema_text(
+        'coalesce(r.wary_contract, "") <> $bridge_contract AND NOT (r.name IN $bridge_kinds)'
+    )
     before_clause = (
         '($before IS NULL OR (r.valid_at IS NOT NULL AND '
         '[r.valid_at.epochSeconds, r.valid_at.nanosecond] < '
@@ -1181,6 +1328,7 @@ async def trace_claim_chain(
     by_key_query = (
         'MATCH (:Entity {group_id: $group})-[r:RELATES_TO {group_id: $group}]->(:Entity {group_id: $group}) '
         + owner.schema_text('WHERE (r.uuid = $key OR r.wary_logical_id = $key) AND ')
+        + bridge_exclude + ' AND '
         + before_clause + ' AND ' + published_edge('r') + ' '
         + owner.schema_text(
             'WITH r ORDER BY coalesce(r.wary_current, true) DESC, '
@@ -1194,6 +1342,7 @@ async def trace_claim_chain(
             'WHERE r.wary_committed = true AND r.wary_relations IS NOT NULL AND r.wary_relations <> "[]" '
             'AND (r.wary_relations CONTAINS $k1 OR ($k2 IS NOT NULL AND r.wary_relations CONTAINS $k2)) AND '
         )
+        + bridge_exclude + ' AND '
         + before_clause + ' AND ' + published_edge('r') + ' '
         + 'WITH r ORDER BY CASE WHEN r.valid_at IS NULL THEN 1 ELSE 0 END ASC, r.valid_at DESC, r.uuid ASC LIMIT 25 '
         + 'RETURN ' + claim_return
@@ -1249,12 +1398,19 @@ async def trace_claim_chain(
         if key in visited_keys:
             continue
         visited_keys.add(key)
-        rows, _, _ = await driver.execute_query(by_key_query, group=group, key=key, before=before, routing_='r')
+        rows, _, _ = await driver.execute_query(
+            by_key_query, group=group, key=key, before=before,
+            bridge_contract=bridge_contract, bridge_kinds=bridge_kinds, routing_='r',
+        )
+        rows = [
+            row for raw in rows
+            if (row := dict(raw)).get('contract') != bridge_contract
+            and row.get('kind') not in records.BRIDGE_KINDS
+        ]
         if not rows:
             unresolved.append(key)
             continue
-        for idx, raw in enumerate(rows):
-            row = dict(raw)
+        for idx, row in enumerate(rows):
             uid = row['uuid']
             logical = row.get('logical')
             if seed_uuid is None and idx == 0:
@@ -1295,11 +1451,14 @@ async def trace_claim_chain(
             k1 = json.dumps(logical or uid, ensure_ascii=False)
             k2 = json.dumps(uid, ensure_ascii=False) if logical and uid != logical else None
             inc_rows, _, _ = await driver.execute_query(
-                incoming_query, group=group, k1=k1, k2=k2, before=before, routing_='r',
+                incoming_query, group=group, k1=k1, k2=k2, before=before,
+                bridge_contract=bridge_contract, bridge_kinds=bridge_kinds, routing_='r',
             )
             targets_match = {k for k in (logical, uid) if k}
             for inc_raw in inc_rows:
                 inc = dict(inc_raw)
+                if inc.get('contract') == bridge_contract or inc.get('kind') in records.BRIDGE_KINDS:
+                    continue
                 inc_links = _json_list(inc.get('relations'))
                 matched = [
                     lnk for lnk in inc_links
@@ -1379,6 +1538,7 @@ async def trace_claim_chain(
                 'MATCH (a:Entity {group_id: $group})-[r:RELATES_TO {group_id: $group}]->(b:Entity {group_id: $group, uuid: $subject}) '
                 'WHERE r.wary_committed = true '
                 'AND r.name IN ["DECISION", "CORRECTION", "REQUIREMENT"] '
+                'AND coalesce(r.wary_contract, "") <> $bridge_contract '
                 'AND r.valid_at IS NOT NULL '
                 'AND [r.valid_at.epochSeconds, r.valid_at.nanosecond] > '
                 '[datetime($seed_at).epochSeconds, datetime($seed_at).nanosecond] '
@@ -1389,12 +1549,15 @@ async def trace_claim_chain(
             'WITH r, a, b ORDER BY CASE WHEN r.valid_at IS NULL THEN 1 ELSE 0 END ASC, r.valid_at DESC, r.uuid ASC LIMIT 5 '
             'RETURN ' + claim_return,
             group=group, subject=seed_rec['target_node_uuid'], seed_at=seed_valid_dt.isoformat(),
-            seen_uuids=list(records_by_uuid), before=before, routing_='r',
+            seen_uuids=list(records_by_uuid), before=before,
+            bridge_contract=bridge_contract, routing_='r',
         )
         later_subject_rulings = [
             _format_record(row)
             for raw in later_rows
-            if not supersession.is_actively_superseded((row := dict(raw)).get('relations'), before=before)
+            if (row := dict(raw)).get('contract') != bridge_contract
+            and row.get('kind') not in records.BRIDGE_KINDS
+            and not supersession.is_actively_superseded(row.get('relations'), before=before)
         ]
 
     return dict(
@@ -1447,7 +1610,7 @@ async def conversation_digest(
     history = _valid_bool(history, 'history')
     limit = _valid_int(limit, 'limit', 1, MAX_LIMIT)
     offset = _valid_int(offset, 'offset', 0, 10_000)
-    selected_kinds = _valid_kinds(kinds, default=None)
+    selected_kinds = _valid_kinds(kinds, default=None, include_bridges=False)
     if before is not None:
         before = node_reads.normalize_before(before)
 
@@ -1504,6 +1667,8 @@ async def conversation_digest(
         last_episode_uuid=ep_uuids[-1],
     )
 
+    bridge_contract = owner.contract('librarian-bridge')
+    bridge_kinds = list(records.BRIDGE_KINDS)
     temporal = _edge_temporal_filter('r', history=history, before=before)
     kind_filter = 'AND ($kinds IS NULL OR r.name IN $kinds)'
     # Anchor through directional incoming subject edges so owner/person nodes with
@@ -1516,7 +1681,9 @@ async def conversation_digest(
             'WITH collect(DISTINCT n) AS mentioned '
             'UNWIND mentioned AS n '
             'MATCH (a:Entity {group_id: $group})-[r:RELATES_TO {group_id: $group}]->(n) '
-            'WHERE r.wary_contract IN $contracts AND any(uid IN coalesce(r.episodes, []) WHERE uid IN $ep_uuids) '
+            'WHERE r.wary_contract IN $contracts '
+            'AND coalesce(r.wary_contract, "") <> $bridge_contract AND NOT (r.name IN $bridge_kinds) '
+            'AND any(uid IN coalesce(r.episodes, []) WHERE uid IN $ep_uuids) '
             + kind_filter + ' AND ' + temporal + ' '
             'WITH DISTINCT r, a, n AS b '
             'WHERE ' + published_edge('r') + ' '
@@ -1532,11 +1699,14 @@ async def conversation_digest(
             'coalesce(r.episodes, []) AS episodes'
         ),
         group=group, ep_uuids=ep_uuids, contracts=list(records.SERVED),
+        bridge_contract=bridge_contract, bridge_kinds=bridge_kinds,
         kinds=selected_kinds, before=before, routing_='r',
     )
     all_claims: list[dict] = []
     for raw in claim_rows:
         item = dict(raw)
+        if item.get('contract') == bridge_contract or item.get('kind') in records.BRIDGE_KINDS:
+            continue
         raw_rels = item.pop('_relations', None)
         if not history and supersession.is_actively_superseded(raw_rels, before=before):
             continue

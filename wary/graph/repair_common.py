@@ -27,7 +27,7 @@ if not __package__:
 from wary.intake import owner
 
 G = owner.default_group()
-BACKUP_MAX_AGE_HOURS = 12
+BACKUP_MAX_AGE_HOURS = 24
 
 
 class Refused(SystemExit):

@@ -45,17 +45,23 @@ def test_antigravity_unmigrated_fallback_for_mcp_connect_and_skills(tmp_path, mo
     legacy_cfg = (legacy_home / ".gemini/antigravity/mcp_config.json").resolve()
     assert Path(out_legacy["files_modified"][0]) == legacy_cfg
     assert not (legacy_home / ".gemini/config/mcp_config.json").exists()
-    assert json.loads(legacy_cfg.read_text(encoding="utf-8"))["mcpServers"]["wary"]["serverUrl"] == "http://127.0.0.1:18090/mcp/"
+    legacy_wary = json.loads(legacy_cfg.read_text(encoding="utf-8"))["mcpServers"]["wary"]
+    assert legacy_wary["url"] == "http://127.0.0.1:18090/mcp/"
+    assert legacy_wary["serverUrl"] == "http://127.0.0.1:18090/mcp/"
 
     installed_legacy = sp.install_skills(skills_src, "antigravity", state_root=legacy_state, home=legacy_home, stream=io.StringIO())
     assert installed_legacy["wary-traverse"] == (legacy_home / ".gemini/antigravity/skills").resolve() / "wary-traverse/SKILL.md"
     assert (legacy_home / ".gemini/antigravity/skills/wary-traverse/SKILL.md").is_file()
 
-    # 2. Migrated install (`~/.gemini/antigravity` AND `~/.gemini/config/.migrated`): uses `~/.gemini/config`.
+    # 2. Migrated install (`~/.gemini/antigravity` AND `~/.gemini/config/.migrated`): uses `~/.gemini/config`, writes canonical `url`, and clears legacy `serverUrl`.
     migrated_home = tmp_path / "migrated-home"
     (migrated_home / ".gemini/antigravity").mkdir(parents=True)
     (migrated_home / ".gemini/config").mkdir(parents=True)
     (migrated_home / ".gemini/config/.migrated").write_text("", encoding="utf-8")
+    (migrated_home / ".gemini/config/mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"wary": {"serverUrl": "http://127.0.0.1:18090/mcp/", "disabled": False}}}),
+        encoding="utf-8",
+    )
     migrated_state = tmp_path / "migrated-state"
     assert sp.antigravity_config_dir(home=migrated_home) == (migrated_home / ".gemini/config").resolve()
 
@@ -63,6 +69,9 @@ def test_antigravity_unmigrated_fallback_for_mcp_connect_and_skills(tmp_path, mo
     migrated_cfg = (migrated_home / ".gemini/config/mcp_config.json").resolve()
     assert Path(out_migrated["files_modified"][0]) == migrated_cfg
     assert not (migrated_home / ".gemini/antigravity/mcp_config.json").exists()
+    migrated_wary = json.loads(migrated_cfg.read_text(encoding="utf-8"))["mcpServers"]["wary"]
+    assert migrated_wary == {"url": "http://127.0.0.1:18090/mcp/", "disabled": False}
+    assert "serverUrl" not in migrated_wary
 
     installed_migrated = sp.install_skills(skills_src, "antigravity", state_root=migrated_state, home=migrated_home, stream=io.StringIO())
     assert installed_migrated["wary-traverse"] == (migrated_home / ".gemini/config/skills").resolve() / "wary-traverse/SKILL.md"
@@ -197,7 +206,7 @@ def test_windows_task_host_detection_and_autostart_launcher(tmp_path, monkeypatc
         def create_time(self) -> float:
             return self._ctime
 
-    monkeypatch.setattr(serve.os, "name", "nt")
+    monkeypatch.setattr(serve.sys, "platform", "win32")
     monkeypatch.delenv("WARY_WATCH_TASK_HOST", raising=False)
 
     class FakePsutil:
@@ -243,7 +252,7 @@ def test_windows_task_host_detection_and_autostart_launcher(tmp_path, monkeypatc
     # 2. `configure_autostart()` on Windows writes WARY_WATCH_TASK_HOST=1 into bin/start-services.cmd.
     state = tmp_path / "auto-state"
     state.mkdir()
-    monkeypatch.setattr(database.os, "name", "nt")
+    monkeypatch.setattr(database.sys, "platform", "win32")
     monkeypatch.setattr(database, "install_cli_shim", lambda root: (root / "bin").mkdir(parents=True, exist_ok=True) or (root / "bin/wary.cmd"))
     monkeypatch.setattr(database, "register_windows_user_task", lambda **kw: {"platform": "win32", "enabled": True, "launcher": str(kw["launcher"])})
     res = database.configure_autostart(state)

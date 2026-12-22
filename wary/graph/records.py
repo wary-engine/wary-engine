@@ -63,6 +63,9 @@ PROJECT_KINDS = ('PROJECT_PURPOSE', 'PROJECT_ROLE', 'PROJECT_STATE', 'PROJECT_RI
 # Shared read and clean-room lenses (wary/extract/lenses.py): lens kinds projected under the record contract.
 LENS_KINDS = PROJECT_KINDS + PHILOSOPHY_KINDS + DELIVERABLE_KINDS + WORLD_KINDS
 LIBRARIAN_KINDS = tuple(dict.fromkeys(KINDS + LINK_KINDS + EMAIL_KINDS + PHILOSOPHY_KINDS + WORLD_KINDS + LENS_KINDS + ('PART_OF',)))
+# Owner-reviewed cross-project structural bridges (contract wary-librarian-bridge):
+# never in SERVED, KINDS, LENS_KINDS, or LIBRARIAN_KINDS so they never masquerade as owner claims.
+BRIDGE_KINDS: tuple[str, ...] = ('GOVERNS', 'DEPENDS_ON', 'RUNS_ON')
 # The thin edge an add is projected as (Project addressable, facet queryable), never served or related as a claim of
 # its own: not in SERVED, and in SIDE_CONTRACTS below. Its name must not start with wary-record (see above).
 FACET_CONTRACT = owner.contract('facet')

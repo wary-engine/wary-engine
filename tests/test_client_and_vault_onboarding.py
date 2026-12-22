@@ -25,7 +25,7 @@ def test_antigravity_connect_uses_gemini_config_path_and_detects_all_surfaces(tm
     fake_home = tmp_path / "home"
     fake_home.mkdir()
 
-    # Pre-seed existing server and a stale `url` key on `wary` inside ~/.gemini/config/mcp_config.json.
+    # Pre-seed existing server plus stale `url` and legacy `serverUrl` keys on `wary` inside ~/.gemini/config/mcp_config.json.
     cfg_path = fake_home / ".gemini/config/mcp_config.json"
     cfg_path.parent.mkdir(parents=True)
     cfg_path.write_text(
@@ -33,7 +33,10 @@ def test_antigravity_connect_uses_gemini_config_path_and_detects_all_surfaces(tm
             {
                 "mcpServers": {
                     "other": {"url": "http://127.0.0.1:9999/mcp"},
-                    "wary": {"url": "http://127.0.0.1:18090/old"},
+                    "wary": {
+                        "url": "http://127.0.0.1:18090/old",
+                        "serverUrl": "http://127.0.0.1:18090/legacy",
+                    },
                 }
             }
         ),
@@ -47,8 +50,8 @@ def test_antigravity_connect_uses_gemini_config_path_and_detects_all_surfaces(tm
 
     doc = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert doc["mcpServers"]["other"] == {"url": "http://127.0.0.1:9999/mcp"}
-    assert doc["mcpServers"]["wary"] == {"serverUrl": "http://127.0.0.1:18090/mcp/", "disabled": False}
-    assert "url" not in doc["mcpServers"]["wary"]
+    assert doc["mcpServers"]["wary"] == {"url": "http://127.0.0.1:18090/mcp/", "disabled": False}
+    assert "serverUrl" not in doc["mcpServers"]["wary"]
 
     # Client detection: .gemini/config, .gemini/antigravity-cli, .gemini/antigravity-ide, and .gemini/antigravity
     # must each detect antigravity and NEVER falsely detect gemini-cli.

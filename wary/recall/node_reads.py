@@ -1492,12 +1492,149 @@ async def get_node_links(driver, group, node_uuids, *, before=None, include_inco
                                   review=row['review'], reviewer=row['reviewer'], operation_id=row['operation_id'],
                                   operation_digest=row['operation_digest'], uncertainty=row['uncertainty'],
                                   evidence=evidence))
+    from wary.graph import records
+    bridge_contract = owner.contract('librarian-bridge')
+    bridge_kinds = list(records.BRIDGE_KINDS)
+    _bridge_cols = owner.schema_text(
+        'RETURN a.uuid AS from_uuid, a.name AS from_name, labels(a) AS from_labels, e.uuid AS edge_uuid, '
+        'b.uuid AS to_uuid, b.name AS to_name, labels(b) AS to_labels, e.name AS predicate, e.fact AS fact, '
+        'e.wary_contract AS contract, e.wary_stance AS stance, e.wary_review AS review, '
+        'e.wary_reviewed_by AS reviewed_by, e.wary_reviewed_at AS reviewed_at, '
+        'e.wary_committed AS committed, e.wary_current AS current, '
+        'e.wary_source_time_known AS source_time_known, e.invalid_at AS invalid_at, '
+        'e.wary_uncertainty AS uncertainty, e.wary_evidence AS evidence, '
+        'coalesce(e.episodes, []) AS episodes'
+    )
+    _bridge_filter = (
+        owner.schema_text(
+            'AND a.uuid <> b.uuid '
+            'AND NOT a:Person AND NOT b:Person '
+            'AND NOT a:User AND NOT b:User '
+            'AND NOT a:Actor AND NOT b:Actor '
+            'AND e.group_id = $group '
+            'AND e.wary_contract = $bridge_contract '
+            'AND e.name IN $bridge_kinds '
+            'AND e.wary_committed = true '
+            'AND e.wary_current = true '
+            'AND e.wary_source_time_known = false '
+            'AND e.invalid_at IS NULL '
+            "AND e.wary_stance = 'reviewed' "
+            "AND coalesce(trim(e.wary_reviewed_by), '') <> '' "
+            'AND size(coalesce(e.episodes, [])) > 0 '
+        )
+        + 'AND ' + published_node('a') + ' AND ' + published_node('b') + ' AND ' + published_edge('e') + ' '
+    )
+    bridges, _, _ = await driver.execute_query(
+        'MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity {group_id: $group}) '
+        'WHERE a.uuid IN $uuids ' + _bridge_filter + _bridge_cols + ' '
+        'UNION '
+        'MATCH (a:Entity {group_id: $group})-[e:RELATES_TO]->(b:Entity {group_id: $group}) '
+        'WHERE b.uuid IN $uuids ' + _bridge_filter + _bridge_cols,
+        group=group, uuids=requested,
+        bridge_contract=bridge_contract, bridge_kinds=bridge_kinds, routing_='r')
+    bridges = sorted(
+        (dict(r) for r in bridges),
+        key=lambda r: (
+            str(r.get('from_uuid') or ''),
+            str(r.get('to_uuid') or ''),
+            str(r.get('predicate') or r.get('name') or ''),
+            str(r.get('edge_uuid') or ''),
+        ),
+    )
+    forbidden_bridge_labels = frozenset({'Person', 'User', 'Actor'})
+    seen_bridge_edges: set[str] = set()
+    for row in bridges:
+        edge_uid = row.get('edge_uuid')
+        if isinstance(edge_uid, str) and edge_uid.strip() and edge_uid in seen_bridge_edges:
+            continue
+        if row.get('committed') is False or row.get('current') is False:
+            excluded.append(dict(edge_uuid=edge_uid, reason='uncommitted or noncurrent'))
+            continue
+        predicate = row.get('predicate') or row.get('name')
+        from_labels = list(row.get('from_labels') or [])
+        to_labels = list(row.get('to_labels') or [])
+        row_contract = row.get('contract')
+        if (
+            not isinstance(edge_uid, str)
+            or not edge_uid.strip()
+            or row_contract != bridge_contract
+            or predicate not in records.BRIDGE_KINDS
+            or not isinstance(row.get('from_uuid'), str)
+            or not row['from_uuid'].strip()
+            or not isinstance(row.get('to_uuid'), str)
+            or not row['to_uuid'].strip()
+            or row['from_uuid'] == row['to_uuid']
+            or (forbidden_bridge_labels & set(from_labels))
+            or (forbidden_bridge_labels & set(to_labels))
+            or row.get('committed') is not True
+            or row.get('current') is not True
+            or row.get('source_time_known') is not False
+            or row.get('invalid_at') is not None
+            or row.get('stance') != 'reviewed'
+            or not isinstance(row.get('reviewed_by'), str)
+            or not row['reviewed_by'].strip()
+        ):
+            anomalies.append(dict(edge_uuid=edge_uid, reason='reviewed structural bridge has invalid state markers'))
+            continue
+        try:
+            raw_ev = row.get('evidence')
+            evidence = json.loads(raw_ev) if isinstance(raw_ev, str) else raw_ev
+            if not isinstance(evidence, dict):
+                raise ValueError('missing bridge evidence')
+            ev_uuids = evidence.get('evidence_uuids')
+            if (
+                not isinstance(ev_uuids, list)
+                or not ev_uuids
+                or any(not isinstance(u, str) or str(UUID(u)) != u for u in ev_uuids)
+            ):
+                raise ValueError('invalid bridge evidence_uuids')
+            episodes = row.get('episodes')
+            if (
+                not isinstance(episodes, list)
+                or not episodes
+                or any(not isinstance(u, str) or str(UUID(u)) != u for u in episodes)
+            ):
+                raise ValueError('invalid bridge episodes')
+            if not set(ev_uuids).issubset(set(episodes)):
+                raise ValueError('bridge evidence_uuids must be subset of episodes')
+        except (KeyError, TypeError, ValueError):
+            anomalies.append(dict(edge_uuid=edge_uid, reason='reviewed structural bridge has invalid evidence'))
+            continue
+        seen_bridge_edges.add(edge_uid)
+        start = dict(uuid=row['from_uuid'], name=row.get('from_name'), labels=from_labels)
+        end = dict(uuid=row['to_uuid'], name=row.get('to_name'), labels=to_labels)
+        for origin, destination, direction in ((start, end, 'outgoing'), (end, start, 'incoming')):
+            if origin['uuid'] in requested:
+                links.append(dict(
+                    from_node=start,
+                    to_node=end,
+                    type=predicate,
+                    predicate=predicate,
+                    relation=predicate,
+                    edge_uuid=edge_uid,
+                    contract=bridge_contract,
+                    navigation_from=origin,
+                    navigation_to=destination,
+                    navigation_direction=direction,
+                    fact=row.get('fact'),
+                    committed=True,
+                    current=True,
+                    source_time_known=False,
+                    invalid_at=None,
+                    stance=row.get('stance'),
+                    review=row.get('review'),
+                    reviewed_by=row['reviewed_by'].strip(),
+                    reviewed_at=row.get('reviewed_at'),
+                    uncertainty=row.get('uncertainty'),
+                    evidence=evidence,
+                    episodes=list(episodes),
+                ))
     out = dict(group=group, links=links, anomalies=anomalies, excluded=excluded,
                requested_count=len(node_uuids), unique_request_count=len(requested),
                limitations=['VARIANT_OF links carry no source quotation or source-time currentness.',
                             owner.schema_text('wary-project PART_OF is an unreviewed placement hypothesis, not record ownership or adoption.'),
-                            'Reviewed PART_OF links support navigation in either direction; edge direction is unchanged.',
-                            'Only the listed VARIANT_OF and PART_OF contracts are read.'])
+                            'Reviewed PART_OF and structural bridge links support navigation in either direction; edge direction is unchanged.',
+                            'Only the listed VARIANT_OF, PART_OF, and reviewed structural bridge contracts are read.'])
     if include_incoming_members:
         out.update(incoming_members=incoming_members, incoming_member_counts=incoming_counts)
     return out
@@ -1571,7 +1708,7 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
         leaves = [records.claim(get_entity_edge_from_record(row, driver.provider)) for row in rows]
         if not history:
             leaves = [leaf for leaf in leaves if not supersession.is_actively_superseded(leaf.get('relations'), before=before)]
-            if not group_assertions and claim_kinds:
+            if claim_kinds:
                 replaced_rows, _, _ = await driver.execute_query(
                     'MATCH (:Entity)-[e:RELATES_TO]->(subject:Entity {group_id: $group, uuid: $subject_uuid}) WHERE '
                     + canonical_search.superseded_probe_eligibility()
@@ -1610,18 +1747,26 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
                 '(project:Entity:Project {group_id:$group,uuid:$subject_uuid}) '
                 'WHERE e.name = "PART_OF" AND e.wary_contract = "wary-project" '
                 'AND e.group_id = $group AND e.wary_committed = true AND e.wary_current = true AND e.invalid_at IS NULL '
+                f'AND ($before IS NOT NULL OR {supersession.suspended_by_exclusion_cypher("e")}) '
                 'AND ($before IS NULL OR e.valid_at < datetime($before)) '
                 'MATCH (:Entity)-[w:RELATES_TO]->(member) WHERE w.wary_logical_id = e.wary_record '
                 'AND w.group_id = $group AND w.wary_committed = true AND w.wary_current = true AND w.invalid_at IS NULL '
+                f'AND ($before IS NOT NULL OR {supersession.suspended_by_exclusion_cypher("w")}) '
                 'AND ($before IS NULL OR w.valid_at < datetime($before)) '
                 'WITH e, member, collect(w) AS witnesses WHERE size(witnesses) = 1 '
                 'WITH e, member, witnesses[0] AS w RETURN ') + _edge_return_no_embedding(driver.provider) +
                 owner.schema_text(', member.uuid AS member_uuid, w.uuid AS witness_uuid, w.wary_evidence AS witness_evidence, '
+                'w.wary_relations AS witness_relations, '
                 'coalesce(w.wary_source_ref, w.wary_world_source) AS witness_source '
                 'ORDER BY e.valid_at DESC, e.uuid ASC'),
                 group=group, subject_uuid=uid, before=before, routing_='r')
             for row in placements:
                 leaf = records.claim(get_entity_edge_from_record(row, driver.provider))
+                if not history and (
+                    supersession.is_actively_superseded(leaf.get('relations'), before=before)
+                    or supersession.is_actively_superseded(_row_field(row, 'witness_relations'), before=before)
+                ):
+                    continue
                 leaf['evidence'] = [dict(anchor, verbatim=anchor.get('match') == 'exact')
                                     for anchor in json.loads(row['witness_evidence'] or '[]')]
                 leaf['source_ref'] = row['witness_source'] or leaf['source_ref']

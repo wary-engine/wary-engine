@@ -40,6 +40,7 @@ include scripts/check_no_push.py
 include scripts/push_objects.py
 include scripts/run-reconcile.sh
 include scripts/start-serve.sh
+include setup.py
 include skills/wary-capture/SKILL.md
 include skills/wary-case-study-flag/SKILL.md
 include skills/wary-loose-ends/SKILL.md
@@ -49,11 +50,11 @@ include skills/wary-util-chat-export/SKILL.md
 include skills/wary-util-onboard/SKILL.md
 include tests/__init__.py
 include tests/check_installed_wheel.py
-include tests/test_alpha54_onboarding_ux.py
 include tests/test_billing_and_runtime_min.py
 include tests/test_catalog_refresh.py
 include tests/test_chat_export_bulk.py
 include tests/test_claude_skill_dedup.py
+include tests/test_client_and_vault_onboarding.py
 include tests/test_codex_headless_exclusion.py
 include tests/test_coverage.py
 include tests/test_evidence_spans_and_records.py
@@ -63,6 +64,7 @@ include tests/test_gemini_cli_memory_hook.py
 include tests/test_graph_traversal.py
 include tests/test_hook_receipt_rendering.py
 include tests/test_model_benchmark.py
+include tests/test_multi_client_connect.py
 include tests/test_multi_tool_adapters.py
 include tests/test_owner_and_config.py
 include tests/test_projection_target.py
@@ -77,7 +79,6 @@ include tests/test_snapshot_exchange.py
 include tests/test_supersession_read_path.py
 include tests/test_upgrade_and_lifecycle.py
 include tests/test_v1_import_closure.py
-include tests/test_wave1_client_connect.py
 include tools/chat-export/README.md
 include tools/chat-export/bridge_host.py
 include tools/chat-export/bulk.js

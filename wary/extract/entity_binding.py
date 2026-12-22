@@ -76,6 +76,15 @@ def _candidate_rows(candidates):
         c['labels'] = sorted(set(labels))
         c['source_refs'] = sorted(set(c.get('source_refs') or []))
         c['native_ids'] = sorted(set(c.get('native_ids') or []))
+        if 'reviewed_keys' in c:
+            raw_keys = c['reviewed_keys']
+            if not isinstance(raw_keys, list) or any(not isinstance(x, str) or not x for x in raw_keys):
+                raise BindingRefused('Candidate reviewed_keys must be a list of nonempty UUID strings')
+            cleaned = sorted(set(raw_keys))
+            if cleaned:
+                c['reviewed_keys'] = cleaned
+            else:
+                c.pop('reviewed_keys', None)
         c.setdefault('stored', True)
         if not isinstance(c['stored'], bool):
             raise BindingRefused('Candidate stored state must be explicit')
@@ -274,6 +283,55 @@ def decorate_record(record: dict, manifest: dict, messages: list[dict]) -> dict:
     return out
 
 
+def _candidate_key_sets(candidates: list[dict]) -> tuple[set[str], set[str]]:
+    """Return (live_uuids, retired_reviewed_keys) across all manifest candidates."""
+    live: set[str] = set()
+    retired: set[str] = set()
+    for c in candidates:
+        uid = c['uuid']
+        live.add(uid)
+        for rk in c.get('reviewed_keys') or ():
+            if rk != uid:
+                retired.add(rk)
+    return live, retired
+
+
+def _retired_reviewed_keys(uid: str, correspondence, group: str, *, context: str) -> set[str]:
+    """Extract retired/folded subject UUIDs from a live node's sealed correspondence history; fail closed if corrupt."""
+    if correspondence is None:
+        return set()
+    from wary.graph import concept_correspondence as cc
+    try:
+        keys = cc.reviewed_keys(
+            owner.schema_dict(uuid=uid, wary_concept_correspondence=correspondence),
+            group,
+        )
+    except cc.CorrespondenceRefused as exc:
+        raise BindingRefused(f'{context}: {exc}') from exc
+    return {k for k in keys if k != uid}
+
+
+def _resolve_non_reuse(group: str, ref: str, label: str, name: str, resolution: str,
+                       live: set[str], retired: set[str]) -> tuple[str, str, str]:
+    """Resolve (uid, scope, raw_shown) for a distinct or unresolved explicit choice without resurrecting folded keys."""
+    from wary.graph import person_names, records
+    claimed = live | retired
+    raw_shown = records.canonical_name(label, name)
+    non_shareable_person = label == 'Person' and not person_names.shareable(raw_shown)
+    key = ((ref, label, raw_shown.lower()) if (resolution == 'unresolved' or non_shareable_person)
+           else records.entity_key(ref, label, raw_shown))
+    uid = records.ident(group, 'entity', *key)
+    if resolution == 'distinct' and key[0] == 'shared' and uid in claimed:
+        key = (ref, label, raw_shown.lower())
+        uid = records.ident(group, 'entity', *key)
+    scope = ref if key[0] == ref else 'shared'
+    if resolution == 'distinct' and uid in claimed:
+        raise BindingRefused('Distinct choice collides with an existing key; identity needs an explicit disambiguator')
+    if resolution == 'unresolved' and uid in retired:
+        raise BindingRefused('Unresolved entity key belongs to a reviewed folded identity; reprepare identity context before writing')
+    return uid, scope, raw_shown
+
+
 def bind(reference: dict, manifest: dict, ref: str, messages: list[dict], label: str, name: str, group: str) -> dict:
     """Resolve an explicit validated choice into an existing/precomputed identity, never a heuristic match."""
     from wary.graph import records
@@ -287,18 +345,8 @@ def bind(reference: dict, manifest: dict, ref: str, messages: list[dict], label:
             shown = records.scoped_artifact_name(ref, shown)
         raw_shown = shown
     else:
-        from wary.graph import person_names
-        raw_shown = records.canonical_name(label, name)
-        non_shareable_person = label == 'Person' and not person_names.shareable(raw_shown)
-        key = ((ref, label, raw_shown.lower()) if (resolution == 'unresolved' or non_shareable_person)
-               else records.entity_key(ref, label, raw_shown))
-        uid = records.ident(group, 'entity', *key)
-        if resolution == 'distinct' and key[0] == 'shared' and any(c['uuid'] == uid for c in manifest['candidates']):
-            key = (ref, label, raw_shown.lower())
-            uid = records.ident(group, 'entity', *key)
-        scope = ref if key[0] == ref else 'shared'
-        if resolution == 'distinct' and any(c['uuid'] == uid for c in manifest['candidates']):
-            raise BindingRefused('Distinct choice collides with an existing key; identity needs an explicit disambiguator')
+        live, retired = _candidate_key_sets(manifest['candidates'])
+        uid, scope, raw_shown = _resolve_non_reuse(group, ref, label, name, resolution, live, retired)
         shown = records.scoped_artifact_name(ref, raw_shown) if label == 'Artifact' and scope == ref else raw_shown
     decision = dict(reference, resolved_uuid=uid, resolved_name=shown, resolved_label=label, resolved_scope=scope,
                     target_stored=candidate['stored'] if candidate else False)
@@ -355,6 +403,20 @@ def extend_manifest(manifest: dict, accepted_artifact: dict, messages: list[dict
             if label == 'Artifact' and scope == ref:
                 name = records.scoped_artifact_name(ref, raw_name)
         candidate = by_id.get(uid)
+        if candidate is None:
+            reviewed_owners = [c for c in by_id.values() if uid in (c.get('reviewed_keys') or ())]
+            if reviewed_owners:
+                if reference:
+                    raise BindingRefused('Accepted subject collides with a reviewed folded identity')
+                if len(reviewed_owners) > 1:
+                    raise BindingRefused('Accepted subject matches multiple reviewed identities')
+                owner_c = reviewed_owners[0]
+                if label not in owner_c['labels']:
+                    raise BindingRefused('Accepted subject has a type-incompatible existing identity')
+                if owner_c['scope'] != scope:
+                    raise BindingRefused('Accepted subject collides with a reviewed folded identity')
+                candidate = owner_c
+                uid = owner_c['uuid']
         if candidate is not None and label not in candidate['labels']:
             raise BindingRefused('Accepted subject has a type-incompatible existing identity')
         if candidate is None:
@@ -408,6 +470,7 @@ async def collect_candidates(driver, group: str, ref: str, named_candidates=(), 
         'OR (n:Person AND toLower(split(n.name, " ")[0]) IN $words))))) '
         'OPTIONAL MATCH ()-[r:RELATES_TO {group_id: $group}]->(n) '
         'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, n.wary_scope AS scope, n.wary_aliases AS aliases, '
+        'n.wary_concept_correspondence AS correspondence, '
         'collect(DISTINCT r.wary_source_ref) AS source_refs, '
         'collect(DISTINCT CASE WHEN r.wary_source_ref = $ref THEN r.wary_evidence ELSE null END) AS evidence'),
         group=group, ref=ref, names=names, owner_names=owner_names, assistant_names=assistant_names, text=text, words=words)
@@ -432,6 +495,12 @@ async def collect_candidates(driver, group: str, ref: str, named_candidates=(), 
         is_assistant = 'Assistant' in c['labels'] and c.get('scope') == 'shared' and c['name'].casefold() in assistant_set
         if ref not in c['source_refs'] and not mentioned and c['name'] not in retrieved_people and not is_owner and not is_assistant:
             continue
+        retired = sorted(_retired_reviewed_keys(
+            c['uuid'], c.pop('correspondence', None), group,
+            context=f'Candidate {c["uuid"]} has invalid correspondence history',
+        ))
+        if retired:
+            c['reviewed_keys'] = retired
         evidence = []
         for evidence_json in c.pop('evidence', []):
             try:
@@ -453,52 +522,107 @@ async def check_targets(driver, group: str, manifest: dict, references: list[dic
     """Refuse candidate identity drift before a writer creates anything; callers retain the inventory on refusal."""
     if manifest.get('group') != group:
         raise BindingRefused('Entity inventory belongs to another destination group')
-    from wary.graph import person_names, records
+    from wary.graph import records
     candidates = {c['uuid']: c for c in manifest['candidates']}
+    live_candidates, retired_candidates = _candidate_key_sets(manifest['candidates'])
     selected = {r['candidate_uuid'] for r in references if r['resolution'] == 'reuse'}
     if selected - set(candidates):
         raise BindingRefused('Entity binding names an unknown target at write preflight')
     distinct = {}
+    distinct_scopes = {}
+    unresolved = {}
+    unresolved_scopes = {}
     for r in references:
-        if r['resolution'] == 'distinct':
-            shown = records.canonical_name(r['label'], r['mention'])
-            non_shareable_person = r['label'] == 'Person' and not person_names.shareable(shown)
-            key = ((manifest['source_ref'], r['label'], shown.lower()) if non_shareable_person
-                   else records.entity_key(manifest['source_ref'], r['label'], shown))
-            uid = records.ident(group, 'entity', *key)
-            if key[0] == 'shared' and uid in candidates:
-                key = (manifest['source_ref'], r['label'], shown.lower())
-                uid = records.ident(group, 'entity', *key)
+        res = r['resolution']
+        if res == 'distinct':
+            uid, scope, _ = _resolve_non_reuse(
+                group, manifest['source_ref'], r['label'], r['mention'], 'distinct',
+                live_candidates, retired_candidates,
+            )
             distinct.setdefault(uid, []).append(r)
-    if not selected and not distinct:
+            distinct_scopes[uid] = scope
+        elif res == 'unresolved':
+            uid, scope, _ = _resolve_non_reuse(
+                group, manifest['source_ref'], r['label'], r['mention'], 'unresolved',
+                live_candidates, retired_candidates,
+            )
+            unresolved.setdefault(uid, []).append(r)
+            unresolved_scopes[uid] = scope
+    if not selected and not distinct and not unresolved:
         return
     expected = {c['uuid']: c for c in manifest['candidates'] if c['uuid'] in selected}
-    rows, _, _ = await driver.execute_query(
-        owner.schema_text('MATCH (n:Entity {group_id: $group}) WHERE n.uuid IN $uuids RETURN n.uuid AS uuid, n.name AS name, '
-        'labels(n) AS labels, n.wary_scope AS scope, n.wary_entity_bindings AS bindings'),
-        group=group, uuids=sorted(selected | set(distinct)))
+    unstored_selected = {uid for uid, c in expected.items() if not c['stored']}
+    uuids = sorted(selected | set(distinct))
+    if distinct or unresolved or unstored_selected:
+        corr_labels = sorted(
+            {r['label'] for refs in distinct.values() for r in refs}
+            | {r['label'] for refs in unresolved.values() for r in refs}
+            | {lbl for uid in unstored_selected for lbl in set(expected[uid]['labels']) - {'Entity'}}
+        )
+        corr_scopes = sorted(
+            set(distinct_scopes.values())
+            | set(unresolved_scopes.values())
+            | {expected[uid]['scope'] for uid in unstored_selected}
+            | {'shared'}
+        )
+        rows, _, _ = await driver.execute_query(
+            owner.schema_text(
+                'MATCH (n:Entity {group_id: $group}) WHERE n.uuid IN $uuids '
+                'OR (n.wary_concept_correspondence IS NOT NULL AND n.wary_scope IN $scopes '
+                'AND any(l IN labels(n) WHERE l IN $labels)) '
+                'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, n.wary_scope AS scope, '
+                'n.wary_entity_bindings AS bindings, n.wary_concept_correspondence AS correspondence'
+            ),
+            group=group, uuids=uuids, scopes=corr_scopes, labels=corr_labels,
+        )
+    else:
+        rows, _, _ = await driver.execute_query(
+            owner.schema_text(
+                'MATCH (n:Entity {group_id: $group}) WHERE n.uuid IN $uuids '
+                'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, n.wary_scope AS scope, '
+                'n.wary_entity_bindings AS bindings, n.wary_concept_correspondence AS correspondence'
+            ),
+            group=group, uuids=uuids,
+        )
+    rows = list(rows)
     seen = set()
+    folded_keys = set()
     for row in rows:
-        if row['uuid'] in seen:
+        uid = row['uuid']
+        if uid in seen:
             raise BindingRefused('Entity binding target is ambiguous at write preflight')
-        seen.add(row['uuid'])
-        if row['uuid'] in distinct:
+        seen.add(uid)
+        folded_keys.update(_retired_reviewed_keys(
+            uid, row.get('correspondence'), group,
+            context='Stored correspondence history requires repair before writing',
+        ))
+    if any(uid in folded_keys for uid in distinct):
+        raise BindingRefused('Distinct entity key belongs to a reviewed folded identity; reprepare identity context before writing')
+    if any(uid in folded_keys for uid in unresolved):
+        raise BindingRefused('Unresolved entity key belongs to a reviewed folded identity; reprepare identity context before writing')
+    if any(uid in folded_keys for uid in unstored_selected):
+        raise BindingRefused('Entity binding target belongs to a reviewed folded identity; reprepare identity context before writing')
+    for row in rows:
+        uid = row['uuid']
+        if uid in distinct:
             try:
                 receipts = json.loads(row.get('bindings') or '[]')
             except (TypeError, ValueError):
                 raise BindingRefused('Occupied distinct identity has unreadable binding provenance') from None
             if not isinstance(receipts, list) or any(not any(isinstance(old, dict) and
                     all(old.get(k) == v for k, v in ref.items()) for old in receipts)
-                    for ref in distinct[row['uuid']]):
+                    for ref in distinct[uid]):
                 raise BindingRefused('Distinct entity key became occupied; reprepare identity context before writing')
             continue  # Exact original decision receipts permit unchanged replay; no name-based reuse occurred.
-        c = expected.get(row['uuid'])
+        if uid not in selected:
+            continue  # Correspondence-only row inspected above; not a selected reuse target.
+        c = expected.get(uid)
         valid_names = {c['name']} if c is not None else set()
         if c is not None and 'Artifact' in row['labels'] and c['scope'] != 'shared':
             valid_names.add(records.scoped_artifact_name(c['scope'], c['name']))
         if (c is None or row['scope'] != c['scope'] or row['name'] not in valid_names
                 or set(row['labels']) - {'Entity'} != set(c['labels']) - {'Entity'}):
-            raise BindingRefused(f'Entity binding target changed since preparation: {row["uuid"]}')
+            raise BindingRefused(f'Entity binding target changed since preparation: {uid}')
     if any(c['stored'] and uid not in seen for uid, c in expected.items()):
         raise BindingRefused('Entity binding target is missing at write preflight')
 

@@ -889,6 +889,7 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
         return dict(status='noop', already_linked=already_linked)
     exec_decisions = pending
     manifest = cc.make_manifest(fold_mod.GROUP, snapshots, sources, topology)
+    validated_nodes = cc.validate_manifest(manifest, sources)
 
     merges = {d['node_uuid']: d['target_uuid'] for d in exec_decisions if d['action'] == 'merge'}
     retire_self_uuids = []
@@ -922,6 +923,7 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
                 decided_by=reviewer,
                 survivor_uuid=target,
                 evidence=spans,
+                _validated_nodes=validated_nodes,
             ))
             reconcile_witnesses[cc_decisions[-1]['ruling_id']] = witnesses
         elif act in {'keep', 'link'}:
@@ -935,6 +937,7 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
                     meaning=meaning,
                     evidence=spans,
                     reviewer=reviewer,
+                    _validated_nodes=validated_nodes,
                 ))
                 reconcile_witnesses[operations[-1]['operation_id']] = witnesses
             if act == 'link' and target:
@@ -961,6 +964,7 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
                     target_uuid=target,
                     evidence=spans,
                     reviewer=reviewer,
+                    _validated_nodes=validated_nodes,
                 ))
                 reconcile_witnesses[operations[-1]['operation_id']] = witnesses
 
@@ -1433,7 +1437,9 @@ def _stage_locked(
                     raw_reason=outcome['reason'],
                 ))
             elif outcome['status'] == 'ready':
-                ready_bundles.append(dict(packet=pmeta, **outcome))
+                # Drop per-packet effect_plan (which retains full 14k+ PART_OF topology copies)
+                # once isolation validation succeeds; the unified batch builds the staged plan.
+                ready_bundles.append(dict(packet=pmeta, **{k: v for k, v in outcome.items() if k != 'effect_plan'}))
 
         for ex in prior_exceptions.values():
             pid = ex.get('packet_id')

@@ -438,7 +438,8 @@ def write_scoring(folder: Path, rows_all: dict) -> None:
 
 
 def cmd_run(a) -> None:
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     for suffix in ('LEDGER', 'BUDGET_DOLLARS'):
         if not owner.env(suffix):
             raise SystemExit(f'WARY_{suffix} is not set; the run states its own ledger and cap')
@@ -486,7 +487,8 @@ def cmd_run(a) -> None:
 def cmd_review(a) -> None:
     """Review the stored records of a finished run folder with a second model: a new folder, <base>+review-<reviewer>,
     in the same shape, with every rejected record listed (with the reviewer's reason) in the artifact and run.json."""
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     base = OUT_ROOT / a.base
     folder = OUT_ROOT / f'{a.base}+review-{a.reviewer}'
     folder.mkdir(parents=True, exist_ok=True)
@@ -532,7 +534,8 @@ def cmd_review(a) -> None:
 def cmd_stage(a) -> None:
     """The pipeline entry: one source's prepared messages in, DIR/standing/<source>/accepted.json out. Skipped when
     accepted.json is there, so a resumed run never pays twice."""
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     _, messages = load_messages(a.messages)
     pin = prep.prepared_pin(a.messages, a.ref, messages)
     # The pipeline's folder name for the source (wary.extract.ingest name(): 80 characters), which combine_layers reads.

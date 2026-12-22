@@ -6,6 +6,7 @@ Original node/edge snapshots and all evidence remain in the manifest/receipts.
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 from collections import deque
@@ -129,31 +130,91 @@ def _check_seal(row, field):
         raise CorrespondenceRefused(f'{field} changed')
 
 
+_MANIFEST_KEYS = frozenset({'contract', 'group', 'nodes', 'sources', 'relationships', 'manifest_digest'})
+_SOURCE_PIN_KEYS = frozenset({'source_ref', 'source_digest', 'source_native_ids'})
+
+
+def _clone_value(value):
+    """Fast deep clone for JSON-shaped data; falls back to copy.deepcopy for other types."""
+    t = type(value)
+    if t is str or t is int or t is bool or value is None or t is float:
+        return value
+    if t is dict:
+        return {k: _clone_value(v) for k, v in value.items()}
+    if t is list:
+        return [_clone_value(v) for v in value]
+    return copy.deepcopy(value)
+
+
+def _validate_node(node, group: str, scope_key: str) -> str:
+    if not isinstance(node, dict):
+        raise CorrespondenceRefused('Nodes require unique UUIDs and exact group/name/scope/labels')
+    raw_props = node.get('properties')
+    props = raw_props if isinstance(raw_props, dict) else ({} if not raw_props else None)
+    uid = node.get('uuid')
+    labels = node.get('labels')
+    if (props is None or not isinstance(uid, str) or not uid or props.get('uuid') != uid
+            or props.get('group_id') != group or not props.get('name') or not props.get(scope_key)
+            or not isinstance(labels, list) or not labels or any(not isinstance(v, str) for v in labels)):
+        raise CorrespondenceRefused('Nodes require unique UUIDs and exact group/name/scope/labels')
+    return uid
+
+
+def _validate_relationship(edge) -> str:
+    if (not isinstance(edge, dict) or not edge.get('uuid') or not edge.get('type')
+            or not edge.get('source') or not edge.get('target')):
+        raise CorrespondenceRefused('Relationships require unique UUID/type/endpoints')
+    return edge['uuid']
+
+
+def _find_edge_by_uuid(relationships: list[dict], edge_uuid) -> dict | None:
+    """Locate one edge by exact UUID in a validated sorted relationships list (O(log E))."""
+    if not edge_uuid:
+        return None
+    try:
+        idx = bisect.bisect_left(relationships, edge_uuid, key=lambda e: e['uuid'])
+    except TypeError:
+        matches = [e for e in relationships if e.get('uuid') == edge_uuid]
+        return matches[0] if len(matches) == 1 else None
+    if idx < len(relationships) and relationships[idx]['uuid'] == edge_uuid:
+        if idx + 1 < len(relationships) and relationships[idx + 1]['uuid'] == edge_uuid:
+            return None
+        return relationships[idx]
+    return None
+
+
+def _resolve_manifest_nodes(manifest: dict, sources: dict[str, list[dict]],
+                            _validated_nodes: dict | None = None) -> dict:
+    if _validated_nodes is None:
+        return validate_manifest(manifest, sources)
+    if not isinstance(_validated_nodes, dict):
+        raise CorrespondenceRefused('Validated node inventory must be a dict')
+    return _validated_nodes
+
+
 def make_manifest(group: str, nodes: list[dict], sources: dict[str, list[dict]],
                   relationships: list[dict] | None = None) -> dict:
     """Pin exact graph inventory and selected native messages; caller supplies real snapshots."""
     if not isinstance(group, str) or not group or not nodes or not sources:
         raise CorrespondenceRefused('Group, node inventory and native sources are required')
+    scope_key = owner.prop('scope')
     seen = set()
     for node in nodes:
-        props = node.get('properties') or {}
-        uid = node.get('uuid')
-        if (not isinstance(uid, str) or not uid or uid in seen or props.get('uuid') != uid
-                or props.get('group_id') != group or not props.get('name') or not props.get(owner.prop('scope'))
-                or not node.get('labels') or any(not isinstance(v, str) for v in node['labels'])):
+        uid = _validate_node(node, group, scope_key)
+        if uid in seen:
             raise CorrespondenceRefused('Nodes require unique UUIDs and exact group/name/scope/labels')
         seen.add(uid)
     pins = {ref: dict(source_ref=ref, source_digest=eb.source_digest(ref, messages),
                       source_native_ids=[m.get('id') or m.get('native_id') for m in messages])
             for ref, messages in sorted(sources.items())}
-    edges = copy.deepcopy(relationships or [])
+    edges = _clone_value(relationships) if relationships else []
     edge_ids = set()
     for edge in edges:
-        if (not edge.get('uuid') or edge['uuid'] in edge_ids or not edge.get('type')
-                or not edge.get('source') or not edge.get('target')):
+        eid = _validate_relationship(edge)
+        if eid in edge_ids:
             raise CorrespondenceRefused('Relationships require unique UUID/type/endpoints')
-        edge_ids.add(edge['uuid'])
-    return _seal(dict(contract=CONTRACT, group=group, nodes=sorted(copy.deepcopy(nodes), key=lambda n: n['uuid']),
+        edge_ids.add(eid)
+    return _seal(dict(contract=CONTRACT, group=group, nodes=sorted(_clone_value(nodes), key=lambda n: n['uuid']),
                       sources=pins, relationships=sorted(edges, key=lambda e: e['uuid'])), 'manifest_digest')
 
 
@@ -161,26 +222,73 @@ def validate_manifest(manifest: dict, sources: dict[str, list[dict]]) -> dict:
     _check_seal(manifest, 'manifest_digest')
     if manifest.get('contract') != CONTRACT:
         raise CorrespondenceRefused('Unknown correspondence contract')
-    selected = {}
+    manifest_sources = manifest.get('sources')
+    if not isinstance(manifest_sources, dict):
+        raise CorrespondenceRefused('Native source changed or missing: sources must be a mapping')
+    sources_mismatch = False
     try:
-        for ref, pin in manifest['sources'].items():
-            selected[ref] = eb.pinned_messages(pin, sources[ref])
-    except (KeyError, eb.BindingRefused) as exc:
+        for ref, pin in manifest_sources.items():
+            msgs = sources[ref]
+            if (not isinstance(pin, dict) or set(pin.keys()) != _SOURCE_PIN_KEYS
+                    or pin['source_ref'] != ref or not isinstance(pin['source_native_ids'], list)):
+                sources_mismatch = True
+                continue
+            eb.pinned_messages(pin, msgs)
+    except (KeyError, TypeError, eb.BindingRefused) as exc:
         raise CorrespondenceRefused(f'Native source changed or missing: {exc}') from exc
-    rebuilt = make_manifest(manifest['group'], manifest['nodes'], selected, manifest['relationships'])
-    if rebuilt != manifest:
+    if set(manifest.keys()) != _MANIFEST_KEYS:
         raise CorrespondenceRefused('Inventory is not its validated representation')
-    return {node['uuid']: node for node in manifest['nodes']}
+    group = manifest['group']
+    nodes = manifest['nodes']
+    relationships = manifest['relationships']
+    if not isinstance(group, str) or not group or not isinstance(nodes, list) or not nodes or not manifest_sources:
+        raise CorrespondenceRefused('Group, node inventory and native sources are required')
+    if not isinstance(relationships, list):
+        raise CorrespondenceRefused('Inventory is not its validated representation')
+    scope_key = owner.prop('scope')
+    nodes_by_uuid = {}
+    prev_uid = None
+    unsorted = False
+    for node in nodes:
+        uid = _validate_node(node, group, scope_key)
+        if uid in nodes_by_uuid:
+            raise CorrespondenceRefused('Nodes require unique UUIDs and exact group/name/scope/labels')
+        if prev_uid is not None and uid < prev_uid:
+            unsorted = True
+        prev_uid = uid
+        nodes_by_uuid[uid] = node
+    edge_ids = set()
+    prev_eid = None
+    for edge in relationships:
+        eid = _validate_relationship(edge)
+        if eid in edge_ids:
+            raise CorrespondenceRefused('Relationships require unique UUID/type/endpoints')
+        if prev_eid is not None:
+            try:
+                if eid < prev_eid:
+                    unsorted = True
+            except TypeError as exc:
+                raise CorrespondenceRefused('Inventory is not its validated representation') from exc
+        prev_eid = eid
+        edge_ids.add(eid)
+    if sources_mismatch or unsorted:
+        raise CorrespondenceRefused('Inventory is not its validated representation')
+    return nodes_by_uuid
 
 
 def _evidence(evidence: list[dict], manifest: dict, sources: dict[str, list[dict]], decided_by: str) -> list[dict]:
     spans = []
+    pinned_by_ref = {}
+    is_owner = None
     for e in evidence:
         ref, native_id, quote = e.get('source_ref'), e.get('native_id'), e.get('quote')
         if ref not in manifest['sources'] or not isinstance(quote, str) or not quote:
             raise CorrespondenceRefused('Ruling requires a pinned native source and nonempty exact quote')
-        selected = eb.pinned_messages(manifest['sources'][ref], sources[ref])
-        by_id, _ = eb._native(selected)
+        by_id = pinned_by_ref.get(ref)
+        if by_id is None:
+            selected = eb.pinned_messages(manifest['sources'][ref], sources[ref])
+            by_id, _ = eb._native(selected)
+            pinned_by_ref[ref] = by_id
         message = by_id.get(native_id)
         if message is None:
             raise CorrespondenceRefused('Ruling native message is absent from the pinned source')
@@ -192,8 +300,11 @@ def _evidence(evidence: list[dict], manifest: dict, sources: dict[str, list[dict
             start = text.index(quote)
         if type(start) is not int or start < 0 or text[start:start + len(quote)] != quote:
             raise CorrespondenceRefused('Ruling quote/character span does not match its native source')
-        if owner.is_owner_name(decided_by) and message.get('role') != 'user':
-            raise CorrespondenceRefused(f'An owner ({decided_by}) ruling must cite a native user turn')
+        if message.get('role') != 'user':
+            if is_owner is None:
+                is_owner = owner.is_owner_name(decided_by)
+            if is_owner:
+                raise CorrespondenceRefused(f'An owner ({decided_by}) ruling must cite a native user turn')
         span = dict(source_ref=ref, source_digest=eb.source_digest(ref, [message]),
                     native_id=native_id, role=message.get('role'), start=start, end=start + len(quote), quote=quote)
         if span not in spans:
@@ -205,8 +316,9 @@ def _evidence(evidence: list[dict], manifest: dict, sources: dict[str, list[dict
 
 def prepare_decision(manifest: dict, sources: dict[str, list[dict]], *, subjects: list[str], resolution: str,
                      scope: str, meaning: str, decided_by: str, survivor_uuid: str | None = None,
-                     evidence: list[dict], part_uuid: str | None = None, whole_uuid: str | None = None) -> dict:
-    nodes = validate_manifest(manifest, sources)
+                     evidence: list[dict], part_uuid: str | None = None, whole_uuid: str | None = None,
+                     _validated_nodes: dict | None = None) -> dict:
+    nodes = _resolve_manifest_nodes(manifest, sources, _validated_nodes)
     if (resolution not in RESOLUTIONS or not isinstance(scope, str) or not scope.strip()
             or not isinstance(meaning, str) or not meaning.strip() or not decided_by):
         raise CorrespondenceRefused('Explicit resolution, scoped meaning and reviewer are required')
@@ -229,7 +341,7 @@ def prepare_decision(manifest: dict, sources: dict[str, list[dict]], *, subjects
     out = dict(contract=CONTRACT, ruling_id='concept:' + eb._digest(anchor), group=manifest['group'],
                manifest_digest=manifest['manifest_digest'], subjects=sorted(subjects), resolution=resolution,
                scope=scope, meaning=meaning, decided_by=decided_by, evidence=spans,
-               node_snapshots=[copy.deepcopy(nodes[uid]) for uid in sorted(subjects)])
+               node_snapshots=[_clone_value(nodes[uid]) for uid in sorted(subjects)])
     if resolution == 'same':
         out['survivor_uuid'] = survivor_uuid
     if resolution == 'part':
@@ -237,11 +349,13 @@ def prepare_decision(manifest: dict, sources: dict[str, list[dict]], *, subjects
     return _seal(out, 'receipt_digest')
 
 
-def validate_decision(decision: dict, manifest: dict, sources: dict[str, list[dict]]) -> dict:
+def validate_decision(decision: dict, manifest: dict, sources: dict[str, list[dict]], *,
+                      _validated_nodes: dict | None = None) -> dict:
     _check_seal(decision, 'receipt_digest')
     rebuilt = prepare_decision(manifest, sources, **{k: decision[k] for k in
         ('subjects', 'resolution', 'scope', 'meaning', 'decided_by', 'evidence')},
-        survivor_uuid=decision.get('survivor_uuid'), part_uuid=decision.get('part_uuid'), whole_uuid=decision.get('whole_uuid'))
+        survivor_uuid=decision.get('survivor_uuid'), part_uuid=decision.get('part_uuid'),
+        whole_uuid=decision.get('whole_uuid'), _validated_nodes=_validated_nodes)
     # Original inventory provenance stays immutable. A refreshed inventory may add sources/nodes,
     # but the exact selected node snapshots and native ruling messages must remain the same.
     refreshed = dict(rebuilt, manifest_digest=decision.get('manifest_digest'))
@@ -251,20 +365,15 @@ def validate_decision(decision: dict, manifest: dict, sources: dict[str, list[di
     return decision
 
 
-def prepare_plan(manifest: dict, sources: dict[str, list[dict]], decisions: list[dict],
-                 previous: list[dict] | None = None, *,
-                 retire_self_part_of_uuids: list[str] | tuple[str, ...] = ()) -> dict:
-    """Return ready UUID groups or visible blockers. No executable mapping escapes a blocked plan.
-
-    Previous receipts carry established canonical choices when new evidence joins a component.
-    A refreshed inventory may add sources/nodes. Their original node snapshots and cited native
-    messages must still match; changed identity snapshots require explicit review.
-    """
-    nodes = validate_manifest(manifest, sources)
+def _prepare_plan_core(manifest: dict, sources: dict[str, list[dict]], decisions: list[dict],
+                       previous: list[dict] | None = None, *,
+                       retire_self_part_of_uuids: list[str] | tuple[str, ...] = (),
+                       _validated_nodes: dict | None = None) -> dict:
+    nodes = _resolve_manifest_nodes(manifest, sources, _validated_nodes)
     old = previous or []
     all_decisions = {}
     for d in [*old, *decisions]:
-        validate_decision(d, manifest, sources)
+        validate_decision(d, manifest, sources, _validated_nodes=nodes)
         if d['ruling_id'] in all_decisions and all_decisions[d['ruling_id']] != d:
             raise CorrespondenceRefused('One native ruling has conflicting immutable receipts')
         all_decisions[d['ruling_id']] = d
@@ -283,11 +392,15 @@ def prepare_plan(manifest: dict, sources: dict[str, list[dict]], decisions: list
     components = {}
     for uid in nodes:
         components.setdefault(root(uid), []).append(uid)
+    same_by_root = {}
+    for d in rows:
+        if d['resolution'] == 'same':
+            same_by_root.setdefault(root(d['subjects'][0]), []).append(d)
     conflicts, groups, mapping = [], [], {}
-    for members in components.values():
+    for comp_root, members in components.items():
         if len(members) < 2:
             continue
-        same = [d for d in rows if d['resolution'] == 'same' and set(d['subjects']) <= set(members)]
+        same = same_by_root.get(comp_root, [])
         # Every reviewed survivor must agree, including the earlier canonical choice.
         survivors = {d['survivor_uuid'] for d in same}
         labels = {tuple(sorted(set(nodes[uid]['labels']) - {'Entity'})) for uid in members}
@@ -310,6 +423,9 @@ def prepare_plan(manifest: dict, sources: dict[str, list[dict]], decisions: list
     allowed_retire_self = set(retire_self_part_of_uuids or ())
     retired_self = []
     adjacency = {}
+    contract_key = owner.prop('contract')
+    project_contract = owner.contract('project')
+    source_ref_key = owner.prop('source_ref')
     for edge in manifest['relationships']:
         a, b = mapping.get(edge['source'], edge['source']), mapping.get(edge['target'], edge['target'])
         props = edge.get('properties') or {}
@@ -317,20 +433,27 @@ def prepare_plan(manifest: dict, sources: dict[str, list[dict]], decisions: list
         if name != 'PART_OF':
             continue
         if a == b and (a, b) != (edge['source'], edge['target']):
-            if edge['uuid'] in allowed_retire_self and props.get(owner.prop('contract')) == owner.contract('project'):
+            if edge['uuid'] in allowed_retire_self and props.get(contract_key) == project_contract:
                 retired_self.append(edge['uuid'])
                 continue
             conflicts.append(dict(kind='self-PART_OF', edge_uuid=edge['uuid'], source=edge['source'], target=edge['target'],
-                                  source_ref=props.get(owner.prop('source_ref')), after=a))
+                                  source_ref=props.get(source_ref_key), after=a))
         adjacency.setdefault(a, []).append((b, edge))
     # Check a return path for every remapped edge. One DFS back-edge per component can miss a
     # second cycle involving the changed endpoint when an unrelated cycle already exists.
+    # Memoize the incremental BFS state per distinct target `b` so mega-hubs with many incoming
+    # remapped edges reuse the exact same BFS discovery tree and predecessor order.
     seen_cycles = set()
+    bfs_cache = {}
     for a, outgoing in adjacency.items():
         for b, changed in outgoing:
             if a == b or not (changed['source'] in mapping or changed['target'] in mapping):
                 continue
-            pending, predecessor = deque([b]), {b: None}
+            state = bfs_cache.get(b)
+            if state is None:
+                state = (deque([b]), {b: None})
+                bfs_cache[b] = state
+            pending, predecessor = state
             while pending and a not in predecessor:
                 for target, edge in adjacency.get(pending.popleft(), []):
                     if target not in predecessor:
@@ -347,32 +470,59 @@ def prepare_plan(manifest: dict, sources: dict[str, list[dict]], decisions: list
             if key not in seen_cycles:
                 seen_cycles.add(key)
                 conflicts.append(dict(kind='PART_OF-cycle', edge_uuids=[e['uuid'] for e in trail],
-                                      source_refs=[(e.get('properties') or {}).get(owner.prop('source_ref')) for e in trail]))
-    out_plan = dict(contract=CONTRACT, group=manifest['group'], manifest=copy.deepcopy(manifest), decisions=rows,
+                                      source_refs=[(e.get('properties') or {}).get(source_ref_key) for e in trail]))
+    out_plan = dict(contract=CONTRACT, group=manifest['group'], decisions=rows,
                     status='blocked' if conflicts else 'ready', same_groups=[] if conflicts else groups,
                     mapping={} if conflicts else mapping, nonmerges=[d for d in rows if d['resolution'] != 'same'],
                     conflicts=conflicts)
     if allowed_retire_self:
         out_plan['retired_self_part_of_uuids'] = sorted(retired_self) if not conflicts else sorted(allowed_retire_self)
+    return out_plan
+
+
+def prepare_plan(manifest: dict, sources: dict[str, list[dict]], decisions: list[dict],
+                 previous: list[dict] | None = None, *,
+                 retire_self_part_of_uuids: list[str] | tuple[str, ...] = (),
+                 _validated_nodes: dict | None = None) -> dict:
+    """Return ready UUID groups or visible blockers. No executable mapping escapes a blocked plan.
+
+    Previous receipts carry established canonical choices when new evidence joins a component.
+    A refreshed inventory may add sources/nodes. Their original node snapshots and cited native
+    messages must still match; changed identity snapshots require explicit review.
+    """
+    out_plan = _prepare_plan_core(manifest, sources, decisions, previous=previous,
+                                  retire_self_part_of_uuids=retire_self_part_of_uuids,
+                                  _validated_nodes=_validated_nodes)
+    out_plan['manifest'] = _clone_value(manifest)
     return _seal(out_plan, 'plan_digest')
 
 
-def validate_plan(plan: dict, sources: dict[str, list[dict]]) -> dict:
+def validate_plan(plan: dict, sources: dict[str, list[dict]], *,
+                  _validated_nodes: dict | None = None) -> dict:
     _check_seal(plan, 'plan_digest')
-    rebuilt = prepare_plan(plan['manifest'], sources, plan['decisions'],
-                           retire_self_part_of_uuids=plan.get('retired_self_part_of_uuids', ()))
-    if rebuilt != plan:
+    if not isinstance(plan.get('manifest'), dict) or not isinstance(plan.get('decisions'), list):
         raise CorrespondenceRefused('Plan differs from its source-backed preparation')
+    expected = _prepare_plan_core(
+        plan['manifest'], sources, plan['decisions'],
+        retire_self_part_of_uuids=plan.get('retired_self_part_of_uuids', ()),
+        _validated_nodes=_validated_nodes,
+    )
+    if set(plan.keys()) != set(expected.keys()) | {'manifest', 'plan_digest'}:
+        raise CorrespondenceRefused('Plan differs from its source-backed preparation')
+    for key, value in expected.items():
+        if plan[key] != value:
+            raise CorrespondenceRefused('Plan differs from its source-backed preparation')
     return plan
 
 
-def _operation_inventory(manifest, sources, subjects, *, allow_person=False):
+def _operation_inventory(manifest, sources, subjects, *, allow_person=False,
+                         _validated_nodes: dict | None = None):
     """Reviewed effects name existing, exactly typed nodes, never a guessed name."""
     from wary.extract import memory_model
-    nodes = validate_manifest(manifest, sources)
+    nodes = _resolve_manifest_nodes(manifest, sources, _validated_nodes)
     if not subjects or len(set(subjects)) != len(subjects) or set(subjects) - set(nodes):
         raise CorrespondenceRefused('Operation requires distinct existing inventory UUIDs')
-    selected = [copy.deepcopy(nodes[uid]) for uid in sorted(subjects)]
+    selected = [_clone_value(nodes[uid]) for uid in sorted(subjects)]
     for node in selected:
         kinds = set(node['labels']) - {'Entity'}
         allowed = set(memory_model.ENTITY_TYPES) - (set() if allow_person else {'Person'})
@@ -400,15 +550,15 @@ def _operation_receipt(manifest, *, operation, subjects, reviewer, evidence, **p
 def _property_evidence(spans, manifest, sources, reviewer, target_uuid):
     """Keep exact native spans distinct when they cite different pinned graph edges."""
     checked = []
+    relationships = manifest['relationships']
     for span in spans:
         for evidence in _evidence([span], manifest, sources, reviewer):
             evidence['match'] = 'exact'
             if 'edge_uuid' in span:
                 edge_uuid = span['edge_uuid']
-                edges = [edge for edge in manifest['relationships'] if edge['uuid'] == edge_uuid]
-                if len(edges) != 1:
+                edge = _find_edge_by_uuid(relationships, edge_uuid)
+                if edge is None:
                     raise CorrespondenceRefused('Property origin requires one pinned edge')
-                edge = edges[0]
                 props = edge.get('properties') or {}
                 episodes = props.get('episodes', [])
                 if (edge['type'] != 'RELATES_TO' or props.get('uuid') != edge_uuid
@@ -437,7 +587,8 @@ def _property_evidence(spans, manifest, sources, reviewer, target_uuid):
     return sorted(checked, key=lambda e: (e['source_ref'], e['native_id'], e['start'], e.get('edge_uuid', '')))
 
 
-def prepare_property_operation(manifest, sources, *, target_uuid, attributes, attribute_evidence, reviewer):
+def prepare_property_operation(manifest, sources, *, target_uuid, attributes, attribute_evidence, reviewer,
+                               _validated_nodes: dict | None = None):
     """Seal a reviewed field patch; this is neither a write nor execution authority.
 
     The executor uses the shared writer's additive/conflict rules against its full
@@ -445,7 +596,8 @@ def prepare_property_operation(manifest, sources, *, target_uuid, attributes, at
     semantic reading; the named reviewer owns that reading.
     """
     from wary.graph import graph_write
-    nodes = _operation_inventory(manifest, sources, [target_uuid], allow_person=True)
+    nodes = _operation_inventory(manifest, sources, [target_uuid], allow_person=True,
+                                 _validated_nodes=_validated_nodes)
     label = next(iter(set(nodes[0]['labels']) - {'Entity'}))
     try:
         values = graph_write.attributes(label, attributes)
@@ -464,9 +616,10 @@ def prepare_property_operation(manifest, sources, *, target_uuid, attributes, at
         attributes=values, attribute_evidence=checked)
 
 
-def prepare_retitle_operation(manifest, sources, *, target_uuid, new_name, meaning, evidence, reviewer):
+def prepare_retitle_operation(manifest, sources, *, target_uuid, new_name, meaning, evidence, reviewer,
+                              _validated_nodes: dict | None = None):
     """Seal a reviewed rename of an existing non-Person node; preserves prior name in aliases."""
-    nodes = _operation_inventory(manifest, sources, [target_uuid])
+    nodes = _operation_inventory(manifest, sources, [target_uuid], _validated_nodes=_validated_nodes)
     old_name = nodes[0]['properties']['name']
     if not isinstance(new_name, str) or not new_name.strip() or new_name != new_name.strip():
         raise CorrespondenceRefused('Retitle requires a trimmed nonempty new_name')
@@ -481,10 +634,12 @@ def prepare_retitle_operation(manifest, sources, *, target_uuid, new_name, meani
 
 
 def prepare_part_operation(manifest, sources, *, source_uuid, target_uuid, evidence,
-                           structural_witnesses=(), structural_sources=None, reviewer):
+                           structural_witnesses=(), structural_sources=None, reviewer,
+                           _validated_nodes: dict | None = None):
     """Reviewed directed containment: Artifact-to-Artifact or Entity-to-Project/Topic."""
     import hashlib
-    nodes = _operation_inventory(manifest, sources, [source_uuid, target_uuid])
+    nodes = _operation_inventory(manifest, sources, [source_uuid, target_uuid],
+                                 _validated_nodes=_validated_nodes)
     by_id = {n['uuid']: n for n in nodes}
     both_artifacts = all(set(n['labels']) == {'Entity', 'Artifact'} for n in nodes)
     if not both_artifacts and not ({'Project', 'Topic'} & set(by_id[target_uuid]['labels'])):
@@ -519,14 +674,15 @@ def prepare_part_operation(manifest, sources, *, source_uuid, target_uuid, evide
         source_time_known=False, authorship='reviewed structural relationship; no owner authorship or adoption')
 
 
-def prepare_edge_property_operation(manifest, sources, *, edge_uuid, attributes, attribute_evidence, reviewer):
+def prepare_edge_property_operation(manifest, sources, *, edge_uuid, attributes, attribute_evidence, reviewer,
+                                    _validated_nodes: dict | None = None):
     """Seal typed additions to one exact existing relationship; no mutation or approval."""
     from wary.graph import graph_write
-    nodes = validate_manifest(manifest, sources)
-    matches = [e for e in manifest['relationships'] if e['uuid'] == edge_uuid]
-    if len(matches) != 1:
+    nodes = _resolve_manifest_nodes(manifest, sources, _validated_nodes)
+    matched = _find_edge_by_uuid(manifest['relationships'], edge_uuid)
+    if matched is None:
         raise CorrespondenceRefused('Edge operation requires one existing relationship')
-    edge = copy.deepcopy(matches[0])
+    edge = _clone_value(matched)
     props = edge.get('properties') or {}
     if (edge['type'] != 'RELATES_TO' or not isinstance(edge.get('types'), dict) or set(edge['types']) != set(props) or
             props.get('uuid') != edge_uuid or
@@ -550,7 +706,7 @@ def prepare_edge_property_operation(manifest, sources, *, edge_uuid, attributes,
     evidence = sorted({(e['source_ref'], e['native_id'], e['start'], e['end']):e
                        for spans in checked.values() for e in spans}.values(),
                       key=lambda e: (e['source_ref'], e['native_id'], e['start']))
-    subjects = [copy.deepcopy(nodes[u]) for u in sorted((edge['source'], edge['target']))]
+    subjects = [_clone_value(nodes[u]) for u in sorted((edge['source'], edge['target']))]
     receipt = _operation_receipt(manifest, operation='edge_property_patch', subjects=subjects,
         reviewer=reviewer, evidence=evidence, edge_uuid=edge_uuid, edge_snapshot=edge,
         attributes=values, attribute_evidence=checked)
@@ -559,35 +715,90 @@ def prepare_edge_property_operation(manifest, sources, *, edge_uuid, attributes,
     return _seal({k:v for k,v in receipt.items() if k != 'receipt_digest'}, 'receipt_digest')
 
 
-def validate_operation(operation, manifest, sources, *, structural_sources=None):
+def validate_operation(operation, manifest, sources, *, structural_sources=None,
+                       _validated_nodes: dict | None = None):
     """Rebuild every field from pinned native/cache input before any effect planning."""
     _check_seal(operation, 'receipt_digest')
-    current = validate_manifest(manifest, sources)
-    original = {n['uuid']:n for n in operation['node_snapshots']}
+    current = _resolve_manifest_nodes(manifest, sources, _validated_nodes)
+    original = {n['uuid']: n for n in operation['node_snapshots']}
     if not original or set(original) - set(current):
         raise CorrespondenceRefused('Reviewed operation subjects are absent from current inventory')
+    group = manifest['group']
+    scope_key = owner.prop('scope')
+    for uid, node in original.items():
+        if _validate_node(node, group, scope_key) != uid:
+            raise CorrespondenceRefused('Nodes require unique UUIDs and exact group/name/scope/labels')
     # Preserve the original sealed before-image. The effect planner must admit
     # only that exact image or this operation batch's exact additive after-image;
     # rebuilding on an arbitrary newer snapshot would launder a stale review.
-    original_edges = manifest['relationships']
-    if operation.get('operation') == 'edge_property_patch':
-        if sum(e['uuid'] == operation['edge_uuid'] for e in original_edges) != 1:
+    op_kind = operation.get('operation')
+    reviewed_relationships = manifest['relationships']
+    if op_kind == 'edge_property_patch':
+        edge_uuid = operation['edge_uuid']
+        if _find_edge_by_uuid(reviewed_relationships, edge_uuid) is None:
             raise CorrespondenceRefused('Reviewed edge is absent from current inventory')
-        original_edges = [operation['edge_snapshot'] if e['uuid'] == operation['edge_uuid'] else e for e in original_edges]
-    reviewed_manifest = make_manifest(manifest['group'],
-        [original.get(uid, node) for uid, node in current.items()], sources, original_edges)
-    common = dict(reviewer=operation['reviewer'])
-    if operation.get('operation') == 'property_patch':
+        edge_snap = operation['edge_snapshot']
+        snap_uuid = _validate_relationship(edge_snap)
+        if snap_uuid != edge_uuid and _find_edge_by_uuid(reviewed_relationships, snap_uuid) is not None:
+            raise CorrespondenceRefused('Relationships require unique UUID/type/endpoints')
+        reviewed_relationships = [edge_snap] if snap_uuid == edge_uuid else []
+    if not sources or not isinstance(sources, dict):
+        raise CorrespondenceRefused('Group, node inventory and native sources are required')
+    manifest_sources = manifest['sources']
+    if len(sources) != len(manifest_sources) or sources.keys() != manifest_sources.keys():
+        for ref, messages in sources.items():
+            if ref not in manifest_sources:
+                eb._native(messages)
+    cited_refs = set()
+    if op_kind in ('property_patch', 'edge_property_patch'):
+        attr_ev = operation.get('attribute_evidence')
+        if isinstance(attr_ev, dict):
+            for spans in attr_ev.values():
+                if isinstance(spans, list):
+                    for sp in spans:
+                        if isinstance(sp, dict) and isinstance(sp.get('source_ref'), str):
+                            cited_refs.add(sp['source_ref'])
+    elif op_kind in ('retitle_node', 'add_relationship'):
+        ev = operation.get('evidence')
+        if isinstance(ev, list):
+            for sp in ev:
+                if isinstance(sp, dict) and isinstance(sp.get('source_ref'), str):
+                    cited_refs.add(sp['source_ref'])
+    reviewed_sources = manifest_sources
+    overrides = {}
+    for ref in cited_refs:
+        if ref in sources:
+            pin = manifest_sources.get(ref)
+            msgs = sources[ref]
+            if pin is None or len(pin.get('source_native_ids') or ()) != len(msgs):
+                overrides[ref] = dict(
+                    source_ref=ref,
+                    source_digest=eb.source_digest(ref, msgs),
+                    source_native_ids=[m.get('id') or m.get('native_id') for m in msgs],
+                )
+    if overrides:
+        reviewed_sources = dict(manifest_sources, **overrides)
+    reviewed_nodes = {**current, **original}
+    reviewed_manifest = dict(
+        contract=CONTRACT,
+        group=group,
+        nodes=manifest['nodes'],
+        sources=reviewed_sources,
+        relationships=reviewed_relationships,
+        manifest_digest=operation.get('manifest_digest'),
+    )
+    common = dict(reviewer=operation['reviewer'], _validated_nodes=reviewed_nodes)
+    if op_kind == 'property_patch':
         rebuilt = prepare_property_operation(reviewed_manifest, sources, target_uuid=operation['target_uuid'],
             attributes=operation['attributes'], attribute_evidence=operation['attribute_evidence'], **common)
-    elif operation.get('operation') == 'edge_property_patch':
+    elif op_kind == 'edge_property_patch':
         rebuilt = prepare_edge_property_operation(reviewed_manifest, sources, edge_uuid=operation['edge_uuid'],
             attributes=operation['attributes'], attribute_evidence=operation['attribute_evidence'], **common)
-    elif operation.get('operation') == 'retitle_node':
+    elif op_kind == 'retitle_node':
         rebuilt = prepare_retitle_operation(reviewed_manifest, sources, target_uuid=operation['target_uuid'],
             new_name=operation['new_name'], meaning=operation['meaning'],
             evidence=operation['evidence'], **common)
-    elif operation.get('operation') == 'add_relationship':
+    elif op_kind == 'add_relationship':
         rebuilt = prepare_part_operation(reviewed_manifest, sources, source_uuid=operation['source_uuid'],
             target_uuid=operation['target_uuid'], evidence=operation['evidence'],
             structural_witnesses=operation.get('structural_witnesses', ()), structural_sources=structural_sources, **common)
@@ -596,9 +807,7 @@ def validate_operation(operation, manifest, sources, *, structural_sources=None)
     # As for correspondence rulings, an expanded inventory may preserve an
     # earlier immutable receipt only when its exact selected snapshots and native
     # evidence still match. Do not rewrite the original inventory provenance.
-    rebuilt['manifest_digest'] = operation['manifest_digest']
-    rebuilt = _seal({k:v for k,v in rebuilt.items() if k != 'receipt_digest'}, 'receipt_digest')
-    if rebuilt != operation:
+    if 'manifest_digest' not in operation or rebuilt != operation:
         raise CorrespondenceRefused('Reviewed operation differs from its source-backed preparation')
     return operation
 

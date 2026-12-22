@@ -8,6 +8,7 @@ import json
 import math
 import re
 import time
+from uuid import UUID
 
 if not __package__:
     import sys as _sys
@@ -332,9 +333,10 @@ def kept_nodes(url: str, kept: list[dict]) -> dict:
                          for leaf in leaves], seconds=time.perf_counter() - start)
 
 
-# Node hop: for records judged directly relevant in Pass 1, follow their non-actor subject nodes
-# (and bounded 1-hop reviewed/linked neighbors on live turns) to surface unseen standing claims,
-# strictly filtered for mega-hubs/hygiene and re-judged in Pass 2 before anything enters context.
+# Node hop: for records judged directly relevant in Pass 1 (or high-confidence calibrated `similar`
+# hits when no `direct` claim was kept), follow their non-actor subject nodes (and bounded 1-hop
+# reviewed/linked neighbors on live turns) to surface unseen standing claims, strictly filtered for
+# mega-hubs/hygiene and re-judged in Pass 2 before anything enters context.
 # Override via WARY_NODE_HOP=0|false|no|off to disable.
 NODE_HOP = (owner.env('NODE_HOP', '1') or '1').strip().lower() not in ('0', 'false', 'no', 'off')
 NODE_HOP_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT', 'PRINCIPLE')
@@ -346,7 +348,120 @@ NODE_HOP_MEGA_HUB_CLAIMS = 40
 NODE_HOP_MEGA_HUB_INCOMING = 60
 NODE_HOP_MEGA_HUB_INCOMING_KEEP = 4
 NODE_HOP_HUB_BARRIER_LABELS = frozenset({'Person', 'User', 'Actor', 'Assistant'})
+_DEFAULT_NODE_HOP_SIMILAR_MIN_P_KEEP = 0.70
+
+
+def _parse_node_hop_similar_min_p_keep(raw, *, default: float = _DEFAULT_NODE_HOP_SIMILAR_MIN_P_KEEP) -> float:
+    """Parse a finite (0.0, 1.0] p_keep threshold, falling back cleanly to default on invalid values."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or not (0.0 < value <= 1.0):
+        return default
+    return value
+
+
+NODE_HOP_SIMILAR_MIN_P_KEEP = _parse_node_hop_similar_min_p_keep(owner.env('NODE_HOP_SIMILAR_MIN_P_KEEP'))
+_BRIDGE_FORBIDDEN_LABELS = frozenset({'Person', 'User', 'Actor'})
 HOOK_INCOMING_MEMBERS_CAP = 6
+
+
+def _bridge_link_predicate(link: dict) -> str | None:
+    if not isinstance(link, dict):
+        return None
+    link_type = link.get('type')
+    if not isinstance(link_type, str) or not link_type:
+        return None
+    for alias_key in ('predicate', 'relation'):
+        if alias_key in link and link[alias_key] != link_type:
+            return None
+    return link_type
+
+
+def _is_bridge_link_candidate(link: dict) -> bool:
+    if not isinstance(link, dict):
+        return False
+    from wary.graph import records
+    if link.get('contract') == owner.contract('librarian-bridge'):
+        return True
+    return any(link.get(k) in records.BRIDGE_KINDS for k in ('type', 'predicate', 'relation'))
+
+
+def _bridge_link_endpoints(link: dict) -> tuple[dict | None, dict | None]:
+    nav_from = link.get('navigation_from')
+    nav_to = link.get('navigation_to')
+    if isinstance(nav_from, dict) and isinstance(nav_to, dict):
+        return nav_from, nav_to
+    return None, None
+
+
+def _is_valid_reviewed_bridge_link(link: dict, *, before: str | None = None) -> bool:
+    """Validate reviewed structural bridge link payloads strictly (withheld when `before` is set)."""
+    if before is not None or not isinstance(link, dict):
+        return False
+    from wary.graph import records
+    if link.get('contract') != owner.contract('librarian-bridge'):
+        return False
+    pred = _bridge_link_predicate(link)
+    if pred not in records.BRIDGE_KINDS:
+        return False
+    edge_uuid = link.get('edge_uuid')
+    if not isinstance(edge_uuid, str) or not edge_uuid.strip():
+        return False
+    if link.get('committed') is not True:
+        return False
+    if link.get('current') is not True:
+        return False
+    if link.get('source_time_known') is not False:
+        return False
+    if 'invalid_at' not in link or link.get('invalid_at') is not None:
+        return False
+    if link.get('stance') != 'reviewed':
+        return False
+    reviewed_by = link.get('reviewed_by')
+    if not isinstance(reviewed_by, str) or not reviewed_by.strip():
+        return False
+    episodes = link.get('episodes')
+    if not isinstance(episodes, list) or not episodes:
+        return False
+    for ep in episodes:
+        if not isinstance(ep, str):
+            return False
+        try:
+            if str(UUID(ep)) != ep:
+                return False
+        except (ValueError, AttributeError):
+            return False
+    direction = link.get('navigation_direction')
+    if direction not in ('outgoing', 'incoming'):
+        return False
+    from_node = link.get('from_node')
+    to_node = link.get('to_node')
+    nav_from = link.get('navigation_from')
+    nav_to = link.get('navigation_to')
+    for node_ref in (from_node, to_node, nav_from, nav_to):
+        if not isinstance(node_ref, dict):
+            return False
+        uid = node_ref.get('uuid')
+        name = node_ref.get('name')
+        if not isinstance(uid, str) or not uid.strip():
+            return False
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if _BRIDGE_FORBIDDEN_LABELS & set(node_ref.get('labels') or ()):
+            return False
+    if from_node['uuid'] == to_node['uuid']:
+        return False
+    if direction == 'outgoing':
+        if nav_from['uuid'] != from_node['uuid'] or nav_to['uuid'] != to_node['uuid']:
+            return False
+    else:
+        if nav_from['uuid'] != to_node['uuid'] or nav_to['uuid'] != from_node['uuid']:
+            return False
+    return True
 
 
 def hook_incoming_members_enabled() -> bool:
@@ -809,10 +924,23 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
                 _record_placement(link)
             accepted, new_nodes = [], []
             for link in raw_links:
-                reviewed = link.get('contract') == owner.contract('concept-correspondence-1')
-                source = link['navigation_from'] if reviewed else link['from_node']
-                target = link['navigation_to'] if reviewed else link['to_node']
-                if link['type'] == 'PART_OF' and 'Assistant' in (source.get('labels') or []):
+                is_cc = link.get('contract') == owner.contract('concept-correspondence-1')
+                is_bridge_cand = _is_bridge_link_candidate(link)
+                if is_bridge_cand:
+                    if not _is_valid_reviewed_bridge_link(link, before=before):
+                        withheld_links.append(dict(edge_uuid=link.get('edge_uuid'),
+                                                   reason='structural bridge failed state or cutoff guard'))
+                        continue
+                    reviewed = True
+                    source, target = _bridge_link_endpoints(link)
+                else:
+                    reviewed = is_cc
+                    source = link['navigation_from'] if reviewed else link['from_node']
+                    target = link['navigation_to'] if reviewed else link['to_node']
+                if not isinstance(source, dict) or not isinstance(target, dict) or source.get('uuid') not in nodes:
+                    continue
+                link_type = link.get('type') or _bridge_link_predicate(link)
+                if link_type == 'PART_OF' and 'Assistant' in (source.get('labels') or []):
                     withheld_links.append(dict(edge_uuid=link.get('edge_uuid'),
                                                reason='assistant placement does not identify the task project'))
                     continue
@@ -828,7 +956,7 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
                         withheld_links.append(dict(edge_uuid=link.get('edge_uuid'),
                             reason='ambiguous alias homonym without context overlap'))
                         continue
-                if link['type'] == 'PART_OF' and not reviewed:
+                if link_type == 'PART_OF' and not reviewed:
                     cited = link.get('cited_logical')
                     subject_row = by_subject.get(source['uuid'], {})
                     witness = next((c for c in by_subject.get(source['uuid'], {}).get('claims', [])
@@ -856,7 +984,7 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
                     nodes[uid] = dict(node=target, queries=nodes[source['uuid']]['queries'], via_link=link)
                     new_nodes.append(uid)
                 elif uid not in nodes:
-                    overflow.append(dict(uuid=uid, name=target.get('name'), requested=link['type']))
+                    overflow.append(dict(uuid=uid, name=target.get('name'), requested=link_type))
             if include_incoming and raw_incoming_members:
                 seed_ids = set(nodes)
                 incoming_by_anchor: dict[str, list[dict]] = {}
@@ -1096,9 +1224,17 @@ async def _node_hop_fetch(url: str, subjects: list[str], *, before: str | None =
                         scored[uid] = cand
 
                 for lk in link_reply.get('links') or []:
-                    reviewed = lk.get('contract') == owner.contract('concept-correspondence-1')
-                    src = lk.get('navigation_from') if reviewed else (lk.get('from_node') or {})
-                    dst = lk.get('navigation_to') if reviewed else (lk.get('to_node') or {})
+                    is_cc = lk.get('contract') == owner.contract('concept-correspondence-1')
+                    is_bridge_cand = _is_bridge_link_candidate(lk)
+                    if is_bridge_cand:
+                        if not _is_valid_reviewed_bridge_link(lk, before=before):
+                            continue
+                        reviewed = True
+                        src, dst = _bridge_link_endpoints(lk)
+                    else:
+                        reviewed = is_cc
+                        src = lk.get('navigation_from') if reviewed else (lk.get('from_node') or {})
+                        dst = lk.get('navigation_to') if reviewed else (lk.get('to_node') or {})
                     if not isinstance(src, dict) or not isinstance(dst, dict):
                         continue
                     if src.get('uuid') not in subject_set:
@@ -1161,25 +1297,95 @@ async def _node_hop_fetch(url: str, subjects: list[str], *, before: str | None =
     )
 
 
+def _calibrated_p_keep_by_record(call_meta) -> dict[str, float]:
+    """Extract validated {record_id: p_keep} scores from a calibrated selector call receipt."""
+    if not isinstance(call_meta, dict):
+        return {}
+    decision_scores = call_meta.get('decision_scores')
+    labels = call_meta.get('labels')
+    if not isinstance(decision_scores, dict) or not isinstance(labels, dict):
+        return {}
+    out: dict[str, float] = {}
+    for lbl, score_info in decision_scores.items():
+        if not isinstance(lbl, str) or not isinstance(score_info, dict):
+            continue
+        info = labels.get(lbl)
+        if not isinstance(info, dict):
+            continue
+        rec = info.get('record')
+        if not isinstance(rec, str) or not rec:
+            continue
+        raw_p = score_info.get('p_keep')
+        if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
+            continue
+        p_val = float(raw_p)
+        # Align with hook_select._parse_gemini_decisions's 0.05 simplex tolerance
+        # (slightly unnormalized API probabilities near p_skip=0 can sum to 1.00..1.05).
+        if not math.isfinite(p_val) or not (0.0 <= p_val <= 1.05):
+            continue
+        p_val = min(p_val, 1.0)
+        prev = out.get(rec)
+        if prev is None or p_val > prev:
+            out[rec] = p_val
+    return out
+
+
 def node_hop(url: str, prompt: str, conversation: str, verdict: dict, candidates: list[dict], shown: frozenset,
              budget: float, *, before: str | None = None, context_tokens: frozenset[str] = frozenset(),
              session_id: str | None = None, compacted_since: str = '', visible_since: str = '',
              recall_requested: bool = False, include_neighbors: bool = True) -> dict:
-    """Gather bounded, hub-guarded, pre-filtered Pass-2 candidates from Pass-1 `direct` subject nodes.
+    """Gather bounded, hub-guarded, pre-filtered Pass-2 candidates from Pass-1 `direct` or
+    high-confidence calibrated `similar` subject nodes.
 
     Returns the receipt block plus `'candidates'` (at most NODE_HOP_MAX_CANDIDATES) for the caller to
     re-judge via `judge_records` — never injects unjudged claims into context.
     """
     start = time.perf_counter()
-    direct = [c for c in verdict['kept'] if verdict['tier'].get(c['record']) == 'direct' and c.get('uuid')
-              and 'artifact' not in c and 'passage' not in c and 'source_window' not in c]
-    if not direct:
+    kept_records = verdict.get('kept') or ()
+    tier_map = verdict.get('tier') or {}
+    seeds = [
+        c for c in kept_records
+        if tier_map.get(c.get('record')) == 'direct' and c.get('uuid')
+        and 'artifact' not in c and 'passage' not in c and 'source_window' not in c
+    ]
+    seed_tier = 'direct'
+    seed_min_p_keep: float | None = None
+    if not seeds:
+        min_p_keep = _parse_node_hop_similar_min_p_keep(
+            _override('NODE_HOP_SIMILAR_MIN_P_KEEP', NODE_HOP_SIMILAR_MIN_P_KEEP),
+        )
+        p_keep_by_record = _calibrated_p_keep_by_record(verdict.get('call'))
+        if p_keep_by_record:
+            scored_similar: list[tuple[float, str, dict]] = []
+            for c in kept_records:
+                rec = c.get('record')
+                if (not rec or tier_map.get(rec) != 'similar' or not c.get('uuid')
+                        or 'artifact' in c or 'passage' in c or 'source_window' in c):
+                    continue
+                p_keep = p_keep_by_record.get(rec)
+                if p_keep is None:
+                    leaf_scores = [
+                        p_keep_by_record[leaf['record']]
+                        for leaf in assertion_leaves(c)
+                        if isinstance(leaf.get('record'), str) and leaf['record'] in p_keep_by_record
+                    ]
+                    p_keep = max(leaf_scores) if leaf_scores else None
+                if p_keep is not None and p_keep >= min_p_keep:
+                    scored_similar.append((p_keep, rec, c))
+            if scored_similar:
+                scored_similar.sort(key=lambda item: (-item[0], item[1]))
+                seeds = [item[2] for item in scored_similar]
+                seed_tier = 'similar'
+                seed_min_p_keep = min_p_keep
+    if not seeds:
         return dict(status='no direct record')
-    hop: dict = {}
+    hop: dict = {'seed_tier': seed_tier}
+    if seed_min_p_keep is not None:
+        hop['seed_min_p_keep'] = seed_min_p_keep
     try:
         edges: dict[str, dict] = {}
         missing_uuids: list[str] = []
-        for c in direct:
+        for c in seeds:
             uid = c['uuid']
             src, tgt = c.get('source_node_uuid'), c.get('target_node_uuid')
             if not tgt and isinstance(c.get('subject_discovery'), dict):
@@ -1200,8 +1406,10 @@ def node_hop(url: str, prompt: str, conversation: str, verdict: dict, candidates
             hop.update(edge_errors=diagnostics, edge_lookup='failed' if len(diagnostics) == len(edges) else 'partial')
         actors = {e.get('source_node_uuid') for e in edges.values() if isinstance(e, dict) and e.get('source_node_uuid')}
         subjects = list(dict.fromkeys(
-            e['target_node_uuid'] for e in edges.values()
-            if isinstance(e, dict) and e.get('target_node_uuid') and e['target_node_uuid'] not in actors
+            edges[c['uuid']]['target_node_uuid'] for c in seeds
+            if isinstance(edges.get(c['uuid']), dict)
+            and edges[c['uuid']].get('target_node_uuid')
+            and edges[c['uuid']]['target_node_uuid'] not in actors
         ))[:NODE_HOP_MAX_SUBJECTS]
         if not subjects:
             return dict(hop, status=f"edge lookup {hop['edge_lookup']}" if diagnostics else 'no subject node to follow',
@@ -1209,7 +1417,7 @@ def node_hop(url: str, prompt: str, conversation: str, verdict: dict, candidates
         ctx_tokens = frozenset(context_tokens) | _domain_tokens(prompt) | _domain_tokens(conversation[-2500:])
         left = budget - (time.perf_counter() - start)
         if left < 0.25:
-            return dict(hop, status='budget exhausted', followed=[c['record'] for c in direct if c['uuid'] not in diagnostics],
+            return dict(hop, status='budget exhausted', followed=[c['record'] for c in seeds if c['uuid'] not in diagnostics],
                         seconds=round(time.perf_counter() - start, 3))
         patched_claims = _override('node_claims', node_claims)
         neighbor_links: dict[str, dict] = {}
@@ -1254,7 +1462,20 @@ def node_hop(url: str, prompt: str, conversation: str, verdict: dict, candidates
             is_mega_hub = isinstance(eligible_count, int) and eligible_count > NODE_HOP_MEGA_HUB_CLAIMS
             is_direct_subj = n_uid in subject_set
             via_lk = neighbor_links.get(n_uid)
-            is_reviewed_link = bool(via_lk and via_lk.get('contract') == owner.contract('concept-correspondence-1'))
+            if not is_direct_subj and via_lk and _is_bridge_link_candidate(via_lk) and not _is_valid_reviewed_bridge_link(via_lk, before=before):
+                nodes.append(dict(
+                    node_uuid=n_uid, name=n_name or None, labels=n_labels,
+                    available=r.get('available'), eligible=eligible_count,
+                    returned=len(r.get('claims') or []), truncated=r.get('truncated'),
+                    skipped='bridge_withheld', new=[],
+                ))
+                continue
+            is_reviewed_link = bool(
+                via_lk and (
+                    via_lk.get('contract') == owner.contract('concept-correspondence-1')
+                    or _is_valid_reviewed_bridge_link(via_lk, before=before)
+                )
+            )
             kept_for_node: list[str] = []
             filtered_mega = 0
             for c in r.get('claims') or []:
@@ -1324,7 +1545,7 @@ def node_hop(url: str, prompt: str, conversation: str, verdict: dict, candidates
 
         block = dict(
             hop,
-            followed=[c['record'] for c in direct if c['uuid'] not in diagnostics],
+            followed=[c['record'] for c in seeds if c['uuid'] not in diagnostics],
             direct_subjects=len(subjects),
             expanded_neighbors=len(expanded_neighbors),
             nodes=nodes,

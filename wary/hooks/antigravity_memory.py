@@ -375,6 +375,9 @@ def run(*, session_holder: dict | None = None) -> None:
     if hook_event != 'PreInvocation':
         _emit_stdout('{}')
         return
+    if (os.environ.get('WARY_HOOK_ENABLED') or '').strip().lower() in ('0', 'false', 'off', 'no'):
+        _emit_stdout('{}')
+        return
     session = str(payload.get('conversationId') or payload.get('session_id') or '')
     if session_holder is not None and session:
         session_holder['session'] = session

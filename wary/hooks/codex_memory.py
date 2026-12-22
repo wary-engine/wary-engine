@@ -584,11 +584,12 @@ def failed(exc: Exception, *, event: dict | None = None,
            feedback_command: str = 'wary hook feedback') -> dict:
     error = failure_notice(exc)
     from wary.hooks import wary_prompt
-    explicit_disabled = (
-        isinstance(exc, wary_prompt.DisabledHookError)
-        and bool(error)
-        and error == str(wary_prompt.read_switch().get('disabled_notice') or '').strip()
-    )
+    explicit_disabled = False
+    if isinstance(exc, wary_prompt.DisabledHookError) and bool(error):
+        try:
+            explicit_disabled = error == str(wary_prompt.read_switch().get('disabled_notice') or '').strip()
+        except Exception:  # noqa: BLE001
+            explicit_disabled = False
     session = event.get('session_id') if isinstance(event, dict) else None
     if (not explicit_disabled and isinstance(session, str) and SESSION_ID.fullmatch(session)
             and event.get('hook_event_name') == 'UserPromptSubmit' and not event.get('agent_id')):

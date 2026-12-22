@@ -183,14 +183,37 @@ def label_identity(c: dict) -> dict:
                                                              'display_basis', 'families')}) if group else {}))
 
 
+def _is_direct_eligible(entry: dict) -> bool:
+    """True when a candidate entry may occupy the `direct` tier."""
+    return 'source_window' in entry or any(
+        leaf.get('kind') in DIRECT_KINDS and leaf.get('contract') != owner.contract('observation')
+        for leaf in assertion_leaves(entry)
+    )
+
+
+def _validate_route_selection(answer, labels, *, two_question: bool, decisions: bool) -> dict:
+    fields = ('direct', 'similar') if (two_question or decisions) else ('pass',)
+    if not isinstance(answer, dict):
+        raise ValueError('Judge returned an invalid label selection')
+    if decisions or not two_question:
+        if set(answer) != set(fields):
+            raise ValueError('Judge returned an invalid label selection')
+    else:
+        if not answer or not set(answer).issubset({'direct', 'similar'}):
+            raise ValueError('Judge returned an invalid label selection')
+    for key in answer:
+        value = answer[key]
+        if not isinstance(value, list) or any(not isinstance(p, str) or p not in labels for p in value):
+            raise ValueError('Judge returned an invalid label selection')
+    return {field: list(answer.get(field, [])) for field in fields}
+
+
 def complementary_selection(answer: dict, labels: dict) -> tuple[list, dict]:
     """Preserve selected context beside direct evidence without upgrading its authority."""
     direct = list(dict.fromkeys(str(x) for x in answer.get('direct') or []))
     similar = list(dict.fromkeys(str(x) for x in answer.get('similar') or [] if str(x) not in direct))
     # A source window can directly answer a recall request. An attachment supplies reference material.
-    held = [p for p in direct if p in labels and 'source_window' not in labels[p]
-            and not any(leaf.get('kind') in DIRECT_KINDS and leaf.get('contract') != owner.contract('observation')
-                        for leaf in assertion_leaves(labels[p]))]
+    held = [p for p in direct if p in labels and not _is_direct_eligible(labels[p])]
     similar += [p for p in held if any(k in labels[p] for k in ('artifact', 'passage'))
                 or any(leaf.get('kind') in (CONTEXT_KINDS - {'PROJECT_STATE'}) | LITERAL_ONLY_KINDS
                        or leaf.get('contract') == owner.contract('observation')
@@ -333,7 +356,7 @@ def _parse_gemini_decisions(answered: dict, labels: dict[str, dict], *,
         p_direct, p_similar, p_skip = parsed_probs['direct'], parsed_probs['similar'], parsed_probs['skip']
         p_keep = p_direct + p_similar
         if p_keep >= threshold:
-            if p_direct >= p_similar:
+            if p_direct >= p_similar and _is_direct_eligible(labels[label]):
                 direct.append(label)
             else:
                 similar.append(label)
@@ -739,9 +762,7 @@ def _dispatch_judge(prompt, conversation, candidates, timeout, route, qualificat
             answer = json.loads(reply)
         tiers, by_record = ({}, {})
         if route:
-            fields = ('direct', 'similar') if two_question or decisions else ('pass',)
-            if not isinstance(answer, dict) or set(answer) != set(fields) or any((not isinstance(answer[k], list) or any((not isinstance(p, str) or p not in labels for p in answer[k])) for k in fields)):
-                raise ValueError('Judge returned an invalid label selection')
+            answer = _validate_route_selection(answer, labels, two_question=two_question, decisions=decisions)
             if model_mismatch and (not qualification_probe):
                 raise ValueError('Qualified judge served-model identity changed')
         if two_question or decisions:

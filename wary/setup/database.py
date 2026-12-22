@@ -766,7 +766,7 @@ def configure_autostart(state_root: Path, *, disable: bool = False) -> dict[str,
     resolved_state = state_root.expanduser().resolve()
     assert_not_dev_runtime(resolved_state)
     shim = install_cli_shim(resolved_state)
-    if os.name == "nt":
+    if sys.platform == "win32":
         from wary.setup.platform import _windows_wary_target_cmd
 
         task_name = "Wary Services"

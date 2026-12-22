@@ -17,7 +17,7 @@ Local judge: owner.local_llm_url() (one request at a time). Cloud judge: charged
 (WARY_LEDGER or data/state/identity-judgments/budget.jsonl).
 """
 import argparse
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from decimal import Decimal
 import hashlib
 import json
@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -69,6 +70,10 @@ if owner.env('LEDGER'):
 RATES = api_billing.RATES  # per million tokens; api_billing.cost(usage, tier) is the formula
 PROMPT_VERSION = owner.contract('same-claim-2')
 EXPERIMENT = 'wary-record-identity'
+DEFAULT_LOCAL_BATCH_SIZE = 10
+DEFAULT_CLOUD_BATCH_SIZE = 1
+BATCH_MAX_PROMPT_CHARS = 32_000
+BATCH_LOCAL_MIN_MAX_TOKENS = 8192
 
 
 class PreflightNotSent(RuntimeError):
@@ -334,6 +339,188 @@ def schema_for(pair: dict | None = None) -> dict:
     if pair is not None and _same_natives(pair):
         return SAME_MESSAGE_SCHEMA
     return SCHEMA
+
+
+def _batch_prompt(who: str | None = None) -> str:
+    """Batch version of wary-same-claim-2 rules preserving every single-pair constraint."""
+    name = who or owner.owner_name()
+    return f"""You keep the identity of memory records extracted from one of {name}'s conversations with an AI assistant.
+Compare each numbered PAIR of an EARLIER record and a NEW record independently and decide their relationship.
+
+- same: both record the same point (the same decision, correction, principle, requirement, question or other claim), even if worded differently, quoted instead of paraphrased, cited more or less fully, given more or less context, or with its stance read differently from the same evidence (for example proposed versus stated).
+- supersedes: the NEW record is a later development on the same matter that changes what the EARLIER one recorded: {name} answered what was open, reversed or replaced a decision, or a proposal was adopted or rejected after the earlier record was made. The earlier record stops being current. Restating, emphasizing, or applying the same point or principle in a later turn is same, NEVER supersedes — supersedes requires the earlier record to stop being true or current. NEVER choose supersedes for a pair marked [SAME MESSAGE] (both records cite the exact same message(s), so the new record cannot supersede an earlier turn — choose same, different, or unsure).
+- different: they record different points in the conversation: two separate decisions, a correction and praise, a broad rule and a specific instruction, or the same topic with a different claim about it.
+- unsure: what is shown is not enough to tell.
+
+A shared topic is not the same claim. A narrower or broader point is different unless one plainly restates the other. Merging two points {name} made separately loses one of them, so when in doubt between same and different, choose different.
+
+Return JSON with a "judgments" array containing one object {{"i": <pair_index>, "verdict": ..., "why": ...}} for every PAIR shown below."""
+
+
+def _batch_item_block(i: int, pair: dict) -> str:
+    tag = ' [SAME MESSAGE — verdict must be same, different, or unsure; never supersedes]' if _same_natives(pair) else ''
+    return f"PAIR {i}{tag}\nEARLIER RECORD\n{card(pair['old_claim'])}\nNEW RECORD\n{card(pair['new'])}"
+
+
+def batch_schema(indexed_pairs: list[tuple[int, dict]] | None = None) -> dict:
+    """Structured-JSON schema for a multi-pair legacy batch judgment."""
+    all_same_msg = bool(indexed_pairs) and all(_same_natives(pair) for _, pair in indexed_pairs)
+    verdict_enum = ['same', 'different', 'unsure'] if all_same_msg else ['same', 'supersedes', 'different', 'unsure']
+    item = {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['i', 'verdict', 'why'],
+        'properties': {
+            'i': {'type': 'integer'},
+            'verdict': {'type': 'string', 'enum': verdict_enum},
+            'why': {'type': 'string'},
+        },
+    }
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['judgments'],
+        'properties': {
+            'judgments': {'type': 'array', 'items': item},
+        },
+    }
+
+
+def batch_parts(indexed_pairs: list[tuple[int, dict]], *, who: str | None = None) -> tuple[str, str]:
+    """batch_text(indexed_pairs) as (fixed prompt, per-batch numbered pairs)."""
+    if not indexed_pairs:
+        raise ValueError('batch_parts requires at least one indexed pair')
+    fixed = _batch_prompt(who=who)
+    varying = '\n\n' + '\n\n'.join(_batch_item_block(i, pair) for i, pair in indexed_pairs)
+    return fixed, varying
+
+
+def batch_text(indexed_pairs: list[tuple[int, dict]], *, who: str | None = None) -> str:
+    fixed, varying = batch_parts(indexed_pairs, who=who)
+    return f'{fixed}{varying}'
+
+
+def _is_batchable_pair(pair: object) -> bool:
+    if not isinstance(pair, dict):
+        return False
+    old_claim = pair.get('old_claim')
+    new_claim = pair.get('new')
+    return (
+        isinstance(old_claim, dict)
+        and isinstance(new_claim, dict)
+        and all(k in old_claim for k in ('kind', 'stance', 'statement'))
+        and all(k in new_claim for k in ('kind', 'stance', 'statement'))
+    )
+
+
+def _local_batch_max_tokens(active_model: str, base_max_tokens: int, pair_count: int) -> int:
+    """Scale local batch output budget while staying safely inside the configured local context window."""
+    ctx_window = owner.local_context_size(api_billing.LOCAL_CONTEXT_WINDOW, model=active_model)
+    desired = max(base_max_tokens, BATCH_LOCAL_MIN_MAX_TOKENS, min(16384, 512 * pair_count))
+    if ctx_window < desired + 4096:
+        return min(desired, max(512, ctx_window // 2))
+    return desired
+
+
+def _local_batch_prompt_char_cap(active_model: str, *, base_max_tokens: int | None = None, batch_size: int = DEFAULT_LOCAL_BATCH_SIZE) -> int:
+    """Bound local batch prompt character budget to the configured local context window."""
+    ctx_window = owner.local_context_size(api_billing.LOCAL_CONTEXT_WINDOW, model=active_model)
+    if base_max_tokens is None:
+        local_cfg = owner.provider_config(owner._local_provider_name(active_model))
+        effort = owner.local_reasoning_effort(active_model) or None
+        configured = local_cfg.get('identity_max_tokens')
+        base_max_tokens = int(configured) if configured is not None else (8192 if effort else 2048)
+    reserve = _local_batch_max_tokens(active_model, base_max_tokens, max(2, batch_size))
+    # Conservative 1.6 chars/token + 512-token headroom guarantees estimate_chat_tokens(messages) + max_tokens <= ctx_window.
+    prompt_tokens_budget = max(0, ctx_window - reserve - 512)
+    return min(BATCH_MAX_PROMPT_CHARS, int(prompt_tokens_budget * 1.6))
+
+
+def resolve_batch_size(
+    model,
+    *,
+    batch_size: int | None = None,
+    context_mode: str = LEGACY_CONTEXT,
+    local: bool | None = None,
+) -> int:
+    """Resolve effective legacy batch size (complete-conversation and <=8K local contexts stay single-pair)."""
+    mode = validate_context_mode(context_mode)
+    if mode != LEGACY_CONTEXT:
+        return 1
+    is_loc = is_local(model) if local is None else bool(local)
+    chosen: int
+    if batch_size is not None:
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError('batch_size must be a positive integer')
+        chosen = batch_size
+    else:
+        raw_env = owner.env('IDENTITY_BATCH_SIZE')
+        if raw_env is not None and str(raw_env).strip():
+            try:
+                parsed = int(str(raw_env).strip())
+            except ValueError as exc:
+                raise ValueError(f'WARY_IDENTITY_BATCH_SIZE must be a positive integer, got {raw_env!r}') from exc
+            if parsed < 1:
+                raise ValueError('WARY_IDENTITY_BATCH_SIZE must be positive')
+            chosen = parsed
+        else:
+            chosen = DEFAULT_LOCAL_BATCH_SIZE if is_loc else DEFAULT_CLOUD_BATCH_SIZE
+    if is_loc and chosen > 1:
+        active_model = model_id(model)
+        ctx_window = owner.local_context_size(api_billing.LOCAL_CONTEXT_WINDOW, model=active_model)
+        if ctx_window <= BATCH_LOCAL_MIN_MAX_TOKENS:
+            return 1
+    return chosen
+
+
+def group_pairs_for_batching(
+    indexed_pairs: list[tuple[int, dict]],
+    batch_size: int,
+    *,
+    max_prompt_chars: int = BATCH_MAX_PROMPT_CHARS,
+    who: str | None = None,
+) -> list[list[tuple[int, dict]]]:
+    """Group unjudged pairs by (ref, key) into bounded chunks of up to batch_size and max_prompt_chars."""
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError('batch_size must be a positive integer')
+    if batch_size <= 1 or len(indexed_pairs) <= 1:
+        return [[item] for item in indexed_pairs]
+    batchable: list[tuple[int, dict]] = []
+    singles: list[list[tuple[int, dict]]] = []
+    for item in indexed_pairs:
+        if _is_batchable_pair(item[1]):
+            batchable.append(item)
+        else:
+            singles.append([item])
+    if len(batchable) <= 1:
+        return [[item] for item in batchable] + singles
+    # Keep pairs sharing (ref, key) contiguous, and keep keys from the same ref adjacent.
+    by_ref_key: dict[tuple[str, str], list[tuple[int, dict]]] = {}
+    for item in batchable:
+        _i, pair = item
+        by_ref_key.setdefault((str(pair.get('ref') or ''), str(pair.get('key') or '')), []).append(item)
+    by_ref: dict[str, list[tuple[int, dict]]] = {}
+    for (ref_k, _key_k), items in by_ref_key.items():
+        by_ref.setdefault(ref_k, []).extend(items)
+    ordered = [item for items in by_ref.values() for item in items]
+
+    base_chars = len(_batch_prompt(who=who))
+    chunks: list[list[tuple[int, dict]]] = []
+    current: list[tuple[int, dict]] = []
+    current_chars = base_chars
+    for i, pair in ordered:
+        block_chars = len(_batch_item_block(i, pair)) + 2
+        if current and (len(current) >= batch_size or current_chars + block_chars > max_prompt_chars):
+            chunks.append(current)
+            current = [(i, pair)]
+            current_chars = base_chars + block_chars
+        else:
+            current.append((i, pair))
+            current_chars += block_chars
+    if current:
+        chunks.append(current)
+    chunks.extend(singles)
+    return chunks
 
 
 def card(c):
@@ -624,6 +811,195 @@ def dispatch(
     return body, resp, judgment_output(resp), 0.0 if local else responses_dollars(resp, body['model'])
 
 
+_DEFAULT_DISPATCH = dispatch
+_DEFAULT_POST_LOCAL_BODY = api_billing.post_local_body
+_DEFAULT_PREFLIGHT_LOCAL_BODY = api_billing.preflight_local_body
+
+
+def _build_batch_request_body(
+    indexed_pairs: list[tuple[int, dict]],
+    *,
+    active_model: str,
+    local: bool,
+    who: str | None,
+    max_tokens: int,
+    reasoning_effort: str | None,
+    max_output_tokens: int,
+    explicit_cache: bool | None,
+) -> dict:
+    active_schema = batch_schema(indexed_pairs)
+    if local:
+        batch_max_tokens = _local_batch_max_tokens(active_model, max_tokens, len(indexed_pairs))
+        body = dict(
+            model=active_model,
+            temperature=0,
+            max_tokens=batch_max_tokens,
+            messages=[{'role': 'user', 'content': batch_text(indexed_pairs, who=who)}],
+            response_format={'type': 'json_schema', 'json_schema': {
+                'name': 'judgment_batch', 'schema': active_schema, 'strict': True}},
+        )
+        if reasoning_effort:
+            body['reasoning_effort'] = reasoning_effort
+        return api_billing.apply_local_reasoning_guard(body)
+    batch_max_output = max(max_output_tokens, min(16384, 512 * len(indexed_pairs) + 1024))
+    body = dict(
+        model=active_model,
+        max_output_tokens=batch_max_output,
+        store=False,
+        text={'format': {'type': 'json_schema', 'name': 'judgment_batch', 'schema': active_schema, 'strict': True}},
+    )
+    return _apply_cloud_input(body, *batch_parts(indexed_pairs, who=who), explicit_cache=explicit_cache)
+
+
+def batch_request(
+    indexed_pairs: list[tuple[int, dict]],
+    model,
+    *,
+    settings: dict | None = None,
+) -> dict:
+    """Build one legacy multi-pair inference request for >=2 distinct indexed pairs."""
+    if not isinstance(indexed_pairs, list) or len(indexed_pairs) < 2:
+        raise ValueError('batch_request requires at least 2 indexed pairs')
+    seen_indices: set[int] = set()
+    for i, pair in indexed_pairs:
+        if type(i) is not int or i < 0 or i in seen_indices:
+            raise ValueError(f'batch_request requires unique non-negative int indices, got {i!r}')
+        if not _is_batchable_pair(pair):
+            raise ValueError(f'batch_request pair at index {i} is missing required claim fields')
+        seen_indices.add(i)
+    if settings is not None:
+        local = bool(settings['local'])
+        active_model = settings['model_id']
+        who = settings.get('who')
+        max_tokens = int(settings['max_tokens']) if local else 2048
+        reasoning_effort = settings.get('reasoning_effort') or None if local else None
+        max_output_tokens = int(settings.get('max_output_tokens', 2000))
+        explicit_cache = (bool(settings['explicit_cache']) if 'explicit_cache' in settings else None) if not local else None
+        return _build_batch_request_body(
+            indexed_pairs,
+            active_model=active_model,
+            local=local,
+            who=who,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            max_output_tokens=max_output_tokens,
+            explicit_cache=explicit_cache,
+        )
+    active_model = model_id(model)
+    local = is_local(model)
+    max_tokens = 2048
+    reasoning_effort = None
+    if local:
+        local_cfg = owner.provider_config(owner._local_provider_name(active_model))
+        reasoning_effort = owner.local_reasoning_effort(active_model) or None
+        configured_budget = local_cfg.get('identity_max_tokens')
+        if configured_budget is not None:
+            max_tokens = int(configured_budget)
+        elif reasoning_effort:
+            max_tokens = 8192
+    return _build_batch_request_body(
+        indexed_pairs,
+        active_model=active_model,
+        local=local,
+        who=None,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        max_output_tokens=2000,
+        explicit_cache=None,
+    )
+
+
+def parse_batch_output(response, indexed_pairs: list[tuple[int, dict]]) -> dict[int, dict]:
+    """Strictly parse and per-pair validate a batch response.
+
+    Fail closed (return {}) whenever any entry is not an object, lacks a valid int index,
+    references an index outside expected_by_i (e.g. 1-based shifted indices), or duplicates an index.
+    """
+    if judgment_failure(response):
+        return {}
+    try:
+        if isinstance(response, dict) and response.get('choices'):
+            raw = json.loads(response['choices'][0]['message']['content'])
+        else:
+            raw = responses_output(response)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or set(raw.keys()) != {'judgments'} or not isinstance(raw.get('judgments'), list):
+        return {}
+    expected_by_i = {i: pair for i, pair in indexed_pairs}
+    seen_indices: set[int] = set()
+    for item in raw['judgments']:
+        if not isinstance(item, dict):
+            return {}
+        idx = item.get('i')
+        if type(idx) is not int or idx not in expected_by_i or idx in seen_indices:
+            return {}
+        seen_indices.add(idx)
+    valid: dict[int, dict] = {}
+    for item in raw['judgments']:
+        if set(item.keys()) != {'i', 'verdict', 'why'}:
+            continue
+        idx = item['i']
+        verdict = item['verdict']
+        why = item['why']
+        allowed = schema_for(expected_by_i[idx])['properties']['verdict']['enum']
+        if isinstance(verdict, str) and verdict in allowed and isinstance(why, str):
+            valid[idx] = {'verdict': verdict, 'why': why}
+    return valid
+
+
+def _preflight_local_batch(base_url: str, body: dict, local_cfg: dict) -> None:
+    """Check local batch context fit before reserving a concurrent_budget call slot."""
+    ctx_window = owner.local_context_size(api_billing.LOCAL_CONTEXT_WINDOW, model=body['model'])
+    est_tokens = api_billing.estimate_chat_tokens(body['messages'])
+    api_billing._check_local_context(est_tokens, body['max_tokens'], ctx_window)
+    preflight = str(local_cfg.get('preflight') or 'auto').strip().lower()
+    if preflight not in ('auto', 'llama_cpp', 'estimate'):
+        raise api_billing.NotSentError('Local preflight must be auto, llama_cpp, or estimate')
+    if preflight == 'estimate':
+        return
+    if api_billing.post_local_body is _DEFAULT_POST_LOCAL_BODY or api_billing.preflight_local_body is not _DEFAULT_PREFLIGHT_LOCAL_BODY:
+        try:
+            api_billing.preflight_local_body(base_url, body)
+        except urllib.error.HTTPError as exc:
+            if preflight != 'auto' or exc.code not in (404, 405, 501):
+                raise
+            exc.close()
+
+
+def dispatch_batch(
+    indexed_pairs: list[tuple[int, dict]],
+    model,
+    *,
+    settings: dict | None = None,
+):
+    """Send one legacy multi-pair batch judgment call and return (body, resp, valid_by_i, dollars)."""
+    body = batch_request(indexed_pairs, model, settings=settings)
+    local = bool(settings['local']) if settings is not None else is_local(model)
+    effort_enabled = str(body.get('reasoning_effort') or '').strip().lower() not in ('', 'none')
+    try:
+        if local:
+            base_url = owner.local_llm_api_base(body['model'])
+            with api_billing._gpu().inference_owner(base_url, 'identity judgment batch', wait=None):
+                local_cfg = owner.provider_config(owner._local_provider_name(body['model']))
+                _preflight_local_batch(base_url, body, local_cfg)
+                timeout_cfg = local_cfg.get('identity_timeout')
+                if timeout_cfg is not None:
+                    timeout = None if str(timeout_cfg).strip().lower() in ('none', '0', '') else float(timeout_cfg)
+                else:
+                    timeout = None if effort_enabled else 600
+                resp = api_billing.post_local_body(api_billing.local_chat_url(body['model']), body, timeout=timeout)
+        else:
+            if api_billing.check_route(body['model']) == 'local':
+                raise api_billing.NotSentError('A cloud identity judgment requires an explicitly configured cloud provider')
+            resp = api_billing.post_responses(body, timeout=600)
+    except urllib.error.HTTPError as e:
+        resp = dict(error_type='HTTPError', status=e.code, body=e.read().decode())
+    served = model_receipts.served_model_from_response(resp) if isinstance(resp, dict) else None
+    model_receipts.check_served_model(body['model'], served, local=local, stage='identity_judge')
+    return body, resp, parse_batch_output(resp, indexed_pairs), 0.0 if local else responses_dollars(resp, body['model'])
+
+
 def judgment_failure(response):
     choices = (response.get('choices') or []) if isinstance(response, dict) else []
     if any(isinstance(choice, dict) and choice.get('finish_reason') == 'length' for choice in choices):
@@ -732,57 +1108,90 @@ def saved_results(
         pair = pairs[i]
         raw_bytes = path.read_bytes()
         call = json.loads(raw_bytes.decode('utf-8'))
-        src_ctx = source_contexts[pair['ref']] if mode == COMPLETE_CONVERSATION_CONTEXT else None
-        if mode == LEGACY_CONTEXT and settings is None:
-            expected = request(pair, model)
-        else:
-            expected = request(pair, model, context_mode=mode, source_context=src_ctx, settings=settings)
-        matches = call.get('request') == expected
-        if not matches and mode == LEGACY_CONTEXT and local:
-            matches = call.get('request') == (
-                request(pair, model, legacy_budget=True)
-                if settings is None else
-                request(pair, model, legacy_budget=True, context_mode=LEGACY_CONTEXT, settings=settings)
-            )
-        if mode == COMPLETE_CONVERSATION_CONTEXT:
-            if not matches or 'pair' not in call or call['pair'] != pair or pair_core(call['pair']) != pair_core(pair):
+        if 'batch' in call:
+            if mode != LEGACY_CONTEXT:
+                raise RuntimeError(f'Batched identity call is only permitted in legacy context mode: {path}')
+            batch_meta = call.get('batch')
+            if not isinstance(batch_meta, dict):
+                raise RuntimeError(f'Saved batched identity metadata is malformed: {path}')
+            batch_indices = batch_meta.get('batch_indices')
+            batch_pairs = batch_meta.get('pairs')
+            if (not isinstance(batch_indices, list) or len(batch_indices) < 2
+                    or not isinstance(batch_pairs, list) or len(batch_pairs) != len(batch_indices)
+                    or any(type(idx) is not int or not 0 <= idx < len(pairs) for idx in batch_indices)
+                    or len(set(batch_indices)) != len(batch_indices)
+                    or i not in batch_indices):
+                raise RuntimeError(f'Saved batched identity indices are invalid: {path}')
+            if any(bpair != pairs[idx] for idx, bpair in zip(batch_indices, batch_pairs)):
                 raise RuntimeError(f'Saved identity request/pair changed: {path}')
-            acc_sha = accepted_digests.get(pair['ref'])
-            expected_capsule = build_capsule(
-                pair,
-                expected,
-                context_mode=mode,
-                source_ref=pair['ref'],
-                accepted_sha256=acc_sha,
-                source_sha256=src_ctx['source_sha256'],
-                source_context=src_ctx,
-                route=route,
-            )
-            derived_capsule = build_capsule(
-                pair,
-                call['request'],
-                context_mode=mode,
-                source_ref=pair['ref'],
-                accepted_sha256=acc_sha,
-                source_sha256=src_ctx['source_sha256'],
-                source_context=src_ctx,
-                route=route,
-            )
-            if derived_capsule != expected_capsule:
-                raise RuntimeError(f'Saved identity call capsule mismatch: {path}')
-            if '_judge_input' in call['pair'] and call['pair']['_judge_input'] != derived_capsule:
-                raise RuntimeError(f'Saved identity call _judge_input tampered: {path}')
-        else:
-            if not matches or ('pair' in call and call['pair'] != pair):
+            if 'pair' in call and call['pair'] != pair:
+                raise RuntimeError(f'Saved identity request/pair changed: {path}')
+            indexed_batch = [(idx, pairs[idx]) for idx in batch_indices]
+            expected = batch_request(indexed_batch, model, settings=settings)
+            if call.get('request') != expected:
                 raise RuntimeError(f'Saved identity request/pair changed: {path}')
             derived_capsule = None
-        response = call.get('response') or {}
-        out = judgment_output(response)
-        reason = judgment_failure(response)
-        if not reason and (not out or out.get('verdict') not in schema_for(pair)['properties']['verdict']['enum']
-                           or not isinstance(out.get('why'), str)):
-            raise RuntimeError(f'Saved identity response has no valid verdict; retain for review: {path}')
-        paid = 0.0 if local else responses_dollars(response, call['request']['model'])
+            response = call.get('response') or {}
+            reason = judgment_failure(response)
+            parsed_batch = parse_batch_output(response, indexed_batch)
+            out = parsed_batch.get(i)
+            if not reason and (not out or out.get('verdict') not in schema_for(pair)['properties']['verdict']['enum']
+                               or not isinstance(out.get('why'), str)):
+                raise RuntimeError(f'Saved identity response has no valid verdict; retain for review: {path}')
+            billing_index = next((idx for idx in batch_indices if idx in parsed_batch), batch_indices[0])
+            paid = 0.0 if (local or i != billing_index) else responses_dollars(response, call['request']['model'])
+        else:
+            src_ctx = source_contexts[pair['ref']] if mode == COMPLETE_CONVERSATION_CONTEXT else None
+            if mode == LEGACY_CONTEXT and settings is None:
+                expected = request(pair, model)
+            else:
+                expected = request(pair, model, context_mode=mode, source_context=src_ctx, settings=settings)
+            matches = call.get('request') == expected
+            if not matches and mode == LEGACY_CONTEXT and local:
+                matches = call.get('request') == (
+                    request(pair, model, legacy_budget=True)
+                    if settings is None else
+                    request(pair, model, legacy_budget=True, context_mode=LEGACY_CONTEXT, settings=settings)
+                )
+            if mode == COMPLETE_CONVERSATION_CONTEXT:
+                if not matches or 'pair' not in call or call['pair'] != pair or pair_core(call['pair']) != pair_core(pair):
+                    raise RuntimeError(f'Saved identity request/pair changed: {path}')
+                acc_sha = accepted_digests.get(pair['ref'])
+                expected_capsule = build_capsule(
+                    pair,
+                    expected,
+                    context_mode=mode,
+                    source_ref=pair['ref'],
+                    accepted_sha256=acc_sha,
+                    source_sha256=src_ctx['source_sha256'],
+                    source_context=src_ctx,
+                    route=route,
+                )
+                derived_capsule = build_capsule(
+                    pair,
+                    call['request'],
+                    context_mode=mode,
+                    source_ref=pair['ref'],
+                    accepted_sha256=acc_sha,
+                    source_sha256=src_ctx['source_sha256'],
+                    source_context=src_ctx,
+                    route=route,
+                )
+                if derived_capsule != expected_capsule:
+                    raise RuntimeError(f'Saved identity call capsule mismatch: {path}')
+                if '_judge_input' in call['pair'] and call['pair']['_judge_input'] != derived_capsule:
+                    raise RuntimeError(f'Saved identity call _judge_input tampered: {path}')
+            else:
+                if not matches or ('pair' in call and call['pair'] != pair):
+                    raise RuntimeError(f'Saved identity request/pair changed: {path}')
+                derived_capsule = None
+            response = call.get('response') or {}
+            out = judgment_output(response)
+            reason = judgment_failure(response)
+            if not reason and (not out or out.get('verdict') not in schema_for(pair)['properties']['verdict']['enum']
+                               or not isinstance(out.get('why'), str)):
+                raise RuntimeError(f'Saved identity response has no valid verdict; retain for review: {path}')
+            paid = 0.0 if local else responses_dollars(response, call['request']['model'])
         result = row(i, pair, out, dollars=paid, error=reason)
         if i in prior:
             old = prior[i]
@@ -870,6 +1279,63 @@ def _call_digests(run_dir: Path, results: list[dict] | None = None) -> dict[str,
     return digests
 
 
+def _failed_batches_info(run_dir: Path) -> tuple[dict[str, str], float]:
+    """Return (filename -> sha256, total_dollars) for retained paid failed-batch IO under failed-batches/."""
+    fb_dir = run_dir / 'failed-batches'
+    if not fb_dir.is_dir():
+        return {}, 0.0
+    digests: dict[str, str] = {}
+    total_dollars = 0.0
+    for path in sorted(fb_dir.glob('*.json')):
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        digests[path.name] = hashlib.sha256(raw).hexdigest()
+        doc = json.loads(raw.decode('utf-8'))
+        resp = doc.get('response') or {}
+        req = doc.get('request') or {}
+        if isinstance(resp, dict) and resp.get('usage'):
+            total_dollars += responses_dollars(resp, req.get('model'))
+        else:
+            total_dollars += float(doc.get('dollars') or 0.0)
+    return digests, total_dollars
+
+
+def _save_failed_batch(
+    run_dir: Path,
+    batch_indices: list[int],
+    batch_pairs: list[dict],
+    batch_body: dict | None,
+    batch_resp: object,
+    batch_dollars: float,
+) -> tuple[str, Path]:
+    """Retain raw request/response IO for a paid failed batch outside calls/*.json without overwriting prior attempts."""
+    fb_dir = run_dir / 'failed-batches'
+    fb_dir.mkdir(parents=True, exist_ok=True)
+    base_stem = f'batch-{batch_indices[0]:04d}'
+    payload = json.dumps(
+        dict(
+            batch_indices=batch_indices,
+            pairs=batch_pairs,
+            request=batch_body,
+            response=batch_resp,
+            dollars=batch_dollars,
+        ),
+        indent=1,
+        ensure_ascii=False,
+    )
+    suffix = 1
+    while True:
+        stem = base_stem if suffix == 1 else f'{base_stem}-{suffix}'
+        path = fb_dir / f'{stem}.json'
+        try:
+            with path.open('x', encoding='utf-8', newline='\n') as stream:
+                stream.write(payload)
+            return stem, path
+        except FileExistsError:
+            suffix += 1
+
+
 def _receipt_file(run_dir: Path) -> Path:
     return run_dir / 'model-receipts.jsonl'
 
@@ -903,6 +1369,7 @@ def logged_run(
         return None
     receipt_file = _receipt_file(run_dir)
     expected = _call_digests(run_dir, sent_results)
+    expected_failed_batches, _ = _failed_batches_info(run_dir)
     if receipt_file.is_file():
         scan = model_receipts.scan_receipts(receipt_file)
         if scan.torn_lines:
@@ -913,7 +1380,11 @@ def logged_run(
                 continue
             meta = summary.outcome.get('metadata') or {}
             sealed = meta.get('call_digests') or {}
-            if expected and all(sealed.get(name) == digest for name, digest in expected.items()):
+            sealed_fb = meta.get('failed_batch_digests') or {}
+            if (expected_failed_batches
+                    and not all(sealed_fb.get(name) == digest for name, digest in expected_failed_batches.items())):
+                continue
+            if (expected or expected_failed_batches) and all(sealed.get(name) == digest for name, digest in expected.items()):
                 verified = model_receipts.verify_attempt(
                     receipt_file, summary.receipt_id, require_settled=False
                 )
@@ -953,6 +1424,12 @@ def logged_run(
                                 manifest_digests = manifest.get('call_digests')
                                 if not isinstance(manifest_digests, dict) or not all(
                                     manifest_digests.get(name) == digest for name, digest in expected.items()
+                                ):
+                                    continue
+                            if expected_failed_batches:
+                                manifest_fb = manifest.get('failed_batch_digests')
+                                if not isinstance(manifest_fb, dict) or not all(
+                                    manifest_fb.get(name) == digest for name, digest in expected_failed_batches.items()
                                 ):
                                     continue
                     return summary.receipt_id
@@ -1000,12 +1477,34 @@ def reconcile_ledger(name, run_dir, results):
                          service_tier=(call.get('response') or {}).get('service_tier'))
             _calls.append_ledger_row(LEDGER, entry, already_locked=True)
             rows.append(entry)
+        fb_dir = run_dir / 'failed-batches'
+        if fb_dir.is_dir():
+            for fb_path in sorted(fb_dir.glob('*.json')):
+                if not fb_path.is_file():
+                    continue
+                doc = json.loads(fb_path.read_text(encoding='utf-8'))
+                resp = doc.get('response') or {}
+                req = doc.get('request') or {}
+                fb_dollars = responses_dollars(resp, req.get('model')) if (isinstance(resp, dict) and resp.get('usage')) else float(doc.get('dollars') or 0.0)
+                if not fb_dollars:
+                    continue
+                call_id = fb_path.stem
+                matches = [r for r in rows if r.get('run') == name and r.get('call') == call_id]
+                if len(matches) > 1 or (matches and Decimal(str(matches[0]['dollars'])) != Decimal(str(fb_dollars))):
+                    raise RuntimeError('Saved failed-batch identity cost conflicts with the ledger; retain for reconciliation')
+                if matches:
+                    continue
+                entry = dict(run=name, call=call_id, dollars=fb_dollars,
+                             service_tier=resp.get('service_tier') if isinstance(resp, dict) else None)
+                _calls.append_ledger_row(LEDGER, entry, already_locked=True)
+                rows.append(entry)
 
 
 def log_receipt(run_dir, params, metrics, status='FINISHED'):
     """Seal the run directory's exact call digests, prompt, and results into local JSONL receipts."""
     receipt_file = _receipt_file(run_dir)
     digests = _call_digests(run_dir)
+    failed_batch_digests, _ = _failed_batches_info(run_dir)
     prompt_sha = model_receipts.prompt_digest(_prompt())
     model = params.get('model') or ''
     local = is_local(model)
@@ -1019,7 +1518,17 @@ def log_receipt(run_dir, params, metrics, status='FINISHED'):
             served_models.add(served)
             if model_receipts.check_served_model(active_model, served, local=local, stage='identity_judge', warn=False):
                 mismatches.append(dict(call=name, requested=active_model, served=served))
-    manifest_payload = json.dumps(dict(params=params, call_digests=digests), sort_keys=True, ensure_ascii=False)
+    for name in sorted(failed_batch_digests):
+        fb_data = json.loads((run_dir / 'failed-batches' / name).read_text(encoding='utf-8'))
+        served = model_receipts.served_model_from_response(fb_data.get('response'))
+        if served:
+            served_models.add(served)
+            if model_receipts.check_served_model(active_model, served, local=local, stage='identity_judge', warn=False):
+                mismatches.append(dict(call=f'failed-batches/{name}', requested=active_model, served=served))
+    manifest_obj = dict(params=params, call_digests=digests)
+    if failed_batch_digests:
+        manifest_obj['failed_batch_digests'] = failed_batch_digests
+    manifest_payload = json.dumps(manifest_obj, sort_keys=True, ensure_ascii=False)
     results_bytes = (run_dir / 'results.jsonl').read_bytes() if (run_dir / 'results.jsonl').is_file() else b''
     intent = model_receipts.record_intent(
         receipt_file,
@@ -1032,7 +1541,8 @@ def log_receipt(run_dir, params, metrics, status='FINISHED'):
         request_payload=manifest_payload,
         estimated_usd=metrics.get('dollars', 0.0),
         local=local,
-        metadata=dict(run_dir=str(run_dir), params=params, call_count=len(digests)),
+        metadata=dict(run_dir=str(run_dir), params=params, call_count=len(digests),
+                      **({'failed_batch_digests': failed_batch_digests} if failed_batch_digests else {})),
     )
     rid = intent['receipt_id']
     served_summary = next(iter(served_models)) if len(served_models) == 1 else (','.join(sorted(served_models)) if served_models else None)
@@ -1052,6 +1562,7 @@ def log_receipt(run_dir, params, metrics, status='FINISHED'):
         local=local,
         error=params.get('stopped') if status != 'FINISHED' else None,
         metadata=dict(run_dir=str(run_dir), metrics=metrics, call_digests=digests,
+                      **({'failed_batch_digests': failed_batch_digests} if failed_batch_digests else {}),
                       **({'mismatches': mismatches} if mismatches else {})),
     )
     model_receipts.maybe_mirror_mlflow(
@@ -1095,12 +1606,14 @@ def finish(
         counts[r['verdict'] or 'error'] = counts.get(r['verdict'] or 'error', 0) + 1
     if not_sent_results:
         counts['not_sent'] = len(not_sent_results)
+    failed_batch_digests, failed_batch_dollars = _failed_batches_info(run_dir)
     metrics = dict(
         pairs=len(pairs),
         judged=len(sent_results),
         **({'not_sent': len(not_sent_results)} if not_sent_results else {}),
+        **({'failed_batches': len(failed_batch_digests)} if failed_batch_digests else {}),
         seconds=round(time.time() - started, 1),
-        dollars=round(sum(r.get('dollars') or 0 for r in sent_results), 4),
+        dollars=round(sum(r.get('dollars') or 0 for r in sent_results) + failed_batch_dollars, 4),
         **{f'n_{k}': v for k, v in counts.items()},
     )
     params = dict(model=args.model, prompt=PROMPT_VERSION, pairs=args.pairs)
@@ -1111,7 +1624,7 @@ def finish(
     if stopped is not None:
         params['stopped'] = (stopped if isinstance(stopped, str) else f'{type(stopped).__name__}: {stopped}')[:480]
     call_digests = _call_digests(run_dir)
-    if not sent_results and not call_digests and not_sent_results:
+    if not sent_results and not call_digests and not failed_batch_digests and not_sent_results:
         summary = dict(
             receipt_id=None,
             dispatch_state='not-sent',
@@ -1235,13 +1748,23 @@ def main():
                     help='identity request context mode (default: legacy)')
     ap.add_argument('--context-file', type=Path, default=None,
                     help='verified complete-conversation context bundle (required with --identity-context complete-conversation)')
+    ap.add_argument('--batch-size', type=int, default=None,
+                    help='pairs per legacy judgment call (default: 10 local, 1 cloud; env WARY_IDENTITY_BATCH_SIZE)')
     args = ap.parse_args()
     mode = validate_context_mode(args.identity_context)
     if mode == COMPLETE_CONVERSATION_CONTEXT and args.context_file is None:
         ap.error('--identity-context complete-conversation requires --context-file')
     if mode == LEGACY_CONTEXT and args.context_file is not None:
         ap.error('--context-file is only permitted with --identity-context complete-conversation')
+    if args.batch_size is not None and args.batch_size < 1:
+        ap.error('--batch-size must be positive')
+    if mode != LEGACY_CONTEXT and args.batch_size is not None and args.batch_size > 1:
+        ap.error('--batch-size > 1 is only supported in legacy identity context mode')
     local = is_local(args.model)
+    try:
+        batch_size = resolve_batch_size(args.model, batch_size=args.batch_size, context_mode=mode, local=local)
+    except ValueError as exc:
+        ap.error(str(exc))
     if local:
         from wary.extract.shared_gateway import shared_background_workers
         workers = shared_background_workers(
@@ -1324,11 +1847,21 @@ def main():
     if not local:
         reconcile_ledger(args.out, run_dir, results)
     saved = {r['i'] for r in results}
+    results_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def _record_result(res):
+        with results_lock:
+            results.append(res)
+
+    def _check_cloud_budget():
+        if not local and api_billing.check_route(model_id(args.model)) not in ('local', 'antigravity', *owner.SEAT_PROVIDERS) and spent() >= BUDGET:
+            stop_event.set()
+            raise SystemExit(f'budget: refused before sending: identity dollar cap (${BUDGET:g}) already reached')
 
     def one(i_pair):
         i, pair = i_pair
-        if not local and api_billing.check_route(model_id(args.model)) not in ('local', 'antigravity', *owner.SEAT_PROVIDERS) and spent() >= BUDGET:
-            raise SystemExit(f'budget: refused before sending: identity dollar cap (${BUDGET:g}) already reached')
+        _check_cloud_budget()
         t = time.time()
         try:
             body, resp, out, dollars = fn(pair)
@@ -1343,7 +1876,8 @@ def main():
                 error=str(refused)[:400],
                 seconds=round(time.time() - t, 2),
             )
-        except api_billing.NOT_SENT:
+        except (*api_billing.NOT_SENT, SystemExit, KeyboardInterrupt):
+            stop_event.set()
             raise
         except Exception as error:  # noqa: BLE001 - one pair's failure leaves it pending; the others keep their verdicts
             print(f'pair {i}: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
@@ -1357,19 +1891,100 @@ def main():
             reconcile_ledger(args.out, run_dir, [result])
         return result
 
+    def run_single(i_pair):
+        if stop_event.is_set():
+            return
+        _record_result(one(i_pair))
+
+    def run_chunk(chunk):
+        if stop_event.is_set():
+            return
+        if len(chunk) <= 1 or not all(_is_batchable_pair(pair) for _, pair in chunk):
+            for i_pair in chunk:
+                if stop_event.is_set():
+                    return
+                _record_result(one(i_pair))
+            return
+        _check_cloud_budget()
+        if stop_event.is_set():
+            return
+        batch_indices = [idx for idx, _ in chunk]
+        batch_pairs = [pair for _, pair in chunk]
+        t = time.time()
+        batch_body = None
+        batch_resp = None
+        valid_map: dict[int, dict] = {}
+        batch_dollars = 0.0
+        try:
+            batch_body, batch_resp, valid_map, batch_dollars = dispatch_batch(chunk, args.model)
+        except (*api_billing.NOT_SENT, SystemExit, KeyboardInterrupt):
+            stop_event.set()
+            raise
+        except Exception as error:  # noqa: BLE001 - fail-closed fallback to single-pair dispatch for unresolved pairs
+            print(f'batch {batch_indices}: {type(error).__name__}: {error}; falling back to single-pair',
+                  file=sys.stderr, flush=True)
+            valid_map = {}
+        elapsed = time.time() - t
+        if not local and batch_dollars > 0 and not valid_map:
+            fb_stem, _ = _save_failed_batch(run_dir, batch_indices, batch_pairs, batch_body, batch_resp, batch_dollars)
+            from wary.extract import calls as _calls
+            _calls.append_ledger_row(
+                LEDGER,
+                dict(run=args.out, call=fb_stem, dollars=batch_dollars,
+                     service_tier=(batch_resp or {}).get('service_tier') if isinstance(batch_resp, dict) else None),
+            )
+        if valid_map:
+            billing_index = next(idx for idx in batch_indices if idx in valid_map)
+            per_pair_seconds = round(elapsed / len(valid_map), 2)
+            batch_meta = dict(batch_indices=batch_indices, pairs=batch_pairs)
+            for i, pair in chunk:
+                if i not in valid_map:
+                    continue
+                pair_dollars = batch_dollars if i == billing_index else 0.0
+                call_doc = dict(pair=pair, batch=batch_meta, request=batch_body, response=batch_resp)
+                with (run_dir / 'calls' / f'{i:04d}.json').open('x', encoding='utf-8', newline='\n') as stream:
+                    stream.write(json.dumps(call_doc, indent=1, ensure_ascii=False))
+                res = row(i, pair, valid_map[i], per_pair_seconds, pair_dollars, error=None)
+                if not local:
+                    reconcile_ledger(args.out, run_dir, [res])
+                _record_result(res)
+        for i, pair in chunk:
+            if i not in valid_map:
+                if stop_event.is_set():
+                    return
+                _record_result(one((i, pair)))
+
+    unjudged = [i_pair for i_pair in enumerate(pairs) if i_pair[0] not in saved]
+    use_batching = (mode == LEGACY_CONTEXT and batch_size > 1 and dispatch is _DEFAULT_DISPATCH and len(unjudged) > 1)
     stopped = None
     with ThreadPoolExecutor(workers) as pool:
-        futures = [pool.submit(one, i_pair) for i_pair in enumerate(pairs) if i_pair[0] not in saved]
-        for future in futures:
-            try:
-                results.append(future.result())
-            except CancelledError:
-                continue
-            except BaseException as error:  # noqa: BLE001 - a budget or call-cap stop (SystemExit) or an interrupt:
-                if stopped is None:      # the pairs already judged are written and sealed below, then it is raised
-                    stopped = error
-                    for other in futures:
-                        other.cancel()
+        if use_batching:
+            prompt_char_cap = (
+                _local_batch_prompt_char_cap(model_id(args.model), batch_size=batch_size)
+                if local else BATCH_MAX_PROMPT_CHARS
+            )
+            chunks = group_pairs_for_batching(unjudged, batch_size, max_prompt_chars=prompt_char_cap)
+            futures = [pool.submit(run_chunk, chunk) for chunk in chunks]
+        else:
+            futures = [pool.submit(run_single, i_pair) for i_pair in unjudged]
+        try:
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except CancelledError:
+                    continue
+                except BaseException as error:  # noqa: BLE001 - a budget or call-cap stop (SystemExit) or an interrupt:
+                    if stopped is None:      # the pairs already judged are written and sealed below, then it is raised
+                        stopped = error
+                        stop_event.set()
+                        for other in futures:
+                            other.cancel()
+        except BaseException as error:  # noqa: BLE001 - KeyboardInterrupt while awaiting workers
+            if stopped is None:
+                stopped = error
+                stop_event.set()
+                for other in futures:
+                    other.cancel()
     try:
         if mode == LEGACY_CONTEXT:
             finish(run_dir, args, pairs, results, started, stopped)

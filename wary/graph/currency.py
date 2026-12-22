@@ -199,6 +199,56 @@ def coverage_path(group: str) -> Path:
     return records.record_path(group).with_name('currency.json')
 
 
+def latest_review_path(group: str) -> Path:
+    return coverage_path(group).with_name('currency-latest.json')
+
+
+def publish_review_pointer(
+    run: Path,
+    group: str,
+    summary: dict,
+    *,
+    target_id: str | None = None,
+    enqueue: bool = True,
+) -> dict:
+    """Persist the group's latest read-only currency review summary and enqueue positive hits for owner review."""
+    from datetime import datetime, timezone
+    run_resolved = Path(run).resolve()
+    pointer = dict(
+        group=group,
+        target_id=target_id or owner.neo4j_target_id(),
+        updated_at=datetime.now(timezone.utc).isoformat(),
+        run_dir=str(run_resolved),
+        review_json=str(run_resolved / 'review.json'),
+        review_md=str(run_resolved / 'review.md'),
+        yes=int(summary.get('yes', 0)),
+        no=int(summary.get('no', 0)),
+        held=int(summary.get('held', 0)),
+        unanswered=int(summary.get('unanswered', 0)),
+        missing_families=int(summary.get('missing_families', 0)),
+    )
+    write_json(latest_review_path(group), pointer)
+    if enqueue and pointer['yes'] > 0:
+        from wary.graph import review_queue
+        review_queue.add(
+            'currency',
+            f'currency:{group}',
+            f"{pointer['yes']} currency relation candidate(s) ready for owner review",
+            layer='currency',
+            key=sha(str(run_resolved))[:12],
+            item=dict(
+                yes=pointer['yes'],
+                held=pointer['held'],
+                missing_families=pointer['missing_families'],
+                review_md=pointer['review_md'],
+                review_json=pointer['review_json'],
+            ),
+            where=review_queue.relative(run_resolved),
+            group=group,
+        )
+    return pointer
+
+
 # --- selection (pure) ---------------------------------------------------------------------------------------------
 
 def _clean_project_names(raw) -> list[str]:
@@ -1926,7 +1976,13 @@ def main(argv=None) -> int:
             run, a.dollars, a.calls, max_tokens=a.max_tokens, reasoning_effort=a.reasoning_effort,
         ))))
     elif a.step == 'review':
+        selected = read_json(run / 'pairs.json') or {}
+        if a.group and selected.get('group') and a.group != selected['group']:
+            raise SystemExit(f"selection belongs to group {selected['group']}, not {a.group}")
         result = review(run, a.threshold, pin_all=a.pin_all)
+        review_group = a.group or selected.get('group')
+        if review_group:
+            publish_review_pointer(run, review_group, result, target_id=selected.get('target_id'))
         print(json.dumps(dict(currency='review', **result)))
         return 2 if result['missing_families'] else 0
     elif a.step == 'apply':
@@ -1952,5 +2008,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     raise SystemExit(main())

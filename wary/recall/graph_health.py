@@ -24,6 +24,7 @@ if not __package__:
 
 from wary.graph import backup, records
 from wary.intake import owner
+from wary.recall import supersession
 
 MAX_LIMIT = 100
 DEFAULT_LIMIT = 30
@@ -94,12 +95,13 @@ def gallery_queries() -> dict[str, str]:
     Every query filters anomalous candidates and applies a bounded pre-limit BEFORE `published_node()`
     so Graph Gallery and structural scouts never scan 24k+ entities through nested `EXISTS` predicates.
     """
+    not_suspended = supersession.suspended_by_exclusion_cypher('r')
     return {
         'contract_matrix': owner.schema_text(
             'MATCH (:Entity {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(:Entity {group_id:$g}) '
             'RETURN coalesce(r.wary_contract, \'(none)\') AS contract, coalesce(r.name, \'(none)\') AS kind, count(r) AS total, '
-            'sum(CASE WHEN r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL THEN 1 ELSE 0 END) AS current, '
-            'sum(CASE WHEN r.invalid_at IS NOT NULL OR coalesce(r.wary_current,false)=false THEN 1 ELSE 0 END) AS historical, '
+            f'sum(CASE WHEN r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} THEN 1 ELSE 0 END) AS current, '
+            f'sum(CASE WHEN r.invalid_at IS NOT NULL OR coalesce(r.wary_current,false)=false OR NOT ({not_suspended}) THEN 1 ELSE 0 END) AS historical, '
             'sum(CASE WHEN r.valid_at = r.created_at THEN 1 ELSE 0 END) AS eq_created, '
             'sum(CASE WHEN r.wary_source_ref IS NULL OR r.wary_source_ref=\'\' THEN 1 ELSE 0 END) AS missing_source_ref, '
             'sum(CASE WHEN r.wary_evidence IS NULL OR r.wary_evidence=\'\' OR r.wary_evidence=\'[]\' THEN 1 ELSE 0 END) AS missing_evidence, '
@@ -109,7 +111,7 @@ def gallery_queries() -> dict[str, str]:
         'supersession_candidates': (
             owner.schema_text(
                 'MATCH (:Entity {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(s:Entity {group_id:$g}) '
-                'WHERE r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL '
+                f'WHERE r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} '
                 'AND r.name IN [\'DECISION\',\'CORRECTION\',\'REQUIREMENT\',\'OWNS\',\'USES\',\'PROJECT_STATE\'] '
                 'AND r.valid_at IS NOT NULL AND NOT s:Person '
                 'WITH s, count(r) AS active_records, collect(DISTINCT r.name) AS kinds, '
@@ -131,10 +133,10 @@ def gallery_queries() -> dict[str, str]:
                 f'WITH norm_key, x WHERE {_PUBLISHED_NODE_X} '
                 'CALL (x) { MATCH (:Entity {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(x) '
                 'WHERE r.wary_contract IN $contracts AND r.wary_committed=true '
-                'AND r.wary_current=true AND r.invalid_at IS NULL RETURN count(r) AS in_current } '
+                f'AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} RETURN count(r) AS in_current }} '
                 'CALL (x) { MATCH (x)-[r:RELATES_TO {group_id:$g}]->(:Entity {group_id:$g}) '
                 'WHERE r.wary_contract IN $contracts AND r.wary_committed=true '
-                'AND r.wary_current=true AND r.invalid_at IS NULL RETURN count(r) AS out_current } '
+                f'AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} RETURN count(r) AS out_current }} '
                 'WITH norm_key, collect({uuid:x.uuid, name:x.name, labels:labels(x), scope:x.wary_scope, '
                 'in_current:in_current, out_current:out_current}) AS candidates '
                 'WHERE size(candidates) > 1 '
@@ -194,10 +196,11 @@ def gallery_queries() -> dict[str, str]:
 def _zero_alias_query(label: str | None, url_only: bool) -> str:
     label_clause = f' AND "{label}" IN labels(n)' if label else ' AND NOT n:Person AND NOT n:Assistant'
     url_filter = " AND (r.fact CONTAINS 'http://' OR r.fact CONTAINS 'https://')" if url_only else ''
+    not_suspended = supersession.suspended_by_exclusion_cypher('r')
     return (
         owner.schema_text(
             'MATCH (:Entity {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(n:Entity {group_id:$g}) '
-            'WHERE r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL '
+            f'WHERE r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} '
             f'AND r.wary_contract IN $contracts{url_filter} '
             f'AND size(coalesce(n.wary_aliases,[])) = 0{label_clause} '
             'WITH n, count(r) AS in_current, '
@@ -213,6 +216,7 @@ def _zero_alias_query(label: str | None, url_only: bool) -> str:
 
 def _duplicate_candidates_query(label: str | None) -> str:
     label_clause = f' AND "{label}" IN labels(n)' if label else ''
+    not_suspended = supersession.suspended_by_exclusion_cypher('r')
     return (
         owner.schema_text(
             'MATCH (n:Entity {group_id:$g}) WHERE n.name IS NOT NULL AND trim(n.name) <> \'\' '
@@ -223,10 +227,10 @@ def _duplicate_candidates_query(label: str | None) -> str:
             'UNWIND raw_nodes[0..6] AS x '
             f'WITH norm_key, x WHERE {_PUBLISHED_NODE_X} '
             'CALL (x) { MATCH (:Entity {group_id:$g})-[r:RELATES_TO {group_id:$g}]->(x) '
-            'WHERE r.wary_contract IN $contracts AND r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL '
+            f'WHERE r.wary_contract IN $contracts AND r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} '
             'RETURN count(r) AS in_current } '
             'CALL (x) { MATCH (x)-[r:RELATES_TO {group_id:$g}]->(:Entity {group_id:$g}) '
-            'WHERE r.wary_contract IN $contracts AND r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL '
+            f'WHERE r.wary_contract IN $contracts AND r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL AND {not_suspended} '
             'RETURN count(r) AS out_current } '
             'WITH norm_key, collect({uuid:x.uuid, name:x.name, labels:labels(x), scope:x.wary_scope, '
             'aliases:coalesce(x.wary_aliases,[]), in_current:in_current, out_current:out_current}) AS candidates '

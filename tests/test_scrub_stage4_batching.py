@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import re
 
 import pytest
@@ -188,3 +189,112 @@ def test_excerpter_fallback_and_overlap():
     out2 = scrub._excerpt_cited_message(text, ["A" * 100])
     assert len(out2) <= 1600
     assert "..." in out2 or len(out2) <= 1600
+
+
+def test_screen_list_preserves_hash_in_names_and_patterns(tmp_path):
+    """Inline `#` inside `name:` and `pattern:` rules must not be truncated as comments."""
+    rules_file = tmp_path / "screen.txt"
+    rules_file.write_text(
+        "# Full-line comment\n"
+        "name: Client #2\n"
+        "pattern: (?i)case\\s*#[0-9]{4}\n"
+        "pattern: (?i)#[0-9]{5}\n",
+        encoding="utf-8",
+    )
+    sl = scrub.ScreenList.load(rules_file)
+    assert sl.names == ["Client #2"]
+    assert len(sl.patterns) == 2
+    assert scrub.screen("Discussed Client #2 timeline.", sl).flagged
+    assert scrub.screen("Opened case #4821 today.", sl).flagged
+    assert scrub.screen("Ticket #90210 is private.", sl).flagged
+    # Must NOT have truncated `pattern: (?i)#[0-9]{5}` into `(?i)` matching arbitrary clean text!
+    assert not scrub.screen("Completely ordinary public sentence.", sl).flagged
+
+    solo_file = tmp_path / "solo.txt"
+    solo_file.write_text("# header\npolicy: no-confidential-rules # solo install\n", encoding="utf-8")
+    solo = scrub.ScreenList.load(solo_file)
+    assert solo.allow_empty_policy is True
+    assert solo.rule_count == 0
+
+
+def test_quote_is_untouched_fails_closed_when_quote_absent_from_masked_text():
+    """Quotes absent from masked_text must fail closed even when orig_text is None or overlaps redaction."""
+    masked = "We reviewed [REDACTED_1] before deciding to ship."
+    orig = "We reviewed Project Alpha before deciding to ship."
+    assert not scrub.quote_is_untouched("Project Alpha before deciding", masked, orig_text=None)
+    assert not scrub.quote_is_untouched("totally fabricated quote", masked, orig_text=None)
+    assert not scrub.quote_is_untouched("Alpha before deciding", masked, orig_text=orig)
+
+    clean_masked = "First sentence is clean. Second mentions [REDACTED_1]."
+    clean_orig = "First sentence is clean. Second mentions Project Alpha."
+    assert scrub.quote_is_untouched("First sentence is clean.", clean_masked, orig_text=clean_orig)
+    assert scrub.quote_is_untouched("First sentence is clean.", clean_masked, orig_text=None)
+
+
+def test_assert_dispatch_screen_clean_covers_all_dynamic_shapes(tmp_path, monkeypatch):
+    """Dispatch guard must fail closed across messages, sibling keys, dict keys, bytes, sets, and numeric scalars."""
+    rules_file = tmp_path / "screen.txt"
+    rules_file.write_text("name: Acme Corp\npattern: \\b90210\\b\nname: input_text\n", encoding="utf-8")
+    monkeypatch.setenv("WARY_SCRUB_PATH", str(rules_file))
+    monkeypatch.delenv("WARY_ALLOW_NO_SCREEN_RULES", raising=False)
+
+    blocked_payloads = [
+        {"messages": [{"role": "user", "content": "Discuss Acme Corp deal."}]},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": "Acme Corp"}]}]},
+        {"messages": [{"role": "user", "content": "Clean."}, {"role": "assistant", "tool_calls": [{"function": {"arguments": '{"c":"Acme Corp"}'}}]}]},
+        {"input": None, "prompt": "Summary for Acme Corp"},
+        {"messages": [], "prompt": "Acme Corp"},
+        {"input": "Clean.", "tools": [{"type": "function", "function": {"name": "lookup", "description": "Acme Corp lookup"}}]},
+        {"input": "Clean.", "system": "Confidential Acme Corp context"},
+        {"input": "Clean.", "instructions": "Dynamic instruction citing Acme Corp"},
+        {"input": "Clean.", "metadata": {"Acme Corp": "ok"}},
+        {"messages": [{"role": "user", "content": "Clean.", "metadata": {"Acme Corp": "ok"}}]},
+        {"input": b"Acme Corp"},
+        {"messages": [{"role": "user", "content": b"Acme Corp"}]},
+        {"messages": [{"role": "user", "content": "Clean.", "case_id": 90210}]},
+        {"input": {"Acme Corp"}},
+        {"text": "Acme Corp"},
+        {90210: "Clean."},
+        # Mismatched protocol value (`input_text` is only valid under `type`, not `role`)
+        {"messages": [{"role": "input_text", "content": "Clean."}]},
+    ]
+    for payload in blocked_payloads:
+        with pytest.raises(ValueError, match="unmasked screen match"):
+            scrub.assert_dispatch_screen_clean(payload)
+
+    # Clean Responses and Chat Completions payloads pass cleanly (valid `type: input_text` and JSON-schema `text` envelope allowed)
+    scrub.assert_dispatch_screen_clean({
+        "model": "gpt-6.1-terra",
+        "store": False,
+        "text": {"format": {"type": "json_schema", "name": "records", "schema": {"type": "object"}}},
+        "instructions": "Extract decisions cleanly.",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Clean public question."}]}],
+    })
+    scrub.assert_dispatch_screen_clean({
+        "model": "local-model",
+        "messages": [{"role": "user", "content": "Clean public question."}],
+    })
+
+
+def test_lantern_example_html_links_resolve_on_disk():
+    """Shipped Lantern-recall-example.html links must resolve to real files on disk."""
+    repo_root = Path(__file__).resolve().parents[1]
+    html_path = repo_root / "distribution" / "example" / "Lantern-recall-example.html"
+    in_standalone_export = False
+    if not html_path.is_file():
+        html_path = repo_root / "example" / "Lantern-recall-example.html"
+        in_standalone_export = True
+    text = html_path.read_text(encoding="utf-8")
+    hrefs = re.findall(r'href="([^"]+)"', text)
+    assert "Lantern-source-receipt.md" in hrefs
+    assert "../README.md" in hrefs
+    assert "README.md" not in hrefs
+    for target in hrefs:
+        if target.startswith(("http://", "https://", "#")):
+            continue
+        if not in_standalone_export and target == "../README.md":
+            # In dev tree, distribution/example/Lantern-recall-example.html ships to Wary/example/ beside Wary/README.md
+            assert (repo_root / "distribution" / "v1_docs" / "README.md").is_file()
+        else:
+            assert (html_path.parent / target).is_file(), f"Broken link in {html_path}: {target}"
+

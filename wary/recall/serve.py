@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import UUID
 from typing import Annotated
 
@@ -1829,7 +1829,7 @@ def _register_health_route(server):
 
 def _find_windows_task_conhost() -> tuple[int, float] | None:
     """Return `(pid, create_time)` for a Wary `start-services.cmd` Windows headless conhost ancestor, else None."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
     try:
         import psutil
@@ -1847,7 +1847,7 @@ def _find_windows_task_conhost() -> tuple[int, float] | None:
             cmdline = parent.cmdline()
             if not any(arg.lower() == "--headless" for arg in cmdline):
                 continue
-            if explicit_watch or any(Path(arg).name.lower() == "start-services.cmd" for arg in cmdline):
+            if explicit_watch or any(PureWindowsPath(arg).name.lower() == "start-services.cmd" for arg in cmdline):
                 return (parent.pid, float(parent.create_time()))
         except (psutil.Error, OSError):
             continue
@@ -1861,7 +1861,7 @@ def _start_windows_task_host_watcher(
     target: tuple[int, float] | None = None,
 ) -> threading.Thread | None:
     """Watch the Windows Scheduled Task's `conhost.exe --headless` ancestor so `Stop-ScheduledTask` stops `wary serve` cleanly."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
     host = _find_windows_task_conhost() if target is None else target
     if host is None:

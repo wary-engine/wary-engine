@@ -115,7 +115,7 @@ def validate_window_completion(output: Path) -> dict | None:
         run = json.loads((child / 'run.json').read_text(encoding='utf-8'))
         if run.get('status') != 'FINISHED':
             raise ValueError('Core aggregate includes an incomplete child')
-        validate_window_child(child)
+        validate_window_child(child, write_report=False)
         expected.append(dict(directory=row['directory'], **{
             name: hashlib.sha256((child / name).read_bytes()).hexdigest()
             for name in ('response.json', 'records.json', 'run.json')}))
@@ -124,16 +124,78 @@ def validate_window_completion(output: Path) -> dict | None:
     return receipt
 
 
-def validate_window_child(output: Path) -> dict:
+_UNKNOWN_MESSAGE_PREFIXES = (
+    'evidence: unknown message ',
+    'ended_evidence: unknown message ',
+    'adoption: unknown message ',
+)
+
+
+def _window_scope_problems(parsed: dict, messages: list[dict], checked: dict) -> list[dict]:
+    """Identify child problems that could be masked or altered by whole-source merge/rekeying.
+
+    Any evidence/adoption citation outside this child's native messages (including any
+    `later_clarification` entry carrying a `message` field), duplicate keys within the
+    child, or dangling `changes` references must fail closed at the child boundary.
+    Ordinary in-window per-record contract issues (where every cited message belongs to this
+    child) cannot become valid after whole-source merge and are left for `records.accept()`
+    to reject individually into `accepted.json['rejected']` and `review_queue`, matching
+    single-window ingestion.
+    """
+    allowed = {m['n'] for m in messages}
+    blocking: list[dict] = []
+    for rec in parsed.get('records') or []:
+        if not isinstance(rec, dict):
+            blocking.append(dict(key='<non-object>', problems=['record is not an object']))
+            continue
+        found: list[str] = []
+        for label, items in (
+            ('evidence', rec.get('evidence') or []),
+            ('ended_evidence', rec.get('ended_evidence') or []),
+        ):
+            for entry in items:
+                if isinstance(entry, dict) and 'message' in entry:
+                    msg_n = entry['message']
+                    if type(msg_n) is not int or msg_n not in allowed:
+                        found.append(f'{label}: unknown message {msg_n}')
+        for adoption in rec.get('adoption') or []:
+            if not isinstance(adoption, dict):
+                continue
+            for entry in adoption.get('evidence') or []:
+                if isinstance(entry, dict) and 'message' in entry:
+                    msg_n = entry['message']
+                    if type(msg_n) is not int or msg_n not in allowed:
+                        found.append(f'adoption: unknown message {msg_n}')
+        if found:
+            blocking.append(dict(key=rec.get('key', ''), problems=found))
+    for item in checked.get('problems') or []:
+        structural = [
+            msg for msg in (item.get('problems') or [])
+            if msg == 'duplicate key'
+            or msg.startswith(_UNKNOWN_MESSAGE_PREFIXES)
+            or (msg.startswith('changes ') and 'not an earlier record' in msg)
+        ]
+        if structural:
+            blocking.append(dict(key=item.get('key', ''), problems=structural))
+    return blocking
+
+
+def validate_window_child(output: Path, *, write_report: bool = True) -> dict:
     """A record invalid in its read window cannot borrow another window's source."""
     from wary.graph import records
     messages = json.loads((output / 'messages.json').read_text(encoding='utf-8'))
     parsed = json.loads((output / 'records.json').read_text(encoding='utf-8'))
     checked = records.validate(parsed, messages)
     checked['problems'] += records.verbatim(parsed, messages)
-    if checked['problems']:
-        (output / 'aggregation-validation.json').write_text(
-            json.dumps(checked, ensure_ascii=False, indent=2), encoding='utf-8')
+    blocking = _window_scope_problems(parsed, messages, checked)
+    if write_report and (checked['problems'] or blocking):
+        report = dict(checked)
+        if blocking and not report['problems']:
+            report['problems'] = blocking
+        temp = output / 'aggregation-validation.json.tmp'
+        temp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+        temp.replace(output / 'aggregation-validation.json')
+    if blocking:
         raise ValueError('Core window records fail validation against their own native messages; source remains incomplete')
     return checked
 

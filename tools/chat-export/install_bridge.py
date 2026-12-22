@@ -333,8 +333,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "").replace("-", "") != "utf8":
+        sys.stdout.reconfigure(encoding="utf-8", errors=getattr(sys.stdout, "errors", None))
     parser = argparse.ArgumentParser(description="Manage the Wary Chat Export Native Messaging bridge.")
     parser.add_argument("--state-dir", help="Override bridge state directory")
     sub = parser.add_subparsers(dest="command", required=True)

@@ -174,8 +174,8 @@ class ScreenList:
                 raise ScreenConfigurationError("Configured screen-list path is not a readable file.")
             screen.file_found = True
             for line_no, raw in enumerate(target.read_text(encoding="utf-8-sig").splitlines(), 1):
-                line = raw.partition("#")[0].strip()
-                if not line:
+                line = raw.strip()
+                if not line or line.startswith("#"):
                     continue
                 lower = line.lower()
                 if lower.startswith("name:") and line[5:].strip():
@@ -188,8 +188,8 @@ class ScreenList:
                             f"Invalid regex pattern on line {line_no} of screen-list file.",
                             line_no=line_no,
                         ) from None
-                elif lower.startswith("policy:") and line[7:].strip():
-                    val = line[7:].strip().lower()
+                elif lower.startswith("policy:") and line[7:].partition("#")[0].strip():
+                    val = line[7:].partition("#")[0].strip().lower()
                     if val == NO_RULES_POLICY_VALUE:
                         screen.allow_empty_policy = True
                     else:
@@ -1362,12 +1362,11 @@ def quote_is_untouched(quote: str, masked_text: str, orig_text: str | None = Non
     if not quote or has_redaction_placeholder(quote):
         return False
     bounds = _sentence_bounds_in(masked_text, quote)
-    if bounds is not None:
-        sentence = masked_text[bounds[0]:bounds[1]]
-        if has_redaction_placeholder(sentence):
-            return False
-    else:
-        sentence = quote
+    if bounds is None:
+        return False
+    sentence = masked_text[bounds[0]:bounds[1]]
+    if has_redaction_placeholder(sentence):
+        return False
     if orig_text is not None:
         if quote not in orig_text:
             return False
@@ -1418,25 +1417,78 @@ def assert_screen_clean(text: str, screen_list: ScreenList, *, label: str = "pro
         raise ValueError(f"unmasked screen match in {label}; refusing dispatch")
 
 
-def _extract_dispatch_input_text(body: dict) -> str:
-    raw = body.get("input")
-    if isinstance(raw, str):
-        return raw
-    if isinstance(raw, list):
-        parts: list[str] = []
-        for item in raw:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                content = item.get("content")
-                if isinstance(content, str):
-                    parts.append(content)
-                elif isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict) and isinstance(block.get("text"), str):
-                            parts.append(block["text"])
-        return "\n".join(parts)
-    return ""
+_DISPATCH_TRANSPORT_KEYS = frozenset({
+    "model", "store", "max_output_tokens", "max_tokens", "max_completion_tokens",
+    "temperature", "top_p", "reasoning", "service_tier", "stream",
+    "response_format", "prompt_cache_key", "prompt_cache_retention",
+})
+_DISPATCH_ENVELOPE_KEYS = frozenset({
+    "input", "messages", "instructions", "system", "prompt", "tools", "metadata",
+    "role", "type", "content", "text", "input_text", "output_text",
+    "name", "tool_calls", "function", "arguments", "id", "call_id", "output",
+    "url", "image_url", "detail", "description", "parameters", "properties", "required",
+})
+_DISPATCH_PROTOCOL_KEY_VALUES = {
+    "role": frozenset({"system", "developer", "user", "assistant", "tool", "function"}),
+    "type": frozenset({
+        "text", "input_text", "output_text", "input_image", "image_url",
+        "input_file", "function", "web_search_preview", "web_search",
+    }),
+}
+
+
+def _is_schema_format_envelope(value: object) -> bool:
+    return isinstance(value, dict) and bool(value) and set(value).issubset({"format", "verbosity"})
+
+
+def _iter_dispatch_dynamic_strings(value: object, *, key: str | None = None):
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        allowed = _DISPATCH_PROTOCOL_KEY_VALUES.get(key or "")
+        if value and not (allowed is not None and value in allowed):
+            yield value
+        return
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        decoded = bytes(value).decode("utf-8", errors="replace")
+        if decoded:
+            yield decoded
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str):
+                if k and k not in _DISPATCH_ENVELOPE_KEYS:
+                    yield k
+                yield from _iter_dispatch_dynamic_strings(v, key=k)
+            else:
+                yield from _iter_dispatch_dynamic_strings(k)
+                yield from _iter_dispatch_dynamic_strings(v)
+        return
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _iter_dispatch_dynamic_strings(item)
+        return
+    rendered = str(value)
+    if rendered:
+        yield rendered
+
+
+def _extract_dispatch_input_text(body: object) -> str:
+    if not isinstance(body, dict):
+        return "\n".join(_iter_dispatch_dynamic_strings(body))
+    parts: list[str] = []
+    for k, v in body.items():
+        if isinstance(k, str) and k in _DISPATCH_TRANSPORT_KEYS:
+            continue
+        if k == "text" and _is_schema_format_envelope(v):
+            continue
+        if isinstance(k, str):
+            if k and k not in _DISPATCH_ENVELOPE_KEYS:
+                parts.append(k)
+        else:
+            parts.extend(_iter_dispatch_dynamic_strings(k))
+        parts.extend(_iter_dispatch_dynamic_strings(v, key=k if isinstance(k, str) else None))
+    return "\n".join(parts)
 
 
 def _iter_decoded_strings(value):
@@ -1471,12 +1523,14 @@ def assert_object_screen_clean(obj: object, screen_list: ScreenList, *, label: s
         raise ValueError(f"unmasked screen match in {label}; refusing dispatch")
 
 
-def assert_dispatch_screen_clean(body: dict, *, label: str = "stage-3 dispatch payload") -> None:
+def assert_dispatch_screen_clean(body: object, *, label: str = "stage-3 dispatch payload") -> None:
     """Shared fail-closed dispatch screen check; enforces active rules or explicit empty policy and screens dynamic input."""
     active_screen = ScreenList.load()
     active_screen.require_active_rules()
     if active_screen.rule_count > 0:
-        assert_screen_clean(_extract_dispatch_input_text(body), active_screen, label=label)
+        extracted = _extract_dispatch_input_text(body)
+        if extracted:
+            assert_screen_clean(extracted, active_screen, label=label)
 
 
 def sanitize_review_doc(review_doc: dict, screen_list: ScreenList) -> dict:

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 from contextvars import ContextVar
 from datetime import datetime
+import importlib
 import json
 import math
 import os
@@ -46,6 +47,7 @@ from wary.recall import hook_queries as _queries
 from wary.recall.hook_queries import continuation_prompt
 from wary.recall import named_scope
 from wary.recall import hook_render as _render
+from wary.recall import hook_retrieve as _retrieve
 from wary.recall import hook_select as _selector
 from wary.intake import owner
 from wary.graph import person_names
@@ -66,6 +68,414 @@ JUDGE_FIRST_WINDOW = 2.5
 HOOK_QUERY_PLANNER = True
 MAX_PLANNED_SEARCHES = 6
 
+# Optional read-only post-Pass-1 callback seam (off by default; zero overhead when unset).
+_POST_PASS1_HOOK = None
+_POST_PASS1_MIN_BUDGET_SECONDS = 1.5
+_POST_PASS1_SPEC_RE = re.compile(
+    r'^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$'
+)
+_POST_PASS1_FALSEY = frozenset({'', '0', 'false', 'off', 'no', 'none'})
+_POST_PASS1_MAX_KEYS = 24
+_POST_PASS1_MAX_KEY_CHARS = 64
+_POST_PASS1_MAX_ITEMS = 32
+_POST_PASS1_MAX_STR_CHARS = 300
+_POST_PASS1_MAX_DEPTH = 2
+_POST_PASS1_OMIT = object()
+
+
+def register_post_pass1_hook(hook):
+    """Register an optional callback run after Pass 1 (and NODE_HOP). Returns the previous hook."""
+    global _POST_PASS1_HOOK
+    if not callable(hook):
+        raise TypeError('post-pass1 hook must be callable')
+    previous = _POST_PASS1_HOOK
+    _POST_PASS1_HOOK = hook
+    return previous
+
+
+def clear_post_pass1_hook() -> None:
+    """Clear any registered post-Pass-1 callback."""
+    global _POST_PASS1_HOOK
+    _POST_PASS1_HOOK = None
+
+
+def get_post_pass1_hook():
+    """Return the currently registered post-Pass-1 callback, or None when unset."""
+    return _POST_PASS1_HOOK
+
+
+def _resolve_post_pass1_hook():
+    """Resolve the active post-Pass-1 callback from registry, env var, or recall config.
+
+    Returns `(callable_or_none, error_summary_or_none)` and fails open on config/import errors.
+    """
+    if _POST_PASS1_HOOK is not None:
+        return _POST_PASS1_HOOK, None
+    raw_env = owner.env('POST_PASS1_HOOK')
+    if raw_env is not None:
+        spec = raw_env.strip()
+    else:
+        try:
+            cfg = owner.load_config() or {}
+        except BaseException as exc:  # noqa: BLE001 - config read failure must fail open
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            return None, {'status': 'error', 'error': format_error(exc)[:_POST_PASS1_MAX_STR_CHARS]}
+        recall_cfg = cfg.get('recall') if isinstance(cfg, dict) else None
+        raw_cfg = recall_cfg.get('post_pass1_hook') if isinstance(recall_cfg, dict) else None
+        if raw_cfg is None or raw_cfg is False:
+            return None, None
+        if not isinstance(raw_cfg, str):
+            return None, {
+                'status': 'error',
+                'error': f'invalid recall.post_pass1_hook type: {type(raw_cfg).__name__}'[:_POST_PASS1_MAX_STR_CHARS],
+            }
+        spec = raw_cfg.strip()
+    if spec.lower() in _POST_PASS1_FALSEY:
+        return None, None
+    if not _POST_PASS1_SPEC_RE.fullmatch(spec):
+        return None, {
+            'status': 'error',
+            'error': f'invalid post-pass1 hook spec {spec!r}: expected module.path:attr'[:_POST_PASS1_MAX_STR_CHARS],
+        }
+    module_name, attr_name = spec.split(':', 1)
+    try:
+        mod = importlib.import_module(module_name)
+        fn = getattr(mod, attr_name)
+    except BaseException as exc:  # noqa: BLE001 - import/lookup failure must never disrupt Pass 1
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return None, {'status': 'error', 'error': format_error(exc)[:_POST_PASS1_MAX_STR_CHARS]}
+    if not callable(fn):
+        return None, {
+            'status': 'error',
+            'error': f'post-pass1 hook {spec!r} is not callable'[:_POST_PASS1_MAX_STR_CHARS],
+        }
+    return fn, None
+
+
+def _is_valid_record_id(value) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _is_valid_optional_score(value) -> bool:
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)))
+
+
+def _extract_candidate_record_ids(item: dict) -> set[str]:
+    """Collect every record ID attached to one candidate (record, assertion leaves, duplicates, members)."""
+    ids: set[str] = set()
+    if not isinstance(item, dict):
+        return ids
+    rec = item.get('record')
+    if isinstance(rec, str) and rec.strip():
+        ids.add(rec)
+        ids.add(rec.strip())
+    assertion = item.get('assertion')
+    if isinstance(assertion, dict):
+        siblings = assertion.get('siblings')
+        if isinstance(siblings, (list, tuple)):
+            for leaf in siblings:
+                if isinstance(leaf, dict):
+                    lrec = leaf.get('record')
+                    if isinstance(lrec, str) and lrec.strip():
+                        ids.add(lrec)
+                        ids.add(lrec.strip())
+    for key in ('duplicates', 'members'):
+        rows = item.get(key)
+        if isinstance(rows, (list, tuple)):
+            for row in rows:
+                if isinstance(row, dict):
+                    rrec = row.get('record')
+                    if isinstance(rrec, str) and rrec.strip():
+                        ids.add(rrec)
+                        ids.add(rrec.strip())
+                    row_assertion = row.get('assertion')
+                    if isinstance(row_assertion, dict):
+                        row_sibs = row_assertion.get('siblings')
+                        if isinstance(row_sibs, (list, tuple)):
+                            for leaf in row_sibs:
+                                if isinstance(leaf, dict):
+                                    lrec = leaf.get('record')
+                                    if isinstance(lrec, str) and lrec.strip():
+                                        ids.add(lrec)
+                                        ids.add(lrec.strip())
+    return ids
+
+
+def _collect_excluded_records(shown, candidates, kept, hop, offered=()) -> frozenset[str]:
+    """Collect record IDs already shown, offered, kept, or hopped, including leaves and duplicates."""
+    ids: set[str] = set()
+    for rec in shown or ():
+        if isinstance(rec, str) and rec.strip():
+            ids.add(rec)
+            ids.add(rec.strip())
+    for pool in (offered or (), candidates or (), kept or ()):
+        for item in pool:
+            ids.update(_extract_candidate_record_ids(item))
+    if isinstance(hop, dict):
+        for key in ('pass2_offered', 'pass2_kept'):
+            for rec in hop.get(key) or ():
+                if isinstance(rec, str) and rec.strip():
+                    ids.add(rec)
+                    ids.add(rec.strip())
+    return frozenset(ids)
+
+
+def _validate_nested_record_dict(row, *, allow_assertion: bool = True) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if not _is_valid_record_id(row.get('record')):
+        return False
+    if 'rerank_score' in row and not _is_valid_optional_score(row['rerank_score']):
+        return False
+    if 'uuid' in row and row['uuid'] is not None and not isinstance(row['uuid'], str):
+        return False
+    if 'evidence' in row and row['evidence'] is not None:
+        if not isinstance(row['evidence'], (list, tuple)) or not all(isinstance(e, dict) for e in row['evidence']):
+            return False
+    if allow_assertion and 'assertion' in row and row['assertion'] is not None:
+        assertion = row['assertion']
+        if not isinstance(assertion, dict):
+            return False
+        if 'siblings' in assertion and assertion['siblings'] is not None:
+            sibs = assertion['siblings']
+            if not isinstance(sibs, (list, tuple)):
+                return False
+            for sib in sibs:
+                if not _validate_nested_record_dict(sib, allow_assertion=False):
+                    return False
+        if 'members' in assertion and assertion['members'] is not None:
+            amembers = assertion['members']
+            if not isinstance(amembers, (list, tuple)):
+                return False
+            for mem in amembers:
+                if not _validate_nested_record_dict(mem, allow_assertion=False):
+                    return False
+    return True
+
+
+def _validate_post_pass1_candidate(entry) -> dict | None:
+    """Validate structural invariants of one callback candidate before downstream dry-run."""
+    if not isinstance(entry, dict):
+        return None
+    if any(k in entry for k in ('passage', 'artifact', 'source_window')):
+        return None
+    if not _validate_nested_record_dict(entry, allow_assertion=True):
+        return None
+    kind = entry.get('kind')
+    statement = entry.get('statement')
+    if not isinstance(kind, str) or not kind.strip() or not isinstance(statement, str):
+        return None
+    if 'duplicates' in entry:
+        dups = entry['duplicates']
+        if not isinstance(dups, (list, tuple)):
+            return None
+        for dup in dups:
+            if not _validate_nested_record_dict(dup, allow_assertion=True):
+                return None
+    if 'members' in entry:
+        mems = entry['members']
+        if not isinstance(mems, (list, tuple)):
+            return None
+        for mem in mems:
+            if not _validate_nested_record_dict(mem, allow_assertion=True):
+                return None
+            if 'duplicates' in mem:
+                mdups = mem['duplicates']
+                if not isinstance(mdups, (list, tuple)):
+                    return None
+                for mdup in mdups:
+                    if not _validate_nested_record_dict(mdup, allow_assertion=True):
+                        return None
+    if 'extraction' in entry and entry['extraction'] is not None and not isinstance(entry['extraction'], dict):
+        return None
+    if 'subject_discovery' in entry and entry['subject_discovery'] is not None and not isinstance(entry['subject_discovery'], dict):
+        return None
+    if 'subject_discoveries' in entry and entry['subject_discoveries'] is not None:
+        if not isinstance(entry['subject_discoveries'], (list, tuple)):
+            return None
+    if 'preceding_question' in entry and entry['preceding_question'] is not None and not isinstance(entry['preceding_question'], dict):
+        return None
+    for list_key in ('relations', 'changes', 'adoption'):
+        if list_key in entry and entry[list_key] is not None:
+            if not isinstance(entry[list_key], (list, tuple)) or not all(isinstance(x, dict) for x in entry[list_key]):
+                return None
+    return dict(entry)
+
+
+def _merge_post_pass1_records(
+    hook_reply: dict,
+    *,
+    candidates: list[dict],
+    verdict: dict,
+    excluded_records: frozenset[str],
+    named: str,
+    repeats: list[dict],
+    subject: dict,
+    before: str | None,
+) -> list[str]:
+    """Sandbox-validate, scope-filter, cap, and merge hook kept_records without harming Pass 1."""
+    raw_kept = hook_reply.get('kept_records')
+    if not isinstance(raw_kept, (list, tuple)) or not raw_kept:
+        return []
+    max_added = max(0, int(RECORDS))
+    if max_added <= 0:
+        return []
+
+    excluded_or_seen: set[str] = set(excluded_records)
+    offered_now = {
+        c['record'] for c in candidates
+        if isinstance(c, dict) and isinstance(c.get('record'), str) and c['record']
+    }
+    chosen_now = {
+        c['record'] for c in verdict.get('kept') or ()
+        if isinstance(c, dict) and isinstance(c.get('record'), str) and c['record']
+    }
+    excluded_or_seen.update(offered_now)
+    excluded_or_seen.update(chosen_now)
+
+    hook_tiers = hook_reply.get('tier') if isinstance(hook_reply.get('tier'), dict) else {}
+    added: list[str] = []
+
+    for entry in raw_kept:
+        if len(added) >= max_added:
+            break
+        try:
+            cand = _validate_post_pass1_candidate(entry)
+            if cand is None:
+                continue
+            rec = cand['record']
+            cand_ids = _extract_candidate_record_ids(cand)
+            if not cand_ids or rec in offered_now or rec in chosen_now or (cand_ids & excluded_or_seen):
+                continue
+
+            raw_tier = cand.get('tier')
+            if raw_tier not in ('direct', 'similar'):
+                raw_tier = hook_tiers.get(rec)
+            eff_tier = raw_tier if raw_tier in ('direct', 'similar') else 'similar'
+            cand.pop('tier', None)
+
+            # Dry-run every downstream render, grouping, dedup, receipt, and continuation reader on a copy.
+            probe = dict(cand, tier=eff_tier)
+            leaves = assertion_leaves(probe)
+            if not leaves or not all(isinstance(leaf, dict) and _is_valid_record_id(leaf.get('record')) for leaf in leaves):
+                continue
+            _render._fact_identity(probe)
+            _render.same_fact(probe, probe)
+            key = group_key(probe)
+            if key is not None:
+                member_line(probe, key)
+            rendered_text = render_record(probe)
+            _render.cited_episodes(probe)
+            _render.deduplicate_facts([probe])
+            rendered_probe = dict(probe, rendered=rendered_text)
+            shared_evidence_refs([rendered_probe])
+            kept_log([rendered_probe])
+            selected_subject_continuations([probe], subject, before)
+
+            if named:
+                entry_omissions: list[dict] = []
+                scoped_kept = named_scope.filter_claims(named, [cand], entry_omissions)
+                if not scoped_kept:
+                    repeats.extend(entry_omissions)
+                    continue
+                cand = scoped_kept[0]
+        except Exception:  # noqa: BLE001 - isolate bad hook entries so valid siblings and Pass 1 survive
+            continue
+
+        verdict_tiers = verdict.get('tier')
+        if not isinstance(verdict_tiers, dict):
+            verdict_tiers = {}
+            verdict['tier'] = verdict_tiers
+
+        candidates.append(cand)
+        offered_now.add(rec)
+        verdict['kept'].append(cand)
+        chosen_now.add(rec)
+        excluded_or_seen.update(cand_ids)
+        added.append(rec)
+        if rec not in verdict_tiers:
+            verdict_tiers[rec] = eff_tier
+    return added
+
+
+def _sanitize_post_pass1_value(value, *, depth: int, seen: set[int]):
+    """Sanitize a callback telemetry value into bounded JSON-safe primitives."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _POST_PASS1_OMIT
+    if isinstance(value, str):
+        return value[:_POST_PASS1_MAX_STR_CHARS]
+    if depth >= _POST_PASS1_MAX_DEPTH:
+        return _POST_PASS1_OMIT
+    obj_id = id(value)
+    if obj_id in seen:
+        return _POST_PASS1_OMIT
+    if isinstance(value, (list, tuple)):
+        seen.add(obj_id)
+        try:
+            items = []
+            for item in value:
+                if len(items) >= _POST_PASS1_MAX_ITEMS:
+                    break
+                clean = _sanitize_post_pass1_value(item, depth=depth + 1, seen=seen)
+                if clean is not _POST_PASS1_OMIT:
+                    items.append(clean)
+            return items
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, dict):
+        seen.add(obj_id)
+        try:
+            out = {}
+            for k, v in value.items():
+                if len(out) >= _POST_PASS1_MAX_KEYS:
+                    break
+                if not isinstance(k, str) or not k:
+                    continue
+                clean = _sanitize_post_pass1_value(v, depth=depth + 1, seen=seen)
+                if clean is not _POST_PASS1_OMIT:
+                    out[k[:_POST_PASS1_MAX_KEY_CHARS]] = clean
+            return out
+        finally:
+            seen.discard(obj_id)
+    return _POST_PASS1_OMIT
+
+
+def _sanitize_post_pass1_summary(hook_reply: dict, added_records: list[str]) -> dict:
+    """Build a bounded, JSON-safe receipt summary from a post-Pass-1 callback dict."""
+    raw_status = hook_reply.get('status')
+    status = (
+        raw_status.strip()[:_POST_PASS1_MAX_KEY_CHARS]
+        if isinstance(raw_status, str) and raw_status.strip()
+        else 'ok'
+    )
+    summary: dict = {'status': status}
+    seen: set[int] = {id(hook_reply)}
+    # Reserve one slot for authoritative added_records so total keys stay <= _POST_PASS1_MAX_KEYS.
+    max_extra_keys = _POST_PASS1_MAX_KEYS - 1
+    for raw_key, raw_val in hook_reply.items():
+        if len(summary) >= max_extra_keys:
+            break
+        if not isinstance(raw_key, str) or not raw_key:
+            continue
+        key = raw_key[:_POST_PASS1_MAX_KEY_CHARS]
+        if key in ('kept_records', 'status', 'added_records') or key in summary:
+            continue
+        clean = _sanitize_post_pass1_value(raw_val, depth=0, seen=seen)
+        if clean is not _POST_PASS1_OMIT:
+            summary[key] = clean
+    summary['added_records'] = [
+        r[:_POST_PASS1_MAX_STR_CHARS]
+        for r in (added_records or ())
+        if isinstance(r, str) and r
+    ][:_POST_PASS1_MAX_ITEMS]
+    return summary
+
 
 def __getattr__(name):
     # Keep private state live on legacy reads without copying its initial value.
@@ -73,6 +483,8 @@ def __getattr__(name):
         return getattr(_queries, name)
     if name == '_SOURCE_SHA256':
         return _selector._SOURCE_SHA256
+    if name == 'NODE_HOP_SIMILAR_MIN_P_KEEP':
+        return _retrieve.NODE_HOP_SIMILAR_MIN_P_KEEP
     raise AttributeError(name)
 
 
@@ -548,162 +960,222 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
         c['record'] for c in candidates}
     repeats += [row for row in withheld if row['reason'] != 'same source message' or row['record'] not in merged]
     result['subject_search']['candidate_pool'] = pool_info
-    if not candidates and retrieval_failure is None:
-        return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='no-match',
-                    context='', kept=[],
+    hook_fn, hook_resolve_error = (None, None) if api_selector else _resolve_post_pass1_hook()
+    if not candidates and retrieval_failure is None and hook_fn is None:
+        return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []),
+                    **(dict(post_pass1_hook=hook_resolve_error) if hook_resolve_error is not None else {}),
+                    status='no-match', context='', kept=[],
                     omitted=repeats, seconds=time.perf_counter() - start)
-    # The fallback's time comes out of the judge's: loading and scoring took 1.8 s idle, 3.6-4.3 s with four
-    # sessions at once (2026-10-27); the installed outer hook timeout is now 30 s.
-    remaining = deadline - (time.perf_counter() - start) - (reserve if fallback else 0)
-    try:
-        if retrieval_failure is not None:
-            raise retrieval_failure
-        if remaining < 0.5:
-            raise TimeoutError('no time left for the judge')
-        token = _BATCH_OBSERVED.set(batch_observed)
+    if not candidates and retrieval_failure is None:
+        verdict = {'kept': [], 'tier': {}, 'call': {'status': 'skipped-no-candidates'}}
+        hop = dict(status='disabled') if not NODE_HOP else dict(status='no direct record')
+    else:
+        # The fallback's time comes out of the judge's: loading and scoring took 1.8 s idle, 3.6-4.3 s with four
+        # sessions at once (2026-10-27); the installed outer hook timeout is now 30 s.
+        remaining = deadline - (time.perf_counter() - start) - (reserve if fallback else 0)
         try:
-            verdict = judge_records(prompt, conversation, candidates, remaining)
-        finally:
-            _BATCH_OBSERVED.reset(token)
-    except BaseException as exc:  # noqa: BLE001
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        if getattr(exc, 'wary_judge_attempt', None):
-            result['judge_attempt'] = exc.wary_judge_attempt
-        phase = 'retrieval' if retrieval_failure is not None else 'judge'
-        error = f'{phase} {format_error(exc)}'[:300]
-        if (api_selector or qualified) and phase == 'judge':
-            from wary.extract.api_transport import BudgetRefusal
-            selection = 'judge-budget-quiet' if isinstance(exc, BudgetRefusal) else 'judge-error-quiet'
-            return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
-                        selection=selection, judge_error=error, context='', kept=[], omitted=repeats,
-                        judge_candidates=len(candidates), seconds=time.perf_counter() - start)
-        anchored = [w for w in sources if w['cited']][:1]
-        if not api_selector and phase == 'judge' and isinstance(exc, gpu.Busy) and not (fallback and anchored):
-            return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
-                        selection='judge-busy-quiet', judge_error=error, context='', kept=[], omitted=repeats,
-                        judge_candidates=len(candidates), seconds=time.perf_counter() - start)
-        if fallback and not anchored:
-            judged = time.perf_counter() - start
-            kind = 'timeout' if isinstance(exc, TimeoutError) else 'error'
+            if retrieval_failure is not None:
+                raise retrieval_failure
+            if remaining < 0.5:
+                raise TimeoutError('no time left for the judge')
+            token = _BATCH_OBSERVED.set(batch_observed)
             try:
-                floor_found = dict(found, searches=[dict(s, claims=list(s['claims'])) for s in found['searches']])
-                if not floor_found['searches']:
-                    floor_found['searches'] = [dict(query=texts[0], claims=[])]
-                known = {c['record'] for s in floor_found['searches'] for c in s['claims']}
-                # A subject-only relationship has no score against the first broad query.
-                floor_found['searches'][0]['claims'].extend(dict(c, rerank_score=None) for c in candidates
-                    if c.get('subject_discovery') and c.get('kind') != 'NODE PROPERTY'
-                    and c['record'] not in shown and c['record'] not in known)
-                requests = [dict(query=s['query'], passages=missing) for s in floor_found['searches']
-                            if (missing := missing_score_passages(s['claims']))]
-                model = None
-                if requests and fallback_worker is None:
-                    loaded = {}
-                    scorer(loaded)
-                    result['fallback_setup_profile'] = loaded.get('profile')
-                    model = loaded.get('model')
-                    if model is None:
-                        result['fallback_scoring_error'] = loaded.get('error', 'scorer unavailable')
-                elif requests:
-                    result['fallback_worker'] = fallback_worker.trace
-                    try:
-                        model, completed = fallback_worker.score(requests, start+deadline)
-                    except RuntimeError as scoring_error:
-                        result['fallback_scoring_error'] = str(scoring_error)
-                        completed = 0
-                    # Already-ranked rows survive an incomplete supplemental score request.
-                    unfinished = {request['query'] for request in requests[completed:]}
-                    for search in floor_found['searches']:
-                        if search['query'] in unfinished:
-                            search['claims'] = [c for c in search['claims'] if c.get('rerank_score') is not None]
-                if result.get('fallback_scoring_error') and not any(
-                        c.get('rerank_score') is not None for s in floor_found['searches'] for c in s['claims']):
-                    raise RuntimeError(result['fallback_scoring_error'])
-                floor = floor_fallback(floor_found, result, model)
-                floor['omitted'] = repeats + floor['omitted']
-                return dict(floor, **searched, **passage_log(found, []), **artifact_log(found, []),
-                            selection=f'{phase}-{kind}-fallback', **{f'{phase}_error': error},
-                            judge_candidates=len(candidates), before_fallback_seconds=judged,
-                            **(dict(judge_seconds=judged) if phase == 'judge' else {}),
-                            floor_seconds=time.perf_counter() - start - judged, seconds=time.perf_counter() - start)
-            except Exception as again:  # noqa: BLE001
-                error += f'; floor fallback {format_error(again)}'[:300]
-        if fallback and anchored:
-            context = package([], [], anchored)
-            result['source_recall']['delivered'] = source_recall_log(anchored, context)
-            return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='memory',
-                        selection=f'{phase}-{"timeout" if isinstance(exc, TimeoutError) else "error"}-source-fallback',
-                        **{f'{phase}_error': error}, context=context, kept=[],
-                        omitted=repeats, seconds=time.perf_counter() - start)
-        return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
-                    error=error,
-                    context=UNAVAILABLE, kept=[], omitted=repeats, seconds=time.perf_counter() - start)
-    hop = dict(status='disabled') if not NODE_HOP else dict(status='no direct record')
-    if NODE_HOP and verdict.get('tier'):
-        # Pass-2 re-judged NODE_HOP: runs only when Pass 1 produced a direct hit.
-        # Every hopped candidate is bounded, mega-hub-guarded, and re-judged via judge_records
-        # so unjudged hub dumps can never enter context; failures fail open and preserve Pass 1.
-        hop = node_hop(
-            url, prompt, conversation, verdict, candidates, shown,
-            deadline - (time.perf_counter() - start),
-            before=before,
-            context_tokens=active_context_tokens,
-            session_id=session_id,
-            compacted_since=compacted_since,
-            visible_since=visible_since,
-            recall_requested=recall_requested,
-        )
-        hop_candidates = hop.pop('candidates', None) or []
-        if hop_candidates and named:
-            hop_candidates = named_scope.filter_claims(named, hop_candidates, repeats)
-        if hop_candidates:
-            hop_remaining = deadline - (time.perf_counter() - start)
-            if hop_remaining < 1.0:
-                hop['status'] = 'budget exhausted'
-                hop['pass2_offered'] = [c['record'] for c in hop_candidates]
-                hop['pass2_kept'] = []
-            else:
-                pass2_start = time.perf_counter()
-                token = _BATCH_OBSERVED.set(batch_observed)
+                verdict = judge_records(prompt, conversation, candidates, remaining)
+            finally:
+                _BATCH_OBSERVED.reset(token)
+        except BaseException as exc:  # noqa: BLE001
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            if getattr(exc, 'wary_judge_attempt', None):
+                result['judge_attempt'] = exc.wary_judge_attempt
+            phase = 'retrieval' if retrieval_failure is not None else 'judge'
+            error = f'{phase} {format_error(exc)}'[:300]
+            if (api_selector or qualified) and phase == 'judge':
+                from wary.extract.api_transport import BudgetRefusal
+                selection = 'judge-budget-quiet' if isinstance(exc, BudgetRefusal) else 'judge-error-quiet'
+                return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
+                            selection=selection, judge_error=error, context='', kept=[], omitted=repeats,
+                            judge_candidates=len(candidates), seconds=time.perf_counter() - start)
+            anchored = [w for w in sources if w['cited']][:1]
+            if not api_selector and phase == 'judge' and isinstance(exc, gpu.Busy) and not (fallback and anchored):
+                return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
+                            selection='judge-busy-quiet', judge_error=error, context='', kept=[], omitted=repeats,
+                            judge_candidates=len(candidates), seconds=time.perf_counter() - start)
+            if fallback and not anchored:
+                judged = time.perf_counter() - start
+                kind = 'timeout' if isinstance(exc, TimeoutError) else 'error'
                 try:
-                    pass2 = judge_records(prompt, conversation, hop_candidates, hop_remaining)
-                except BaseException as exc:  # noqa: BLE001 - Pass-2 failure must never cost Pass-1 its memory
-                    if isinstance(exc, KeyboardInterrupt):
-                        raise
-                    hop['status'] = 'failed'
-                    hop['error'] = f'pass2 judge {format_error(exc)}'[:300]
+                    floor_found = dict(found, searches=[dict(s, claims=list(s['claims'])) for s in found['searches']])
+                    if not floor_found['searches']:
+                        floor_found['searches'] = [dict(query=texts[0], claims=[])]
+                    known = {c['record'] for s in floor_found['searches'] for c in s['claims']}
+                    # A subject-only relationship has no score against the first broad query.
+                    floor_found['searches'][0]['claims'].extend(dict(c, rerank_score=None) for c in candidates
+                        if c.get('subject_discovery') and c.get('kind') != 'NODE PROPERTY'
+                        and c['record'] not in shown and c['record'] not in known)
+                    requests = [dict(query=s['query'], passages=missing) for s in floor_found['searches']
+                                if (missing := missing_score_passages(s['claims']))]
+                    model = None
+                    if requests and fallback_worker is None:
+                        loaded = {}
+                        scorer(loaded)
+                        result['fallback_setup_profile'] = loaded.get('profile')
+                        model = loaded.get('model')
+                        if model is None:
+                            result['fallback_scoring_error'] = loaded.get('error', 'scorer unavailable')
+                    elif requests:
+                        result['fallback_worker'] = fallback_worker.trace
+                        try:
+                            model, completed = fallback_worker.score(requests, start+deadline)
+                        except RuntimeError as scoring_error:
+                            result['fallback_scoring_error'] = str(scoring_error)
+                            completed = 0
+                        # Already-ranked rows survive an incomplete supplemental score request.
+                        unfinished = {request['query'] for request in requests[completed:]}
+                        for search in floor_found['searches']:
+                            if search['query'] in unfinished:
+                                search['claims'] = [c for c in search['claims'] if c.get('rerank_score') is not None]
+                    if result.get('fallback_scoring_error') and not any(
+                            c.get('rerank_score') is not None for s in floor_found['searches'] for c in s['claims']):
+                        raise RuntimeError(result['fallback_scoring_error'])
+                    floor = floor_fallback(floor_found, result, model)
+                    floor['omitted'] = repeats + floor['omitted']
+                    return dict(floor, **searched, **passage_log(found, []), **artifact_log(found, []),
+                                selection=f'{phase}-{kind}-fallback', **{f'{phase}_error': error},
+                                judge_candidates=len(candidates), before_fallback_seconds=judged,
+                                **(dict(judge_seconds=judged) if phase == 'judge' else {}),
+                                floor_seconds=time.perf_counter() - start - judged, seconds=time.perf_counter() - start)
+                except Exception as again:  # noqa: BLE001
+                    error += f'; floor fallback {format_error(again)}'[:300]
+            if fallback and anchored:
+                context = package([], [], anchored)
+                result['source_recall']['delivered'] = source_recall_log(anchored, context)
+                return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='memory',
+                            selection=f'{phase}-{"timeout" if isinstance(exc, TimeoutError) else "error"}-source-fallback',
+                            **{f'{phase}_error': error}, context=context, kept=[],
+                            omitted=repeats, seconds=time.perf_counter() - start)
+            return dict(result, **searched, **passage_log(found, []), **artifact_log(found, []), status='unavailable',
+                        error=error,
+                        context=UNAVAILABLE, kept=[], omitted=repeats, seconds=time.perf_counter() - start)
+        hop = dict(status='disabled') if not NODE_HOP else dict(status='no direct record')
+        if NODE_HOP and verdict.get('tier'):
+            # Pass-2 re-judged NODE_HOP: runs when Pass 1 produced a direct hit or a high-confidence
+            # calibrated similar hit. Every hopped candidate is bounded, mega-hub-guarded, and
+            # re-judged via judge_records so unjudged hub dumps can never enter context; failures
+            # fail open and preserve Pass 1.
+            hop = node_hop(
+                url, prompt, conversation, verdict, candidates, shown,
+                deadline - (time.perf_counter() - start),
+                before=before,
+                context_tokens=active_context_tokens,
+                session_id=session_id,
+                compacted_since=compacted_since,
+                visible_since=visible_since,
+                recall_requested=recall_requested,
+            )
+            hop_candidates = hop.pop('candidates', None) or []
+            if hop_candidates and named:
+                hop_candidates = named_scope.filter_claims(named, hop_candidates, repeats)
+            if hop_candidates:
+                hop_remaining = deadline - (time.perf_counter() - start)
+                if hop_remaining < 1.0:
+                    hop['status'] = 'budget exhausted'
                     hop['pass2_offered'] = [c['record'] for c in hop_candidates]
                     hop['pass2_kept'] = []
-                    hop['pass2_judge_seconds'] = round(time.perf_counter() - pass2_start, 3)
                 else:
-                    hop_kept = list(pass2.get('kept') or [])
-                    hop_tiers = dict(pass2.get('tier') or {})
-                    offered_now = {c['record'] for c in candidates}
-                    chosen_now = {c['record'] for c in verdict['kept']}
-                    added = []
-                    for c in hop_kept:
-                        rec = c.get('record')
-                        if not rec or rec in chosen_now:
-                            continue
-                        if rec not in offered_now:
-                            candidates.append(c)
-                            offered_now.add(rec)
-                        verdict['kept'].append(c)
-                        chosen_now.add(rec)
-                        added.append(rec)
-                        judged_tier = hop_tiers.get(rec)
-                        verdict['tier'][rec] = judged_tier if judged_tier in ('direct', 'similar') else 'similar'
-                    pass2_elapsed = time.perf_counter() - pass2_start
-                    hop['pass2_offered'] = [c['record'] for c in hop_candidates]
-                    hop['pass2_kept'] = added
-                    hop['pass2_judge_seconds'] = round(pass2_elapsed, 3)
-                    hop['status'] = 'added' if added else 'judge skipped all'
-                    hop['seconds'] = round(float(hop.get('seconds') or 0.0) + pass2_elapsed, 3)
-                finally:
-                    _BATCH_OBSERVED.reset(token)
-        elif hop.get('status') == 'candidates_ready':
-            hop['status'] = 'nothing new on those nodes'
+                    pass2_start = time.perf_counter()
+                    token = _BATCH_OBSERVED.set(batch_observed)
+                    try:
+                        pass2 = judge_records(prompt, conversation, hop_candidates, hop_remaining)
+                    except BaseException as exc:  # noqa: BLE001 - Pass-2 failure must never cost Pass-1 its memory
+                        if isinstance(exc, KeyboardInterrupt):
+                            raise
+                        hop['status'] = 'failed'
+                        hop['error'] = f'pass2 judge {format_error(exc)}'[:300]
+                        hop['pass2_offered'] = [c['record'] for c in hop_candidates]
+                        hop['pass2_kept'] = []
+                        hop['pass2_judge_seconds'] = round(time.perf_counter() - pass2_start, 3)
+                    else:
+                        hop_kept = list(pass2.get('kept') or [])
+                        hop_tiers = dict(pass2.get('tier') or {})
+                        offered_now = {c['record'] for c in candidates}
+                        chosen_now = {c['record'] for c in verdict['kept']}
+                        added = []
+                        for c in hop_kept:
+                            rec = c.get('record')
+                            if not rec or rec in chosen_now:
+                                continue
+                            if rec not in offered_now:
+                                candidates.append(c)
+                                offered_now.add(rec)
+                            verdict['kept'].append(c)
+                            chosen_now.add(rec)
+                            added.append(rec)
+                            judged_tier = hop_tiers.get(rec)
+                            verdict['tier'][rec] = judged_tier if judged_tier in ('direct', 'similar') else 'similar'
+                        pass2_elapsed = time.perf_counter() - pass2_start
+                        hop['pass2_offered'] = [c['record'] for c in hop_candidates]
+                        hop['pass2_kept'] = added
+                        hop['pass2_judge_seconds'] = round(pass2_elapsed, 3)
+                        hop['status'] = 'added' if added else 'judge skipped all'
+                        hop['seconds'] = round(float(hop.get('seconds') or 0.0) + pass2_elapsed, 3)
+                    finally:
+                        _BATCH_OBSERVED.reset(token)
+            elif hop.get('status') == 'candidates_ready':
+                hop['status'] = 'nothing new on those nodes'
+    post_pass1_summary = hook_resolve_error
+    if hook_fn is not None and not api_selector:
+        hook_remaining = deadline - (time.perf_counter() - start)
+        if hook_remaining < _POST_PASS1_MIN_BUDGET_SECONDS:
+            post_pass1_summary = {'status': 'budget_exhausted'}
+        else:
+            try:
+                pass1_kept_lines = [judge_line(f'R{i:02d}', c) for i, c in enumerate(verdict['kept'], 1)]
+                excluded_records = _collect_excluded_records(shown, candidates, verdict['kept'], hop, offered=offered)
+                hook_reply = hook_fn(
+                    url=url,
+                    prompt=prompt,
+                    conversation=conversation,
+                    pass1_kept_lines=pass1_kept_lines,
+                    excluded_records=excluded_records,
+                    remaining_seconds=hook_remaining,
+                    before=before,
+                    context_tokens=active_context_tokens,
+                    session_id=session_id,
+                    compacted_since=compacted_since,
+                    visible_since=visible_since,
+                    cwd=cwd,
+                    owner_name=owner.owner_name(),
+                )
+            except BaseException as exc:  # noqa: BLE001 - hook failure must never disrupt Pass-1 memory
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                post_pass1_summary = {'status': 'error', 'error': format_error(exc)[:300]}
+            else:
+                if hook_reply is None:
+                    post_pass1_summary = {'status': 'skipped', 'added_records': []}
+                elif not isinstance(hook_reply, dict):
+                    post_pass1_summary = {
+                        'status': 'error',
+                        'error': f'post-pass1 hook returned {type(hook_reply).__name__}, expected dict'[:300],
+                    }
+                else:
+                    try:
+                        added_records = _merge_post_pass1_records(
+                            hook_reply,
+                            candidates=candidates,
+                            verdict=verdict,
+                            excluded_records=excluded_records,
+                            named=named,
+                            repeats=repeats,
+                            subject=subject,
+                            before=before,
+                        )
+                        post_pass1_summary = _sanitize_post_pass1_summary(hook_reply, added_records)
+                    except BaseException as exc:  # noqa: BLE001 - hook reply error must never disrupt Pass-1 memory
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        post_pass1_summary = {'status': 'error', 'error': format_error(exc)[:300]}
     chosen = {c['record'] for c in verdict['kept']}
     sources = [w for w in sources if recall_candidate(w)['record'] in chosen]
     supplied = [c['passage'] for c in offered if c['record'] in chosen and 'passage' in c]
@@ -754,6 +1226,8 @@ def _assemble_judged(url: str, prompt: str, previous: str | None, deadline: floa
     touched = dict(kept_nodes=kept_nodes(url, kept)) if KEPT_NODES and kept else {}
     if hop:
         touched['node_hop'] = hop
+    if post_pass1_summary is not None:
+        touched['post_pass1_hook'] = post_pass1_summary
     return dict(result, **searched, **passage_log(found, supplied), **artifact_log(found, made), **touched,
                 status='memory' if context else 'no-match',
                 context=context,

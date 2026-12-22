@@ -6,6 +6,7 @@ import re
 
 from wary.intake import owner
 from wary.intake.personal_sources import native_key
+from wary.recall import supersession
 
 
 def _text(value):
@@ -27,7 +28,9 @@ def _record_events(rows, kind):
         # An observation can also be named RESONANCE from a model-nominated
         # "success". The observation's user quote does not certify that label.
         if (row.get('kind') != kind or row.get('contract') not in contracts
-                or row.get('current') is not True or row.get('stance') != 'stated'
+                or row.get('current') is not True or row.get('invalid_at')
+                or supersession.is_actively_superseded(row.get('relations'))
+                or row.get('stance') != 'stated'
                 or row.get('authored_by') not in (None, 'user')
                 or not owner.is_owner_role(row.get('actor_role'))):
             continue

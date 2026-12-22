@@ -662,7 +662,8 @@ def acquire_gpu(who, model=None):
 
 
 def main():
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     p = argparse.ArgumentParser()
     p.add_argument('command', choices=('run', 'prompt', 'rescore', 'review', 'reaccept', 'stage', 'merge'))
     p.add_argument('tag', nargs='?', help='rescore and review: the run tag; stage: the source ref; merge: the combined artifact')

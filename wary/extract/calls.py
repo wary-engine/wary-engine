@@ -199,7 +199,8 @@ def _route_label(sb, model: str, *, is_local: bool) -> str:
 
 
 def call(instruction: str, text: str, schema: dict, schema_name: str, tags: dict, max_output: int, model: str, *,
-         experiment: str, lane: str, effort: str | None = None, parts: list | None = None, tools: list | None = None,
+         experiment: str, lane: str, effort: str | None = None, local_default_effort: str | None = None,
+         parts: list | None = None, tools: list | None = None,
          checkpoint: Path | None = None, note: dict | None = None) -> tuple[dict, str]:
     """(parsed output, receipt_id). note: fields kept in the checkpoint beside the response (ref, window, kinds)."""
     saved = load_checkpoint(checkpoint)
@@ -229,7 +230,10 @@ def call(instruction: str, text: str, schema: dict, schema_name: str, tags: dict
     _scrub.assert_dispatch_screen_clean(body, label=f'stage-3 {lane} dispatch')
     prompt_sha = model_receipts.prompt_digest(instruction)
     if is_local:
-        return _local(body, schema_name, tags, experiment, lane, checkpoint, note, prompt_sha=prompt_sha)
+        return _local(
+            body, schema_name, tags, experiment, lane, checkpoint, note,
+            prompt_sha=prompt_sha, local_default_effort=local_default_effort,
+        )
     if checkpoint is None:
         checkpoint = ingest_checkpoint(experiment, lane, tags, body)
         saved = load_checkpoint(checkpoint)
@@ -371,7 +375,8 @@ def _add_search_receipts(output: dict, data: dict) -> None:
     output['_searches'] = [o.get('action') for o in data.get('output', []) if o.get('type') == 'web_search_call']
 
 
-def _local(logical, schema_name, tags, experiment, lane, checkpoint, note, *, prompt_sha: str | None = None):
+def _local(logical, schema_name, tags, experiment, lane, checkpoint, note, *, prompt_sha: str | None = None,
+           local_default_effort: str | None = None):
     """Log and checkpoint one schema-constrained local call."""
     sb = _api_billing()
     model = logical['model']
@@ -379,9 +384,12 @@ def _local(logical, schema_name, tags, experiment, lane, checkpoint, note, *, pr
     if body.get('tools'):
         raise sb.NotSentError('The local extraction path does not support tools')
     body.pop('reasoning_effort', None)
-    if effort := owner.local_reasoning_effort(model):
+    default_effort = str(local_default_effort or '').strip() or None
+    effort = owner.local_reasoning_effort(model) or default_effort
+    if effort:
         body['reasoning_effort'] = effort
     body['temperature'] = 0
+    body = sb.apply_local_reasoning_guard(body)
     if checkpoint is None:
         checkpoint = ingest_checkpoint(experiment, lane, tags, body)
         saved = load_checkpoint(checkpoint)
@@ -403,13 +411,18 @@ def _local(logical, schema_name, tags, experiment, lane, checkpoint, note, *, pr
         requested_model=model,
         request_payload=json.dumps(body, ensure_ascii=False, sort_keys=True),
         local=True,
-        metadata=dict(tags=tags, schema_name=schema_name),
+        metadata=dict(tags=tags, schema_name=schema_name, **({'reasoning_effort': effort} if effort else {})),
     )
     rid = intent['receipt_id']
     start, status = time.perf_counter(), 'FINISHED'
     try:
-        body, data, meta = sb.post_local_chat(body['messages'], body['max_tokens'], model=model,
-                                              response_format=body.get('response_format'), budget_body=logical)
+        body, data, meta = sb.post_local_chat(
+            body['messages'], body['max_tokens'], model=model,
+            response_format=body.get('response_format'),
+            temperature=body['temperature'],
+            reasoning_effort=body.get('reasoning_effort'),
+            budget_body=logical,
+        )
         data = dict(data, _wary=dict(data.get('_wary') or {}, **meta))
     except sb.NOT_SENT as exc:
         _record_refused(receipt_path, rid, stage=experiment, role=lane, prompt_sha=prompt_sha,

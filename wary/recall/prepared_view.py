@@ -33,11 +33,13 @@ if __package__:
     from wary.intake import owner
     from wary.graph import records
     from wary.recall import selection_representation
+    from wary.recall import supersession
 else:
     from wary.recall import node_reads
     from wary.intake import owner
     from wary.graph import records
     from wary.recall import selection_representation
+    from wary.recall import supersession
 
 ROOT = owner.ROOT
 
@@ -112,7 +114,10 @@ def topic_spec(topic: str, group: str = G, database: str | None = None) -> dict:
         ),
     )
 
-CURRENT = owner.schema_text("{v}.wary_committed=true AND coalesce({v}.wary_current, true) AND {v}.invalid_at IS NULL")
+CURRENT = owner.schema_text(
+    "{v}.wary_committed=true AND coalesce({v}.wary_current, true) AND {v}.invalid_at IS NULL AND "
+    + supersession.suspended_by_exclusion_cypher("{v}")
+)
 EPISODES = ("OPTIONAL MATCH (e:Episodic {group_id:$g}) WHERE e.uuid IN r.episodes AND " + published_episode('e', '$g') + owner.schema_text(" "
             "WITH r, a, b, collect(DISTINCT {uuid:e.uuid, conversation:e.wary_conversation_id, title:e.wary_conversation_title, "
             "valid_at:toString(e.valid_at)}) AS eps "))
@@ -357,10 +362,13 @@ def build(driver, topic: str, group: str = G, database: str | None = None) -> di
     _source_chats(driver, details, group, db)  # chats only; 'conversations' keeps the episode-cited set the specimen had
     entries = []
     for r in details:
+        qual = _qualified(r)
+        if supersession.is_actively_superseded(qual.get('relations')):
+            continue
         f = found[r['edge']]
         convs = conversations[r['edge']]
         own = sorted(set(r['props'].get('project_names') or []) & view_projects)
-        entries.append(dict(_qualified(r), subjects=sorted({r['subject_a'], r['subject_b']}), projects=sorted(f['projects']),
+        entries.append(dict(qual, subjects=sorted({r['subject_a'], r['subject_b']}), projects=sorted(f['projects']),
                             routes=sorted(f['routes']), conversations=[dict(id=c, title=t) for c, t in convs],
                             chats=_chats(r['eps']), episodes=sorted(e['uuid'] for e in r['eps'] if e['uuid']),
                             scope='record' if own or 'fact_pattern' in f['routes'] or 'record_scope' in f['routes'] else 'subject_only', record_projects=own))
@@ -368,7 +376,8 @@ def build(driver, topic: str, group: str = G, database: str | None = None) -> di
     policy = spec['policy']
     dependencies = dict(
         records=sorted((e['uuid'], e['logical'] or '', (e.get('extraction') or {}).get('revision') or '', e['record'] or '',
-                        str(e.get('current')), e.get('invalid_at') or '', e['scope'], tuple(e['record_projects'])) for e in entries),
+                        str(e.get('current')), e.get('invalid_at') or '', e['scope'], tuple(e['record_projects']),
+                        sha(e['relations']) if e.get('relations') else '') for e in entries),
         part_of=sorted((p['uuid'], p['source'], p['target'], p['record'] or '', str(p['current']), p['invalid_at'] or '') for p in deps_part_of),
         projects=sorted(project_ids),
         project_names_and_aliases=sorted(view_projects),
@@ -396,7 +405,10 @@ def build(driver, topic: str, group: str = G, database: str | None = None) -> di
 
 
 def content_digest(rec: dict) -> str:
-    return sha({k: rec.get(k) for k in SNAPSHOT_FIELDS})
+    payload = {k: rec.get(k) for k in SNAPSHOT_FIELDS}
+    if rec.get('relations'):
+        payload['relations'] = rec['relations']
+    return sha(payload)
 
 
 def overlay(driver, view: dict, doc: dict, group: str = G, database: str | None = None) -> dict:
@@ -413,6 +425,8 @@ def overlay(driver, view: dict, doc: dict, group: str = G, database: str | None 
     live = {}
     for row in rows:
         rec = _qualified(row)
+        if supersession.is_actively_superseded(rec.get('relations')):
+            continue
         live.setdefault(rec['logical'], []).append((rec, _chats(row['eps'])))
     in_view = {e['logical'] for e in view['entries'] if e.get('logical')}
     scope_of = {e['logical']: e['scope'] for e in view['entries'] if e.get('logical')}
@@ -464,8 +478,11 @@ def answer(driver, topic: str, offset: int = 0, limit: int = 10, per_conversatio
                 continue
             for c in (e['chats'] or [dict(id='', title='(no conversation)', date='')]):
                 g = by_conv.setdefault(c['id'], dict(id=c['id'], title=c['title'], date=(c['date'] or '')[:10], records=[]))
-                g['records'].append(dict(kind=e['kind'], statement=e['statement'], projects=e['projects'], routes=e['routes'],
-                                         scope=e['scope'], logical=e['logical']))
+                rec_out = dict(kind=e['kind'], statement=e['statement'], projects=e['projects'], routes=e['routes'],
+                               scope=e['scope'], logical=e['logical'])
+                if e.get('relations'):
+                    rec_out['relations'] = e['relations']
+                g['records'].append(rec_out)
                 break  # a record is listed once, under the first conversation it cites
         return sorted(by_conv.values(), key=lambda g: (-len(g['records']), g['date'], g['title'] or '', g['id']))
 
@@ -520,7 +537,8 @@ def _driver():
 
 if __name__ == '__main__':
     import argparse
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     ap = argparse.ArgumentParser()
     ap.add_argument('topic', help='project or topic name to build a prepared view for')
     ap.add_argument('--offset', type=int, default=0)

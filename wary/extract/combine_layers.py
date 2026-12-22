@@ -108,7 +108,8 @@ def main(out, principles_dir=LAYERS / 'principles', governing_dir=None, source_n
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     main(*(Path(a).resolve() for a in sys.argv[1:4]),
          **({'source_name': sys.argv[4]} if len(sys.argv) > 4 else {}),
          **({'standing_dir': Path(sys.argv[5]).resolve()} if len(sys.argv) > 5 else {}))

@@ -78,8 +78,8 @@ def grouped_leaves(candidates, hydrated, mapping, *, limit, candidate_window):
     for leaf in [*candidates, *hydrated]:
         logical, uid = leaf['logical'], leaf['uuid']
         if uid in seen:
-            old = {k:v for k,v in seen[uid].items() if k != 'rerank_score'}
-            new = {k:v for k,v in leaf.items() if k != 'rerank_score'}
+            old = {k: v for k, v in seen[uid].items() if k not in ('rerank_score', 'superseded_match')}
+            new = {k: v for k, v in leaf.items() if k not in ('rerank_score', 'superseded_match')}
             if old != new:
                 raise AssertionCorrespondenceError('Conflicting leaf payload for one original edge',
                                                    row=dict(uuid=uid, source_logical_id=logical))
@@ -166,9 +166,26 @@ async def read_grouped(driver, group, candidates, *, contracts, render, limit=10
     if kinds is not None:
         args['kinds'] = list(kinds)
         extra += ' AND e.name IN $kinds'
+    followed_uuids = [leaf['uuid'] for leaf in candidates if leaf.get('superseded_match') and leaf.get('uuid')]
+    followed_logicals = {leaf['logical'] for leaf in candidates if leaf.get('superseded_match') and leaf.get('logical')}
+    if followed_logicals:
+        for lid in list(followed_logicals):
+            entry = mapping.get(lid)
+            if entry is not None:
+                followed_logicals.update(entry['source_logical_ids'])
     if subject_uuid is not None:
         args['subject_uuid'] = subject_uuid
-        extra += ' AND endNode(e).uuid = $subject_uuid'
+        if followed_uuids or followed_logicals:
+            clauses = ['endNode(e).uuid = $subject_uuid']
+            if followed_uuids:
+                args['followed_uuids'] = followed_uuids
+                clauses.append('e.uuid IN $followed_uuids')
+            if followed_logicals:
+                args['followed_logicals'] = sorted(followed_logicals)
+                clauses.append(owner.schema_text('e.wary_logical_id IN $followed_logicals'))
+            extra += ' AND (' + ' OR '.join(clauses) + ')'
+        else:
+            extra += ' AND endNode(e).uuid = $subject_uuid'
     rows, _, _ = await driver.execute_query(
         owner.schema_text(
             'CALL () { '

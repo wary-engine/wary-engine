@@ -21,7 +21,7 @@ if not __package__:
     if _pkg_parent not in _sys.path:
         _sys.path.insert(0, _pkg_parent)
 from wary.intake import owner
-from wary.recall import project_scope
+from wary.recall import project_scope, supersession
 
 REPO = owner.ROOT
 # Record kinds as the writers produce them today (records.KINDS, plus optional extension contracts).
@@ -321,12 +321,38 @@ def slice_rows(rows, limit, offset=0):
                 limit=limit, offset=offset, next_offset=offset + limit if truncated else None)
 
 
+def _suspended_at(relations, at) -> bool:
+    """Return True when `relations` carries a `suspended_by` link active at or before `at`."""
+    target_dt = supersession.parse_instant(at)
+    for link in supersession.parse_relations(relations):
+        if link.get('how') != 'suspended_by':
+            continue
+        raw_at = link.get('at')
+        if target_dt is not None and raw_at is not None and str(raw_at).strip():
+            link_dt = supersession.parse_instant(raw_at)
+            if link_dt is not None and link_dt > target_dt:
+                continue
+        return True
+    return False
+
+
+def _apply_temporal_suspension(rows, at):
+    rel_key = owner.prop('relations')
+    for row in rows:
+        if row.get('temporal_status') != 'not_invalidated_at':
+            continue
+        fact = row.get('fact')
+        if isinstance(fact, dict) and _suspended_at(fact.get(rel_key), at):
+            row['temporal_status'] = 'suspended_by_relation'
+    return rows
+
+
 def collect(tx, views, *, group, focus, at, limit, offset=0):
     """One graph read transaction; limit+1 makes every truncated slice explicit."""
     params = parameters(group, focus, at, limit, offset)
     slices = {}
     for view in views:
-        rows = [dict(row) for row in tx.run(QUERIES[view], **params)]
+        rows = _apply_temporal_suspension([dict(row) for row in tx.run(QUERIES[view], **params)], at)
         slices[view] = slice_rows(rows, limit, offset)
     return slices
 
@@ -438,5 +464,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "").replace("-", "") != "utf8":
+        sys.stdout.reconfigure(encoding="utf-8", errors=getattr(sys.stdout, "errors", None))
     raise SystemExit(main())

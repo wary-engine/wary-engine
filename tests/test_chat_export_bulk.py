@@ -50,6 +50,17 @@ class ChatExportBulkTests(unittest.TestCase):
         pick.assert_not_called()
         self.assertFalse(dest.exists())
 
+    def test_cli_main_preserves_utf8_stdout_error_handler(self):
+        for initial_encoding in ("utf-8", "cp1252"):
+            with self.subTest(initial_encoding=initial_encoding):
+                fake_stdout = io.TextIOWrapper(io.BytesIO(), encoding=initial_encoding, errors="replace")
+                with patch.object(cli.sys, "stdout", fake_stdout), patch.object(cli, "pick_bridge"), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        cli.main(["bulk", "--site", "chatgpt", "--dest", str(self.directory / "exports"), "--max-chats", "-1"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(fake_stdout.encoding.lower().replace("_", "-"), "utf-8")
+                self.assertEqual(fake_stdout.errors, "replace")
+
     def test_invalid_cutoffs_are_refused_before_listing_or_creating_exports(self):
         dest = self.directory / "exports"
         state = self.directory / "state.json"

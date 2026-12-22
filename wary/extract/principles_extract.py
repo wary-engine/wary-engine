@@ -113,7 +113,10 @@ LAYERS = dict(
 
 def schema(kinds):
     s = json.loads(json.dumps(ce.SCHEMA))
-    s['properties']['records']['items']['properties']['kind']['enum'] = kinds
+    item_props = s['properties']['records']['items']['properties']
+    item_props['kind']['enum'] = kinds
+    item_props['actor_role']['enum'] = list(ce.records.allowed_roles())
+    item_props['adoption']['items']['properties']['by']['enum'] = [ce.owner.owner_role()]
     if kinds == ['PRINCIPLE']:
         s['properties']['overlaps'] = OVERLAPS
         s['required'].append('overlaps')
@@ -446,7 +449,8 @@ def batch_result(result_path):
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    if hasattr(sys.stdout, 'reconfigure') and (getattr(sys.stdout, 'encoding', '') or '').lower().replace('_', '').replace('-', '') != 'utf8':
+        sys.stdout.reconfigure(encoding='utf-8', errors=getattr(sys.stdout, 'errors', None))
     p = argparse.ArgumentParser()
     p.add_argument('--layer', choices=sorted(LAYERS), default='principles')
     p.add_argument('--prepare')

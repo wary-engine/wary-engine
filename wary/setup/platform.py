@@ -2181,8 +2181,8 @@ def recommend_routes(
         "profile": "no_gpu_byom",
         "llm_provider": "openai",
         "embedder_backend": "onnx",
-        "extraction": {"provider": "openai", "model": "gpt-4.1"},
-        "selector": {"provider": "openai", "model": "gpt-4.1-mini"},
+        "extraction": {"provider": "openai", "model": "gpt-6.1-terra"},
+        "selector": {"provider": "openai", "model": "gpt-6-luna"},
         "role_routes": {},
         "note": "No suitable GPU or signed-in CLI harness detected; configure an OpenAI/BYOM API provider or install Claude Code / Codex.",
     }

@@ -414,11 +414,12 @@ async def _ensure_wary_indexes(driver, *, embedding_dim: int | None = None) -> N
     exec_query = getattr(driver, 'execute_query', None)
     if not callable(exec_query):
         return
-    from wary.graph.backup import WARY_RANGE_INDEXES, claim_fact_embedding_vector_index
+    from wary.graph.backup import WARY_RANGE_INDEXES, claim_fact_embedding_vector_index, entity_name_embedding_vector_index
 
     statements = list(WARY_RANGE_INDEXES)
     if isinstance(embedding_dim, int) and embedding_dim > 0:
         statements.append(claim_fact_embedding_vector_index(embedding_dim))
+        statements.append(entity_name_embedding_vector_index(embedding_dim))
     for cypher in statements:
         await exec_query(cypher)
 

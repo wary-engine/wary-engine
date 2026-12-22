@@ -7,19 +7,23 @@ alone on stdout) so hook errors or an unreachable MCP reader never block a user 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from importlib import import_module
+import importlib.util
 import json
 from pathlib import Path
 import sys
 
 if __package__:
+    from wary.intake import owner
     from .codex_memory import delivery_envelope, receipt_payload, selection_status, should_surface
-    from .wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, status_line
+    from .wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, status_line, task_text
 else:
     _pkg_parent = str(Path(__file__).resolve().parents[2])
     if _pkg_parent not in sys.path:
         sys.path.insert(0, _pkg_parent)
+    from wary.intake import owner
     from wary.hooks.codex_memory import delivery_envelope, receipt_payload, selection_status, should_surface
-    from wary.hooks.wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, status_line
+    from wary.hooks.wary_prompt import ROOT, SESSION_ID, TURN_STAMP, failure_notice, hook_main as main, status_line, task_text
 
 __all__ = (
     'ROOT',
@@ -56,11 +60,12 @@ def failed(
     error = failure_notice(exc)
     from wary.hooks import wary_prompt
 
-    explicit_disabled = (
-        isinstance(exc, wary_prompt.DisabledHookError)
-        and bool(error)
-        and error == str(wary_prompt.read_switch().get('disabled_notice') or '').strip()
-    )
+    explicit_disabled = False
+    if isinstance(exc, wary_prompt.DisabledHookError) and bool(error):
+        try:
+            explicit_disabled = error == str(wary_prompt.read_switch().get('disabled_notice') or '').strip()
+        except Exception:  # noqa: BLE001
+            explicit_disabled = False
     session = event.get('session_id') if isinstance(event, dict) else None
     if (
         not explicit_disabled
@@ -125,6 +130,25 @@ def hook(event: dict, *, feedback_command: str = 'wary hook feedback') -> dict:
         main(reporter=collect, event=translated)
     except Exception as exc:
         output.update(failed(exc, event=event, feedback_command=feedback_command))
+    review = ''
+    hook_off = (owner.env('HOOK_ENABLED') or '').strip().lower() in ('0', 'false', 'off', 'no')
+    loose_ends_off = (owner.env('LOOSE_ENDS_HOOK') or '').strip().lower() in ('0', 'false', 'off', 'no')
+    if (
+        not hook_off
+        and not loose_ends_off
+        and task_text(event.get('prompt') or '')['origin'] == 'unmarked'
+        and importlib.util.find_spec('wary.recall.loose_ends') is not None
+    ):
+        try:
+            review = import_module('wary.recall.loose_ends').notice(translated)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            review = (
+                'Wary loose-ends review could not load its local state '
+                f'({type(error).__name__}). Briefly surface this in your first user-facing response.'
+            )
+    if review:
+        payload = output.setdefault('hookSpecificOutput', {'hookEventName': 'BeforeAgent'})
+        payload['additionalContext'] = '\n\n'.join(filter(None, (payload.get('additionalContext'), review)))
     return output
 
 
