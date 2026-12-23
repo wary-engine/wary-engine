@@ -165,9 +165,7 @@ def configure(args) -> dict:
     has_browser = bool(browser_sites or private_sites)
     export_root = owner.ROOT / 'data/sources/chat-exports'
     if has_browser:
-        # Creating this private destination does not enumerate browser accounts.
-        if args.approve:
-            export_root.mkdir(parents=True, exist_ok=True)
+        # Defer creating the private export directory until validation and group authorization succeed.
         browser_scope = dict(kind='chat-export', path=str(export_root.resolve()))
         if browser_scope not in sources:
             sources.append(browser_scope)
@@ -207,20 +205,20 @@ def configure(args) -> dict:
         raise ValueError('Choose --source KIND=FOLDER or --browser-site')
     if has_browser and not args.exporter:
         raise ValueError('--browser-site requires --exporter pointing to the bundled tools/chat-export/cli.py')
-    if has_browser and not args.approve:
+    if has_browser and not export_root.is_dir():
         validation = dict(document, sources=[row for row in sources if row != browser_scope])
-        # All other fields use the same validation; the not-yet-created output is checked on approval.
-        export_root_exists = export_root.is_dir()
-        if not validation['sources'] and not export_root_exists:
+        # All other fields use the same validation; export_root is created only after group authorization passes.
+        if not validation['sources']:
             validation['sources'] = [dict(kind='chat-export', path=str(owner.ROOT.resolve()))]
-        elif export_root_exists:
-            validation['sources'] = sources
         _validate(validation)
     else:
         _validate(document)
     if args.approve:
         from wary.graph import records
         records.dev_group(document['group'])
+        if has_browser:
+            export_root.mkdir(parents=True, exist_ok=True)
+            _validate(document)
     with locked(state_dir() / 'recurring.lock') if args.approve else nullcontext():
         if args.approve:
             pending_path = state_dir() / 'recurring-pending.json'

@@ -26,6 +26,7 @@ else:
     from wary.hooks.wary_prompt import TAIL, _load_module, antigravity_user_text, failure_notice, hook_main as main, status_line
 
 antigravity_worker_kind = _load_module('case_studies').antigravity_worker_kind
+owner = _load_module('owner')
 
 
 def _system_step(text: str) -> dict:
@@ -139,9 +140,9 @@ def _claim_session_start_offer(state: Path, session: str, lines: list[str]) -> b
 
 def session_start_notice(payload: dict | None = None) -> dict:
     """Loose-ends review notice for Antigravity SessionStart (omits metadata to avoid proto_utils panic)."""
-    if os.environ.get('WARY_HOOK_ENABLED', '').strip().lower() in ('off', '0', 'false', 'no'):
+    if (owner.env('HOOK_ENABLED') or '').strip().lower() in ('off', '0', 'false', 'no'):
         return {}
-    if os.environ.get('WARY_LOOSE_ENDS_HOOK', '').strip().lower() in ('off', '0', 'false', 'no'):
+    if (owner.env('LOOSE_ENDS_HOOK') or '').strip().lower() in ('off', '0', 'false', 'no'):
         return {}
     if _session_start_is_worker(payload):
         return {}
@@ -375,7 +376,7 @@ def run(*, session_holder: dict | None = None) -> None:
     if hook_event != 'PreInvocation':
         _emit_stdout('{}')
         return
-    if (os.environ.get('WARY_HOOK_ENABLED') or '').strip().lower() in ('0', 'false', 'off', 'no'):
+    if (owner.env('HOOK_ENABLED') or '').strip().lower() in ('0', 'false', 'off', 'no'):
         _emit_stdout('{}')
         return
     session = str(payload.get('conversationId') or payload.get('session_id') or '')

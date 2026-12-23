@@ -1907,13 +1907,14 @@ async def passages(driver, embedder, group, ident, save, work, episode, title, t
         if uid in have:
             continue
         vector = (await embedder.create_batch([f'{title}\n\n{text[s:e]}']))[0]
+        rel_uuid = ident('passage_of', uid, work)
         await driver.execute_query(
             'MATCH (w:Entity {uuid: $work, group_id: $group}) '
             'CREATE (p:ArticlePassage {uuid: $uuid, group_id: $group, url: $url, title: $title, work: $work, '
             'episode: $episode, position: $position, start: $start, end: $end, text: $text, created_at: datetime()}) '
-            'CREATE (p)-[:PASSAGE_OF {group_id: $group}]->(w) '
+            'CREATE (p)-[:PASSAGE_OF {group_id: $group, uuid: $rel_uuid}]->(w) '
             'WITH p CALL db.create.setNodeVectorProperty(p, "embedding", $vector) RETURN p.uuid',
-            work=work, group=group, uuid=uid, url=save['canonical'], title=title, episode=episode,
+            work=work, group=group, uuid=uid, rel_uuid=rel_uuid, url=save['canonical'], title=title, episode=episode,
             position=i, start=s, end=e, text=text[s:e], vector=vector,
         )
         counts['passages'] += 1

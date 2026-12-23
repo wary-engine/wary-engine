@@ -1250,3 +1250,48 @@ def test_hook_placements_by_node_excludes_hub_barriers_and_contextless_homonyms(
     assert 'graph_placement' not in by_rec.get('c-asst', {})
 
 
+def test_personalized_pagerank_seed_weights_bias_dangling_and_validation():
+    u_strong = _uid(1601)
+    u_weak = _uid(1602)
+    u_strong_nbr = _uid(1603)
+    u_weak_nbr = _uid(1604)
+    u_dangle = _uid(1605)
+    edges = [
+        dict(source_node_uuid=u_strong, target_node_uuid=u_strong_nbr, trust_tier='governing_record', current=True),
+        dict(source_node_uuid=u_weak, target_node_uuid=u_weak_nbr, trust_tier='governing_record', current=True),
+    ]
+    # Uniform (default) gives symmetric mass to u_strong_nbr and u_weak_nbr.
+    uniform = graph_traversal._personalized_pagerank([u_strong, u_weak], edges)
+    assert abs(uniform[u_strong_nbr] - uniform[u_weak_nbr]) < 1e-6
+
+    # Weighted teleportation biases both seeds and their neighbors cleanly, including positive dangling restart mass.
+    weighted = graph_traversal._personalized_pagerank(
+        [u_strong, u_weak, u_dangle],
+        edges,
+        seed_weights={u_strong: 0.6, u_weak: 0.1, u_dangle: 0.3},
+    )
+    assert weighted[u_strong] > weighted[u_weak]
+    assert weighted[u_strong_nbr] > weighted[u_weak_nbr]
+    assert weighted[u_dangle] > 0.0
+    assert abs(sum(weighted.values()) - 1.0) < 1e-5
+    strong_mass = weighted[u_strong] + weighted[u_strong_nbr]
+    weak_mass = weighted[u_weak] + weighted[u_weak_nbr]
+    assert abs((strong_mass / weak_mass) - 6.0) < 1e-4
+
+    # All-zero weights fall back cleanly to uniform personalization; duplicate seed IDs are deduplicated
+    # and conserve full probability mass 1.0.
+    zero_fallback = graph_traversal._personalized_pagerank(
+        [u_strong, u_strong, u_weak],
+        edges,
+        seed_weights={u_strong: 0.0, u_weak: 0.0},
+    )
+    assert abs(zero_fallback[u_strong_nbr] - zero_fallback[u_weak_nbr]) < 1e-6
+    assert abs(sum(zero_fallback.values()) - 1.0) < 1e-5
+
+    # Invalid seed weights fail closed.
+    for bad in (-0.5, float('nan'), float('inf'), True, 'high'):
+        with pytest.raises(ValueError):
+            graph_traversal._personalized_pagerank([u_strong], edges, seed_weights={u_strong: bad})
+
+
+

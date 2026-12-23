@@ -46,19 +46,19 @@ The sections below supply exact cross-platform commands and templates for the lo
 
 ### Install Python packages
 
-Install the prebuilt wheel from PyPI (`wary-engine[local]==1.0.0a57`) or from `dist/` inside the extracted release ZIP into a dedicated virtual environment under `<WARY_ROOT>` (`%LOCALAPPDATA%\Wary` on Windows, `~/Library/Application Support/Wary` on macOS, `~/.local/share/wary` on Linux):
+Install the prebuilt wheel from PyPI (`wary-engine[local]==1.0.0a58`) or from `dist/` inside the extracted release ZIP into a dedicated virtual environment under `<WARY_ROOT>` (`%LOCALAPPDATA%\Wary` on Windows, `~/Library/Application Support/Wary` on macOS, `~/.local/share/wary` on Linux):
 
 ```powershell
 py -3 -m venv "$env:LOCALAPPDATA\Wary\.venv"
-& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a57"
-# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a57-py3-none-any.whl[local]"
+& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a58"
+# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a58-py3-none-any.whl[local]"
 & "$env:LOCALAPPDATA\Wary\.venv\Scripts\wary.exe" setup --init --install-skills
 ```
 
 ```sh
 python3 -m venv "$HOME/.local/share/wary/.venv"   # macOS: "$HOME/Library/Application Support/Wary/.venv"
-"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a57"
-# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a57-py3-none-any.whl[local]"
+"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a58"
+# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a58-py3-none-any.whl[local]"
 "$HOME/.local/share/wary/.venv/bin/wary" setup --init --install-skills
 ```
 
@@ -186,7 +186,7 @@ On Windows, stop any running `wary serve` process (including `Wary Services` aut
 
 1. Stop `wary serve` before running `pip`. On Windows, run `Stop-ScheduledTask -TaskName "Wary Services"` (if autostart is enabled) **and** confirm no `wary.exe` / `wary serve` process remains running (builds before `alpha.56` leave the reader alive after `Stop-ScheduledTask`). On macOS/Linux, unload or stop the user service (`launchctl bootout "gui/$(id -u)/dev.wary.services"` / `systemctl --user stop wary-services.service`) or stop any manually started `wary serve`.
 2. **Upgrading from `alpha.47` or earlier (`wary` -> `wary-engine` migration):** run `python -m pip uninstall -y wary` first (if both were installed, uninstall both `wary` and `wary-engine`). `<WARY_ROOT>/data/` (including `data/screen.txt`) stays untouched.
-3. Install the new wheel inside `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a57"` (or `"dist/wary_engine-1.0.0a57-py3-none-any.whl[local]"`) and verify `wary --version` prints `wary 1.0.0a57`. If an interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a57"`.
+3. Install the new wheel inside `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a58"` (or `"dist/wary_engine-1.0.0a58-py3-none-any.whl[local]"`) and verify `wary --version` prints `wary 1.0.0a58`. If an interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a58"`.
 4. Run `wary setup --install-skills` and `wary connect --register-hook` (pass `--client all` on multi-client machines; Antigravity: `wary connect --client antigravity`) to refresh global skills, update Claude Code's plugin cache, and surface any stale-config warnings.
 5. Restart services: run `wary database autostart` (refreshes the launcher) and on Windows `Start-ScheduledTask -TaskName "Wary Services"` (or restart `wary serve` directly for external Neo4j). Skip `wary database init-embeddings`, screening setup, and `wary database start --home` on an existing installation.
 

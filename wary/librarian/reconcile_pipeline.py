@@ -211,8 +211,11 @@ def cmd_cluster(args):
             'CALL (n) { MATCH (n)-[r:RELATES_TO {group_id:$g}]->(:Entity {group_id:$g}) '
             '  WHERE r.wary_committed=true AND r.wary_current=true AND r.invalid_at IS NULL RETURN count(r) AS out_c } '
             'CALL (n) { MATCH (:Episodic {group_id:$g})-[m:MENTIONS {group_id:$g}]->(n) RETURN count(m) AS mentions } '
+            'CALL (n) { MATCH ({group_id:$g})-[p:PASSAGE_OF {group_id:$g}]->(n) RETURN count(p) AS passages } '
+            'CALL (n) { MATCH (n)-[a:ARTIFACT_IN {group_id:$g}]->(:Episodic {group_id:$g}) RETURN count(a) AS artifact_in } '
             'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, n.wary_scope AS scope, '
-            'n.wary_aliases AS aliases, n{.wary_concept_correspondence} AS props, in_c, out_c, mentions'),
+            'n.wary_aliases AS aliases, n.wary_contract AS contract, n.wary_artifact_kind AS artifact_kind, '
+            'n{.wary_concept_correspondence} AS props, in_c, out_c, mentions, passages, artifact_in'),
             g=GROUP,
         ).data()
 
@@ -270,7 +273,7 @@ def cmd_cluster(args):
 
     def node_entry(uid: str) -> dict:
         n = by_uuid[uid]
-        return dict(
+        entry = dict(
             node_uuid=uid,
             node_name=n['name'],
             node_types=n['types'],
@@ -279,18 +282,57 @@ def cmd_cluster(args):
             in_claims=n['in_c'],
             out_claims=n['out_c'],
             mentions=n['mentions'],
+            passages=int(n.get('passages') or 0),
+            artifact_in=int(n.get('artifact_in') or 0),
         )
+        if n.get('contract'):
+            entry['contract'] = n['contract']
+        if n.get('artifact_kind'):
+            entry['artifact_kind'] = n['artifact_kind']
+        return entry
 
     packets = []
     seen_sets: set[tuple[str, ...]] = set()
+    artifact_contract = owner.contract('artifact')
 
     # 1. Same-type duplicate packets and mixed-type collision packets
+    def _is_indexed_doc(uid: str) -> bool:
+        n = by_uuid[uid]
+        return bool(
+            int(n.get('passages') or 0) > 0
+            or int(n.get('artifact_in') or 0) > 0
+            or n.get('contract') == artifact_contract
+        )
+
     for stem, raw_uids in sorted(by_stem.items()):
-        uids = sorted(raw_uids, key=lambda u: (-(by_uuid[u]['in_c'] + by_uuid[u]['out_c']), by_uuid[u]['name'] or '', u))
-        if len(uids) < 2:
+        if len(raw_uids) < 2:
             continue
-        type_tuples = {tuple(by_uuid[u]['types']) for u in uids}
+        type_tuples = {tuple(by_uuid[u]['types']) for u in raw_uids}
         same_type = len(type_tuples) == 1
+        if same_type:
+            uids = sorted(
+                raw_uids,
+                key=lambda u: (
+                    -(1 if _is_indexed_doc(u) else 0),
+                    -int(by_uuid[u].get('passages') or 0),
+                    -int(by_uuid[u].get('artifact_in') or 0),
+                    -(by_uuid[u]['in_c'] + by_uuid[u]['out_c']),
+                    by_uuid[u]['name'] or '',
+                    u,
+                ),
+            )
+        else:
+            uids = sorted(
+                raw_uids,
+                key=lambda u: (
+                    -(by_uuid[u]['in_c'] + by_uuid[u]['out_c']),
+                    -(1 if _is_indexed_doc(u) else 0),
+                    -int(by_uuid[u].get('passages') or 0),
+                    -int(by_uuid[u].get('artifact_in') or 0),
+                    by_uuid[u]['name'] or '',
+                    u,
+                ),
+            )
         # Skip 2-node pairs already settled by a reviewed PART_OF/nonmerge correspondence,
         # or mixed-type pairs already linked via an active PART_OF edge (project_umbrella handles same-name rename hygiene).
         if len(uids) == 2:
@@ -1010,9 +1052,25 @@ def _prepare_packet_bundle(fold_mod, session, packet: dict, decisions: list[dict
                 cycle_node_uuids=cycle_nodes,
                 nodes=[s for s in node_summaries if s['uuid'] in cycle_nodes],
             )
+        blocker_reasons = [
+            str(b.get('reason') or '')
+            for b in blockers
+            if isinstance(b, dict)
+        ]
+        if any(
+            'cannot retire indexed document node' in r
+            or 'cannot retire node carrying PASSAGE_OF' in r
+            or 'cannot retire node carrying ARTIFACT_IN' in r
+            for r in blocker_reasons
+        ):
+            category = 'indexed_artifact_retire_blocked'
+        elif any('lacks an exact uuid property required for rollback' in r for r in blocker_reasons):
+            category = 'unmovable_relationship_id'
+        else:
+            category = 'fold_guard_refused'
         return dict(
             status='exception',
-            category='fold_guard_refused',
+            category=category,
             reason=json.dumps(blockers, ensure_ascii=False),
             nodes=node_summaries,
         )

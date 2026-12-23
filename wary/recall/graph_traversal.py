@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 import json
+import math
 import re
 from typing import Any
 from uuid import UUID
@@ -728,14 +729,21 @@ def _personalized_pagerank(
     barrier_ids: set[str] | None = None,
     alpha: float = 0.85,
     iterations: int = 20,
+    seed_weights: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
     """Deterministic weighted Personalized PageRank over a small undirected local subgraph.
 
     Non-seed hub-barrier nodes (User/Person/Actor/Assistant) are excluded from mass circulation
     so author/actor edges do not turn the owner into a high-rank dead-end sink.
+    Optional `seed_weights` biases teleportation and dangling-mass restart toward stronger seeds;
+    when omitted (or all valid seed weights are 0), falls back to uniform seed mass.
     """
+    if seed_weights is not None:
+        for uid, weight in seed_weights.items():
+            if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or float(weight) < 0.0:
+                raise ValueError(f'seed_weights[{uid!r}] must be a finite non-negative float, got {weight!r}')
     barriers = (barrier_ids or set()) - set(seed_ids)
-    adj: dict[str, dict[str, float]] = {uid: {} for uid in seed_ids}
+    adj: dict[str, dict[str, float]] = {uid: {} for uid in dict.fromkeys(seed_ids)}
     for edge in edges:
         u = edge['source_node_uuid']
         v = edge['target_node_uuid']
@@ -752,11 +760,24 @@ def _personalized_pagerank(
     nodes = list(adj)
     if not nodes:
         return {}
-    valid_seeds = [u for u in seed_ids if u in adj]
+    valid_seeds = [u for u in dict.fromkeys(seed_ids) if u in adj]
     if not valid_seeds:
         return {u: 0.0 for u in nodes}
-    seed_mass = 1.0 / len(valid_seeds)
-    personalization = {u: (seed_mass if u in valid_seeds else 0.0) for u in nodes}
+    personalization = {u: 0.0 for u in nodes}
+    if seed_weights is not None:
+        raw_weights = {u: float(seed_weights.get(u, 0.0)) for u in valid_seeds}
+        total_w = sum(raw_weights.values())
+        if total_w > 0.0:
+            for u in valid_seeds:
+                personalization[u] = raw_weights[u] / total_w
+        else:
+            seed_mass = 1.0 / len(valid_seeds)
+            for u in valid_seeds:
+                personalization[u] = seed_mass
+    else:
+        seed_mass = 1.0 / len(valid_seeds)
+        for u in valid_seeds:
+            personalization[u] = seed_mass
     ranks = dict(personalization)
     totals = {u: sum(nbrs.values()) for u, nbrs in adj.items()}
 
@@ -765,7 +786,7 @@ def _personalized_pagerank(
         dangling = sum(ranks[u] for u in nodes if totals[u] == 0.0)
         if dangling:
             for u in valid_seeds:
-                next_ranks[u] += alpha * dangling * seed_mass
+                next_ranks[u] += alpha * dangling * personalization[u]
         for u, nbrs in adj.items():
             deg = totals[u]
             if deg <= 0.0:

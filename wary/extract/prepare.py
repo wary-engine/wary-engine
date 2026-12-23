@@ -399,7 +399,7 @@ def gate(loader, item: dict, *, screen_list=None) -> None:
 
 def parse(item: dict) -> list[dict]:
     """The source's numbered messages, as every extraction layer and every later stage sees them. pos is the message's
-    offset in the whole rendered dialogue (load.episode_parts), so a stage handed only some messages (a grown source's new
+    offset in the whole rendered dialogue (projector.episode_parts), so a stage handed only some messages (a grown source's new
     ones, wary/extract/increment.py) still names their episodes as the main load does (side_episode.episodes_of)."""
     out, pos = [], 0
     for n, b in enumerate(item['dialogue'](item['raw']), 1):

@@ -2,7 +2,7 @@
 
 The main projection (projector.py, records.py) gives every part of a conversation one Episodic node whose uuid is
 `records.ident(group, 'episode', 'wary2:' + digest(ref) + ':' + position + ':' + digest(body))`, the parts being
-`load.episode_parts` over the source's dialogue blocks. The pipeline's prepared messages are those same blocks, numbered,
+`projector.episode_parts` over the source's dialogue blocks. The pipeline's prepared messages are those same blocks, numbered,
 so a side writer computes the uuid from them and never has to ask the graph which episode "is" the message. A lookup that
 missed wrote an edge citing nothing, and every rerun skipped it because its id existed (schema audit, 2026-11-02).
 

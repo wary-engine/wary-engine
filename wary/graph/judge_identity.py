@@ -1324,15 +1324,14 @@ def _save_failed_batch(
         indent=1,
         ensure_ascii=False,
     )
-    suffix = 1
-    while True:
-        stem = base_stem if suffix == 1 else f'{base_stem}-{suffix}'
-        path = fb_dir / f'{stem}.json'
-        try:
-            with path.open('x', encoding='utf-8', newline='\n') as stream:
-                stream.write(payload)
-            return stem, path
-        except FileExistsError:
+    with api_billing.concurrent_budget.locked(fb_dir / '.write.lock'):
+        suffix = 1
+        while True:
+            stem = base_stem if suffix == 1 else f'{base_stem}-{suffix}'
+            path = fb_dir / f'{stem}.json'
+            if not path.exists():
+                api_billing.concurrent_budget.atomic_write_text(path, payload)
+                return stem, path
             suffix += 1
 
 
@@ -1926,13 +1925,8 @@ def main():
             valid_map = {}
         elapsed = time.time() - t
         if not local and batch_dollars > 0 and not valid_map:
-            fb_stem, _ = _save_failed_batch(run_dir, batch_indices, batch_pairs, batch_body, batch_resp, batch_dollars)
-            from wary.extract import calls as _calls
-            _calls.append_ledger_row(
-                LEDGER,
-                dict(run=args.out, call=fb_stem, dollars=batch_dollars,
-                     service_tier=(batch_resp or {}).get('service_tier') if isinstance(batch_resp, dict) else None),
-            )
+            _save_failed_batch(run_dir, batch_indices, batch_pairs, batch_body, batch_resp, batch_dollars)
+            reconcile_ledger(args.out, run_dir, [])
         if valid_map:
             billing_index = next(idx for idx in batch_indices if idx in valid_map)
             per_pair_seconds = round(elapsed / len(valid_map), 2)

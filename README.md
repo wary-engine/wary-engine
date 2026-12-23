@@ -8,7 +8,7 @@ Reasoning models and coding tools turn over every few months; your decisions, co
 
 Wary can use local GPU models, a signed-in Claude Code (`claude-seat`) or Codex (`codex-seat`) account, or a configured hosted provider. Extraction and recall judging are configured per role based on your device and installed harnesses, with explicit call and API-dollar limits. [Model qualification and reference measurements](docs/BENCHMARKS.md)
 
-**One cross-platform release (`v1.0.0-alpha.57` / `1.0.0a57`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0a57`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and alpha releases](docs/VERSIONING.md)
+**One cross-platform release (`v1.0.0-alpha.58` / `1.0.0a58`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0a58`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and alpha releases](docs/VERSIONING.md)
 
 ---
 
@@ -50,7 +50,7 @@ A compact turn hook is built for speed, not full project archaeology. When you w
 
 ### 3. Feeding the Memory (Automatic Nightly Capture + Browser Export + Optional Live Capture)
 Wary ingests conversations continuously across your workflow, not just one IDE:
-- **Automatic nightly scheduled capture (`wary schedule configure` + `wary schedule autostart`):** The seamless default. Approve your session folders once and Wary captures new and updated chats automatically every night on a bounded 30-day monthly default lookback (`--max-sources 20` per run, expandable via `--all-history`), takes a fresh backup, and runs bounded reconciliation under the same shared daily allowance.
+- **Automatic nightly scheduled capture (`wary schedule configure` + `wary schedule autostart`):** The seamless default. Approve your session folders once and Wary captures new and updated chats automatically every night on a bounded 30-day monthly default lookback (`--max-sources 20` per run, expandable via `--all-history`), takes a fresh backup, and runs bounded reconciliation plus read-only currency review staging (`--currency judge`, never auto-applied) under the same shared daily allowance.
 - **Browser chat exporter ([`tools/chat-export/`](tools/chat-export/README.md) · [`wary-util-chat-export`](skills/wary-util-chat-export/SKILL.md)):** Chrome, Edge, and Brave MV3 extension plus local CLI for exporting single threads or incremental bulk pulls from ChatGPT, Claude, Gemini, and Muse without cookies ever leaving the signed-in browser tab.
 - **Optional immediate live capture ([`wary-capture`](skills/wary-capture/SKILL.md) · `wary ingest-live`):** Optional shortcut to commit a finished work stretch immediately inside your active harness instead of waiting for the nightly run, at `$0` extra API cost.
 - **Native coding & official exports:** Codex, Claude Code, Antigravity, Gemini CLI, and official ChatGPT/Claude archive exports.
@@ -81,7 +81,7 @@ Six directives from [docs/PRINCIPLES.md](docs/PRINCIPLES.md) shape the architect
 
 ## Quickstart
 
-Hand this repository or extracted release ZIP to your local AI agent and point it at **[AGENTS.md](AGENTS.md)** (or run the 3 steps below directly). Each user runs a local Neo4j 5.24+ graph and chooses local GPU, signed-in harness, or hosted BYOM routes in `config/wary.yaml` with zero code changes.
+Hand this repository or extracted release ZIP to your local AI agent and point it at **[AGENTS.md](AGENTS.md)** (or run the 3 steps below directly). Requires **Python 3.11+**, **Java 21**, and a local **Neo4j 5.24+** (5.26 LTS or Docker) graph; choose local GPU, signed-in harness, or hosted BYOM routes in `config/wary.yaml` with zero code changes.
 
 ### 1. Try offline (zero setup)
 
@@ -96,24 +96,25 @@ Runs the fictional [Lantern Seed Library handoff](example/Lantern-handoff.md) an
 ```sh
 python -m venv "<WARY_ROOT>/.venv"
 # Install from PyPI (recommended), from a release ZIP wheel, or with `pip install .` on a clone:
-"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a57"
+"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a58"
 "<WARY_VENV_BIN>/wary" setup --init --install-skills
 "<WARY_VENV_BIN>/wary" database start --home "PATH_TO_NEO4J"
 "<WARY_VENV_BIN>/wary" setup --download-cpu-onnx
 "<WARY_VENV_BIN>/wary" database init-embeddings
 ```
 
-Fresh installs default `config/wary.yaml` to `group_id: wary-memory`; for a disposable first trial, use `--group wary-dev-walkthrough` before authorizing `wary-memory` in `data/state/destinations.json`.
+Fresh installs default `config/wary.yaml` to `group_id: wary-memory`. Authorize `wary-memory` in `data/state/destinations.json` ([Authorize a durable group](docs/OPERATOR.md#authorize-a-durable-group)) before enabling durable capture, or for a disposable first trial set `group_id: wary-dev-walkthrough` in `config/wary.yaml` (and pass `--group wary-dev-walkthrough` to `wary schedule configure`) so writer and reader share one group.
 
 ### 3. Connect & enable nightly capture
 
 ```sh
 "<WARY_VENV_BIN>/wary" database autostart
-wary connect --register-hook
+# Start the read-only reader in the current session (on Windows, `Start-ScheduledTask -TaskName "Wary Services"` or `wary serve --transport http --host 127.0.0.1 --port 18090`), then connect:
+"<WARY_VENV_BIN>/wary" connect --register-hook
 # After configuring data/screen.txt (via your agent or `wary setup --screen`) and authorizing `wary-memory`
 # in data/state/destinations.json (or pass --group wary-dev-walkthrough --registry data/state/identity-walkthrough for a disposable trial):
-wary schedule configure --source <kind>=<folder> --registry data/state/identity --profile local --dollars 0 --calls 80 --approve
-wary schedule autostart
+"<WARY_VENV_BIN>/wary" schedule configure --source <kind>=<folder> --registry data/state/identity --profile local --dollars 0 --calls 80 --approve
+"<WARY_VENV_BIN>/wary" schedule autostart
 ```
 
 Verify live recall by asking a fresh chat a question requiring a prior decision, then checking an unrelated quiet control. See **[Installation and client reference](docs/OPERATOR.md#installation-and-client-reference)** for multi-client flags (`--client all`), local GPU / CPU ONNX / hosted BYOM routing, OS keychain storage, PowerShell quoting, upgrading from older builds, and the offline `pytest` suite.

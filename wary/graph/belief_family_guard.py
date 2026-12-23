@@ -38,7 +38,32 @@ class TransactionDriver:
         return await result.data(), None, None
 
 
-def _canonical_unit(unit):
+def _strip_allowed_exact_links(relations: list, allowed: list[dict]) -> list:
+    """Remove at most one exact match per allowed non-invalidating link dict."""
+    if not allowed:
+        return list(relations)
+    remaining = [
+        link for link in allowed
+        if isinstance(link, dict) and link.get('how') not in ('replaced_by', 'suspended_by')
+    ]
+    if not remaining:
+        return list(relations)
+    kept = []
+    for rel in relations:
+        matched_idx = None
+        if isinstance(rel, dict) and rel.get('how') not in ('replaced_by', 'suspended_by'):
+            for idx, candidate in enumerate(remaining):
+                if rel == candidate:
+                    matched_idx = idx
+                    break
+        if matched_idx is not None:
+            remaining.pop(matched_idx)
+        else:
+            kept.append(rel)
+    return kept
+
+
+def _canonical_unit(unit, *, allowed_links_by_uuid=None):
     """Compare source contents and seals, not search ranking or presentation."""
     if not isinstance(unit, dict):
         raise FamilyHold('family_evidence_missing')
@@ -58,7 +83,12 @@ def _canonical_unit(unit):
         for leaf in family['revisions']:
             if not isinstance(leaf, dict) or not leaf.get('uuid') or leaf.get('logical') != family['logical']:
                 raise FamilyHold('family_evidence_malformed')
-            revisions.append({k: v for k, v in leaf.items() if k not in ('rerank_score', 'project_match')})
+            cleaned = {k: v for k, v in leaf.items() if k not in ('rerank_score', 'project_match')}
+            if allowed_links_by_uuid and isinstance(cleaned.get('relations'), list):
+                allowed = allowed_links_by_uuid.get(leaf['uuid'])
+                if allowed:
+                    cleaned['relations'] = _strip_allowed_exact_links(cleaned['relations'], allowed)
+            revisions.append(cleaned)
         revisions.sort(key=lambda x: x['uuid'])
         if len({r['uuid'] for r in revisions}) != len(revisions):
             raise FamilyHold('family_evidence_duplicate')
@@ -91,7 +121,8 @@ def _eligibility(value):
         raise FamilyHold('eligibility_evidence_malformed')
 
 
-async def verify_reviewed_side(tx, driver, group, side, unit, eligibility, registry_digest):
+async def verify_reviewed_side(tx, driver, group, side, unit, eligibility, registry_digest, *,
+                               allowed_links_by_uuid=None):
     """Return exact checked pins and digest, or raise FamilyHold(reason).
 
     `unit` is the untouched assertion_reader grouped unit reviewed with this
@@ -99,6 +130,12 @@ async def verify_reviewed_side(tx, driver, group, side, unit, eligibility, regis
     kinds and subject_uuid. `registry_digest` is SHA-256 of the actual configured
     source registry bytes captured before review. Whole-file pinning is
     conservative: an unrelated append also holds. Ranking is not freshness.
+    When `allowed_links_by_uuid` is supplied (exact non-invalidating link dicts
+    derived per pinned edge UUID from verified non-undone APPLIED receipts in
+    the same reviewed batch), at most one exact match per receipted link is
+    stripped on that specific edge UUID so sequential pairs sharing an active
+    endpoint do not self-invalidate; `replaced_by` and `suspended_by` links are
+    never stripped.
     """
     from wary.graph import assertion_reader
     from wary.graph import currency
@@ -171,7 +208,7 @@ async def verify_reviewed_side(tx, driver, group, side, unit, eligibility, regis
             history=eligibility['history'], kind=eligibility['kind'], before=eligibility['before'],
             scope=eligibility['scope'], kinds=eligibility['kinds'], subject_uuid=eligibility['subject_uuid'])
         assertions = result['assertions']
-        if len(assertions) != 1 or _canonical_unit(assertions[0]) != expected:
+        if len(assertions) != 1 or _canonical_unit(assertions[0], allowed_links_by_uuid=allowed_links_by_uuid) != expected:
             raise FamilyHold('family_membership_or_content_changed')
     except FamilyHold:
         raise

@@ -549,7 +549,8 @@ def assemble(url: str, prompt: str, previous: str | None = None, deadline: float
         address = urlsplit(url)
         socket.create_connection((address.hostname, address.port), timeout=0.5).close()
         found = asyncio.run(asyncio.wait_for(retrieve(url, texts, gate=True, recent=recent, episodes=episodes,
-                                                      before=before, passages=passages, artifacts=artifacts, progress=found), deadline))
+                                                      before=before, passages=passages, artifacts=artifacts,
+                                                      exclude_kinds=sorted(AMBIENT_EXCLUDED_KINDS), progress=found), deadline))
     except BaseException as exc:  # noqa: BLE001 - every failure must leave the user's turn running
         if isinstance(exc, KeyboardInterrupt):
             raise

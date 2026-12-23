@@ -348,6 +348,65 @@ class ModelBenchmarkTests(unittest.TestCase):
                                        lambda *args: dict(answer={"wrong": 1}, served_model=None, usage=None))
             self.assertEqual(report["results"][0]["error"], "invalid_output_schema")
             self.assertEqual(json.loads((Path(tmp) / (cases[0]["id"] + ".json")).read_bytes()), {"wrong": 1})
+            report_empty = benchmark.qualify(plan, cases[:1], Path(tmp),
+                                             lambda *args: dict(answer={}, served_model=None, usage=None))
+            self.assertEqual(report_empty["results"][0]["error"], "invalid_output_schema")
+
+    def test_judge_qualify_accepts_omitted_empty_tier_matching_hook_select(self):
+        cases, _ = benchmark.fixtures("judge")
+        case = next(c for c in cases if c["required"])
+        plan = dict(role="judge", model="m", effort=None, provider="local", route="local",
+                    timeout_seconds=25, max_output_tokens=256, rate_card=None)
+        fake_acceptance = dict(passed=True, status="passed", cases=[])
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("wary.extract.judge_acceptance.run", return_value=fake_acceptance) as mock_acc:
+            # Omitted empty "similar" tier passes schema + scoring while raw reply is preserved on disk.
+            raw = {"direct": list(case["required"])}
+            report = benchmark.qualify(
+                plan, [case], Path(tmp),
+                lambda *args: dict(answer=dict(raw), served_model="m", usage=None, delivered=list(case["required"])),
+            )
+            self.assertTrue(report["rubric_passed"])
+            self.assertTrue(report["qualified"])
+            self.assertEqual(mock_acc.call_count, 1)
+            self.assertEqual(report["results"][0]["status"], "completed")
+            self.assertEqual(report["results"][0]["quality"]["direct"], list(case["required"]))
+            self.assertEqual(report["results"][0]["quality"]["similar"], [])
+            self.assertEqual(json.loads((Path(tmp) / (case["id"] + ".json")).read_bytes()), raw)
+
+            # Omitted empty "direct" tier also passes schema + scoring.
+            raw_sim = {"similar": list(case["required"])}
+            report_sim = benchmark.qualify(
+                plan, [case], Path(tmp),
+                lambda *args: dict(answer=dict(raw_sim), served_model="m", usage=None, delivered=list(case["required"])),
+            )
+            self.assertTrue(report_sim["rubric_passed"])
+            self.assertTrue(report_sim["qualified"])
+            self.assertEqual(report_sim["results"][0]["quality"]["direct"], [])
+            self.assertEqual(report_sim["results"][0]["quality"]["similar"], list(case["required"]))
+            self.assertEqual(json.loads((Path(tmp) / (case["id"] + ".json")).read_bytes()), raw_sim)
+
+            # Invented label, non-list, None value, or extra unknown key still fail schema validation.
+            for invalid in (
+                {"direct": ["INVENTED_ID"]},
+                {"direct": "R01"},
+                {"direct": None},
+                {"direct": list(case["required"]), "extra": []},
+            ):
+                bad = benchmark.qualify(
+                    plan, [case], Path(tmp),
+                    lambda *args, ans=invalid: dict(answer=dict(ans), served_model="m", usage=None),
+                )
+                self.assertEqual(bad["results"][0]["error"], "invalid_output_schema")
+
+            # Duplicate labels under an omitted tier fail score_judge cleanly.
+            dup_req = case["required"][0]
+            dup = benchmark.qualify(
+                plan, [case], Path(tmp),
+                lambda *args: dict(answer={"direct": [dup_req, dup_req]}, served_model="m", usage=None),
+            )
+            self.assertFalse(dup["rubric_passed"])
+            self.assertTrue(dup["results"][0]["quality"]["duplicate_labels"])
 
     def test_shared_seat_and_api_wire_and_attestation(self):
         case = benchmark.fixtures("judge")[0][0]

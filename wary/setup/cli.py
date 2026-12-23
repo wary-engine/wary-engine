@@ -332,17 +332,21 @@ def _inspect_screen_state(state_root: Path) -> dict[str, Any]:
     screen_path = _effective_screen_path(state_root)
     try:
         loaded = scrub.ScreenList.load(None if explicit else screen_path)
-    except Exception:
+    except Exception as exc:
+        is_env_err = "SCRUB_PATTERNS" in str(exc)
         return {
             "screen_path": str(screen_path),
             "screen_exists": screen_path.is_file(),
             "screen_rules_count": 0,
             "screen_policy": "error",
             "screen_configured": False,
-            "screen_error": "invalid_screen_file",
+            "screen_error": "invalid_scrub_patterns_env" if is_env_err else "invalid_screen_file",
             "screen_action_required": (
-                f"Fix syntax errors in {screen_path} with the user (or via optional `wary setup --screen`). "
+                "Fix invalid syntax in the WARY_SCRUB_PATTERNS environment variable. "
                 "Do not echo private screening terms back into logs."
+                if is_env_err
+                else f"Fix syntax errors in {screen_path} with the user (or via optional `wary setup --screen`). "
+                     "Do not echo private screening terms back into logs."
             ),
         }
     count = loaded.rule_count
@@ -407,6 +411,7 @@ def configure_screen_interactive(screen_path: Path) -> dict[str, Any]:
     added = 0
     new_lines: list[str] = []
     eof_hit = False
+    confirmed_no_rules = False
     while True:
         try:
             raw = input("screen rule> ").strip()
@@ -416,6 +421,14 @@ def configure_screen_interactive(screen_path: Path) -> dict[str, Any]:
         if not raw:
             break
         lower = raw.lower()
+        if lower.startswith("policy:"):
+            pol_val = raw[7:].strip().lower()
+            if pol_val == "no-confidential-rules":
+                new_lines.append(scrub.NO_RULES_POLICY_LINE)
+                confirmed_no_rules = True
+                break
+            print("  Unknown policy line (expected `policy: no-confidential-rules`); try again.", flush=True)
+            continue
         if lower.startswith("pattern:"):
             expr = raw[8:].strip()
             if not expr:
@@ -439,7 +452,6 @@ def configure_screen_interactive(screen_path: Path) -> dict[str, Any]:
             new_lines.append(f"name: {raw}")
             added += 1
 
-    confirmed_no_rules = False
     if not new_lines and loaded.rule_count == 0 and not loaded.allow_empty_policy and not eof_hit:
         print(
             "\nNo screening rules are active. Wary fails closed on admission, ingestion, and nightly capture "
@@ -1224,6 +1236,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  skills:   {len(cmap)} installed for {cname}")
         elif summary.get("skills_installed"):
             print(f"  skills:   {len(summary['skills_installed'])} installed for {summary.get('client')}")
+        if summary.get("cpu_onnx_models"):
+            model_names = ", ".join(sorted(summary["cpu_onnx_models"]))
+            yaml_note = "enabled in config/wary.yaml" if summary.get("yaml_backend_onnx_set") else (
+                "config/wary.yaml unchanged (already onnx or run `wary setup --init` first)"
+            )
+            print(f"  onnx:     ready ({model_names}); {yaml_note}")
         if summary.get("connect_by_client"):
             for conn in summary["connect_by_client"].values():
                 rstate = "reachable" if conn.get("reader_reachable") else "unreachable"

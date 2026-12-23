@@ -88,12 +88,19 @@ def _env_patterns() -> list[re.Pattern[str]]:
     raw = (_env("SCRUB_PATTERNS") or "").strip()
     if not raw:
         return []
-    if raw.startswith("["):
-        items = json.loads(raw)
-        if not isinstance(items, list):
-            raise ValueError("WARY_SCRUB_PATTERNS JSON value must be a list of regex strings.")
-        return [_compile_pattern(str(item)) for item in items if str(item).strip()]
-    return [_compile_pattern(part.strip()) for part in raw.split(";") if part.strip()]
+    try:
+        if raw.startswith("["):
+            items = json.loads(raw)
+            if not isinstance(items, list):
+                raise ScreenConfigurationError("WARY_SCRUB_PATTERNS JSON value must be a list of regex strings.")
+            return [_compile_pattern(str(item)) for item in items if str(item).strip()]
+        return [_compile_pattern(part.strip()) for part in raw.split(";") if part.strip()]
+    except ScreenConfigurationError:
+        raise
+    except (json.JSONDecodeError, re.error, ValueError):
+        raise ScreenConfigurationError(
+            "Invalid WARY_SCRUB_PATTERNS value (expected JSON list of regex strings or semicolon-separated regexes)."
+        ) from None
 
 
 def _resolve_screen_path(path: Path | None = None) -> tuple[Path, bool]:
@@ -1749,9 +1756,12 @@ def build_post_check_packet(
             "subject_type": r.get("subject_type"),
             "subject": r.get("subject"),
             "statement": r.get("statement"),
+            "actor_name": r.get("actor_name") or "",
             "conditions": r.get("conditions") or "",
             "reason": r.get("reason") or "",
+            "uncertainty": r.get("uncertainty") or "",
             "evidence": [{"message": e.get("message"), "quote": e.get("quote")} for e in (r.get("evidence") or [])],
+            "ended_evidence": [{"message": e.get("message"), "quote": e.get("quote")} for e in (r.get("ended_evidence") or [])],
             "adoption": [
                 {"stance": a.get("stance"), "evidence": [{"message": e.get("message"), "quote": e.get("quote")} for e in (a.get("evidence") or [])]}
                 for a in (r.get("adoption") or [])

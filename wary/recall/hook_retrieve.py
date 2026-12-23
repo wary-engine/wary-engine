@@ -111,8 +111,7 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
     The concurrent keyword is retained for existing callers; ungated searches always overlap."""
     before = _normalize_before(before)
     cut = dict(before=before) if before else {}
-    if exclude_kinds is not None:
-        cut['exclude_kinds'] = exclude_kinds
+    claim_cut = dict(cut, exclude_kinds=exclude_kinds) if exclude_kinds is not None else cut
     order = {} if rerank else dict(rerank=False)
     from mcp import ClientSession
     try:
@@ -165,7 +164,7 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
             async def one_search(number: int, text: str, stage: str) -> dict:
                 project = projects[number] if projects and number < len(projects) else None
                 start = time.perf_counter()
-                arguments = dict(query=text, limit=limit, **cut, **order)
+                arguments = dict(query=text, limit=limit, **claim_cut, **order)
                 grouped = None
                 if _override('GROUP_ASSERTIONS', GROUP_ASSERTIONS):
                     try:

@@ -702,7 +702,7 @@ def analyze_item(
     chars_per_token: float = CHARS_PER_TOKEN,
     owner_roles: frozenset[str] = DEFAULT_OWNER_ROLES,
 ) -> ComplexityReport:
-    """Analyze a `load.sources()` item dict or flat chat-export dict without modifying it."""
+    """Analyze a `projector.sources()` item dict or flat chat-export dict without modifying it."""
     ref = str(item.get('ref') or '')
     kind = str(item.get('kind') or '')
 

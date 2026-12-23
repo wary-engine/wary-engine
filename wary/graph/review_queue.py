@@ -151,7 +151,7 @@ def decision(kind: str, why: str, item, group: str | None = None) -> dict:
             question=f'Review {yes_count} staged currency relation candidate(s) for this group?' if yes_count else 'Review staged currency relation candidates?',
             proposal=(
                 f'Read {review_md or "currency/review.md"}, copy review.json to reviewed.json with explicit decisions '
-                '(replaces, refines, suspends, hold, or none) and reviewed_by, then run `wary currency apply`. '
+                '(replaces, refines, suspends, hold, or none) and reviewed_by, then run `wary currency apply --group GROUP --run RUN`. '
                 'No graph relation is written automatically.'
             ),
             size='little',

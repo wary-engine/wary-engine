@@ -354,6 +354,48 @@ def _clean_types(labels):
     return sorted(x for x in (labels or []) if x != 'Entity')
 
 
+def _artifact_doc_meta(seed_meta: dict | None, node_info: dict | None) -> dict[str, Any]:
+    """Extract indexed document metadata (contract, artifact kind, passage/carrier counts) for Librarian visibility."""
+    sm = seed_meta if isinstance(seed_meta, dict) else {}
+    info = node_info if isinstance(node_info, dict) else {}
+    attrs = info.get('attributes') if isinstance(info.get('attributes'), dict) else {}
+    contract = sm.get('contract') or info.get('contract') or attrs.get(owner.prop('contract'))
+    artifact_kind = sm.get('artifact_kind') or info.get('artifact_kind') or attrs.get(owner.prop('artifact_kind'))
+    passages = int(sm.get('passages') or info.get('passages') or 0)
+    artifact_in = int(sm.get('artifact_in') or info.get('artifact_in') or 0)
+    is_indexed_doc = (
+        contract == owner.contract('artifact')
+        or bool(artifact_kind)
+        or passages > 0
+        or artifact_in > 0
+    )
+    if not is_indexed_doc:
+        return {}
+    out: dict[str, Any] = {}
+    if contract:
+        out['contract'] = contract
+    if artifact_kind:
+        out['artifact_kind'] = artifact_kind
+    if passages > 0:
+        out['passages'] = passages
+    if artifact_in > 0:
+        out['artifact_in'] = artifact_in
+    return out
+
+
+def _format_artifact_meta_suffix(meta: dict[str, Any]) -> str:
+    parts = []
+    if meta.get('contract'):
+        parts.append(f"contract={meta['contract']}")
+    if meta.get('artifact_kind'):
+        parts.append(f"artifact_kind={meta['artifact_kind']}")
+    if meta.get('passages'):
+        parts.append(f"passages={meta['passages']}")
+    if meta.get('artifact_in'):
+        parts.append(f"artifact_in={meta['artifact_in']}")
+    return (', ' + ', '.join(parts)) if parts else ''
+
+
 def read_receipts(journal):
     yield from read_graph_receipts(journal.db)
 
@@ -881,6 +923,7 @@ async def investigate(args):
             wording_approved_on='2026-11-20',
         ))
         build_state(list(read_receipts(journal)), registry=registry, seed_nodes=seed_nodes)
+        seed_by_uuid = {s['node_uuid']: s for s in seed_nodes if isinstance(s, dict) and s.get('node_uuid')}
 
         async with GraphEvidence(owner.mcp_url(), journal=journal) as graph:
 
@@ -898,7 +941,7 @@ async def investigate(args):
                     for m in row.get('matches', []):
                         if m['uuid'] in prior_decided and m['uuid'] not in {d['node_uuid'] for d in seed_nodes if d.get('node_name')}:
                             continue
-                        by_uuid[m['uuid']] = dict(
+                        item = dict(
                             handle=registry.node(m['uuid']),
                             name=m['name'],
                             types=_clean_types(m.get('labels')),
@@ -906,6 +949,10 @@ async def investigate(args):
                             aliases=m.get('aliases') or [],
                             source='exact_name_or_alias',
                         )
+                        doc_meta = _artifact_doc_meta(seed_by_uuid.get(m['uuid']), m)
+                        if doc_meta:
+                            item.update(doc_meta)
+                        by_uuid[m['uuid']] = item
                 for kw in cleaned:
                     view = await graph.call('inspect_graph', dict(view='projects', focus=kw, limit=35, offset=0))
                     rows = (view.get('slices', {}).get('projects', {}).get('rows')
@@ -945,15 +992,22 @@ async def investigate(args):
                 for offset in range(0, len(cleaned), 40):
                     reply = await graph.call('resolve_nodes', dict(names=cleaned[offset:offset + 40]))
                     for row in reply.get('results', []):
-                        compact.append(dict(
-                            requested=row['requested'],
-                            matches=[dict(
+                        matches = []
+                        for m in row.get('matches', []):
+                            item = dict(
                                 handle=registry.node(m['uuid']),
                                 name=m['name'],
                                 types=_clean_types(m.get('labels')),
                                 scope=(m.get('attributes') or {}).get(owner.prop('scope')),
                                 aliases=m.get('aliases') or [],
-                            ) for m in row.get('matches', [])],
+                            )
+                            doc_meta = _artifact_doc_meta(seed_by_uuid.get(m['uuid']), m)
+                            if doc_meta:
+                                item.update(doc_meta)
+                            matches.append(item)
+                        compact.append(dict(
+                            requested=row['requested'],
+                            matches=matches,
                         ))
                 return json.dumps(dict(results=compact), ensure_ascii=False)
 
@@ -1043,6 +1097,9 @@ async def investigate(args):
                             truncated=row.get('truncated', False),
                             claims=claims,
                         )
+                        doc_meta = _artifact_doc_meta(seed_by_uuid.get(row['node_uuid']), info)
+                        if doc_meta:
+                            entry.update(doc_meta)
                         if mention_handles:
                             entry['mention_episode_handles'] = mention_handles
                         results.append(entry)
@@ -1186,9 +1243,10 @@ async def investigate(args):
                                 eh = registry.ep(m['episode'])
                                 if eh not in sample_eps:
                                     sample_eps.append(eh)
+                        doc_suffix = _format_artifact_meta_suffix(_artifact_doc_meta(seed_by_uuid.get(uid), info))
                         batch_lines.append(
                             f"- {h}: {info.get('name')!r} {_clean_types(info.get('labels'))} "
-                            f"(scope={info.get('scope')}, claims={row.get('eligible_leaf_count', 0)}, episodes={sample_eps[:3]})"
+                            f"(scope={info.get('scope')}, claims={row.get('eligible_leaf_count', 0)}{doc_suffix}, episodes={sample_eps[:3]})"
                         )
                     user_prompt = (
                         f"{question_text}\n\n"
@@ -1239,10 +1297,11 @@ async def investigate(args):
                                     sample_eps.append(eh)
                                 if len(sample_eps) <= 2 and ep_u not in pre_ep_uuids and len(pre_ep_uuids) < 12:
                                     pre_ep_uuids.append(ep_u)
+                        doc_suffix = _format_artifact_meta_suffix(_artifact_doc_meta(seed_by_uuid.get(uid), info))
                         batch_lines.append(
                             f"- {h}: {info.get('name')!r} {_clean_types(info.get('labels'))} "
                             f"(scope={info.get('scope')}, aliases={info.get('aliases') or []}, "
-                            f"claims={row.get('eligible_leaf_count', 0)}, episodes={sample_eps[:4]})"
+                            f"claims={row.get('eligible_leaf_count', 0)}{doc_suffix}, episodes={sample_eps[:4]})"
                             + (f"\n    sample claims: {'; '.join(stmts)}" if stmts else '')
                         )
                     # Pre-open top supporting episodes so the model does not burn tool turns retrying submit_plan.

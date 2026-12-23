@@ -257,6 +257,11 @@ def qualify(plan, cases, out, invoke=call_case):
             else:
                 answer = response["answer"]
                 save(out / (case["id"] + ".json"), answer)
+                if (case["role"] == "judge" and isinstance(answer, dict) and answer
+                        and set(answer).issubset({"direct", "similar"})):
+                    # Match hook_select._validate_route_selection: allow omitting an empty tier while
+                    # still failing schema validation on `{}`, unknown keys, bad types, or invented labels.
+                    answer = {"direct": answer.get("direct", []), "similar": answer.get("similar", [])}
                 Draft202012Validator(body["text"]["format"]["schema"]).validate(answer)
                 if case["role"] == "judge":
                     quality = score_judge(case, answer)

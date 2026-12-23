@@ -5,7 +5,7 @@ was done.
     python wary/extract/increment.py known REF --run DIR   # Graphiti venv: writes DIR/increment/<source>.json, prints one line
 
 Episodes are one per message (split at paragraphs when long), named wary2:<digest(ref)>:<rendered offset>:<digest(body)>
-(load.episode_parts, records.plan). A message is covered when every episode tonight's parse plans for it is already a
+(projector.episode_parts, records.plan). A message is covered when every episode tonight's parse plans for it is already a
 committed episode of the group. An episode counts as committed when records.commit marked it (wary_committed), or, for
 one written before that flag existed, when the source's latest projection row is committed: projection saves episodes
 before it commits, so a run that failed in between leaves episodes no revision vouches for.
@@ -41,7 +41,7 @@ def committed_names(stored: list[dict], latest_committed: bool) -> set[str]:
 
 
 def reconcile(parts: list[dict], stored: list[dict], latest_committed: bool) -> dict:
-    """parts: tonight's planned episodes for the whole source (load.episode_parts, each with name and messages=[native id]),
+    """parts: tonight's planned episodes for the whole source (projector.episode_parts, each with name and messages=[native id]),
     in message order. Returns mode, reason, messages, covered (message numbers) and new (message numbers)."""
     order, planned = [], {}
     for part in parts:

@@ -11,7 +11,8 @@
       "source_client": "Claude",
       "speaker": "Mira",
       "role": "user",
-      "text": "Put the common name first on each seed packet. The botanical name goes underneath."
+      "text": "Put the common name first on each seed packet. The botanical name goes underneath.",
+      "sha256": "f8a24dacddaebd3ddc609dd03e38b7cbd55b08d7d212987dc9d6caf8e1f09866"
     },
     {
       "record_id": "lantern:calendar-location",
@@ -22,7 +23,8 @@
       "source_client": "ChatGPT",
       "speaker": "Mira",
       "role": "user",
-      "text": "Pin the seed-swap calendar beside the returns basket so borrowers see it on their way out."
+      "text": "Pin the seed-swap calendar beside the returns basket so borrowers see it on their way out.",
+      "sha256": "cb11113cc1d53f2187dca18cdebece810636320a7f9dcf238ab6ff39a9124cab"
     }
   ]
 }

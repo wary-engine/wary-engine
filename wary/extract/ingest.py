@@ -2346,6 +2346,16 @@ def main(argv=None) -> int:
         raise SystemExit(f'identity startup failed: {error}') from None
     if seat_status is not None and not seat_status.get('ok'):
         raise SystemExit(seat_status.get('error') or f'{provider} CLI is not signed in.')
+    if args.profile == 'local' and not args.dry_run:
+        # Pure pre-network check: run before d.mkdir/projection_target/write_status so a
+        # rejected local target or embedding mismatch never poisons a fresh --run directory.
+        preflight = ("import sys; sys.path.insert(0, " + repr(str(WARY_IMPORT_ROOT)) + "); "
+                     "from wary.extract import runtime_profile as r; r.configure('local'); "
+                     "r.validate_local_target_preflight(r.GraphitiConfig())")
+        try:
+            run([GRAPHITI, '-B', '-c', preflight], env)
+        except StageFailure as error:
+            raise SystemExit(str(error)) from None
     d.mkdir(parents=True, exist_ok=True)
     from wary.intake.process_lock import locked
     from wary.graph import projection_target

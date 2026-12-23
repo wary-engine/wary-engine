@@ -925,17 +925,24 @@ def _verified_scrubbed_self_capture_item(ref: str, artifact: dict, scrubbed_path
     )
 
 
-async def apply_relations(service, path: Path, *, driver=None) -> dict:
+async def apply_relations(service, path: Path, *, driver=None, batch_effects=None) -> dict:
     """Apply each reviewed effect against its exact pins, with a graph-resident receipt.
 
     Family evidence must have been captured before review. A hold stops the batch and
     identifies every unattempted row. Each committed effect is recoverable from its
     edge even if the process dies before the local journal is appended.
+
+    When `batch_effects` is supplied (effect IDs already applied earlier in the same
+    reviewed batch), those IDs are verified inside the Neo4j transaction as non-undone
+    APPLIED receipts for this group before allowing sequential pairs that share an
+    active endpoint (or replaying earlier rows of the same batch). Undo never relaxes
+    exact after-image / after-family verification.
     """
     from graphiti_core.driver.neo4j_driver import Neo4jDriver
     from wary.graph.belief_family_guard import verify_reviewed_side, capture_side_state, FamilyHold
 
     rows = json.loads(path.read_text(encoding='utf-8'))
+    known_batch_effects = {e.strip() for e in (batch_effects or ()) if isinstance(e, str) and e.strip()}
     driver = driver or (await service.get_client()).driver
     if not isinstance(driver, Neo4jDriver):
         raise ReconciliationRequired('real_neo4j_transaction_required')
@@ -990,6 +997,252 @@ async def apply_relations(service, path: Path, *, driver=None) -> dict:
 
     def image(s):
         return json.loads(canon({k: s[k] for k in ('uuid', 'links', 'invalid_at', 'expired_at', 'retracted', 'committed', 'current')}))
+
+    # Seed deterministic effect IDs for non-undo rows in a multi-row file so crash-recovery
+    # replay can verify already-committed peer rows directly against live Neo4j receipts.
+    for candidate_row in rows:
+        if isinstance(candidate_row, dict) and not candidate_row.get('undo') and candidate_row.get('reviewed') and candidate_row.get('why'):
+            known_batch_effects.add(digest(canon(candidate_row)))
+
+    async def verified_batch_receipts(tx, states, candidate_ids):
+        """Return {effect_id: applied_receipt} for candidate_ids backed by non-undone APPLIED receipts in this group."""
+        if not candidate_ids:
+            return {}
+        applied_by_id = {}
+        undone_ids = set()
+
+        def harvest(receipts_list):
+            for rec in receipts_list or ():
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get('status') == 'APPLIED' and rec.get('effect_id') in candidate_ids:
+                    applied_by_id[rec['effect_id']] = rec
+                elif rec.get('status') == 'UNDONE' and rec.get('undoes') in candidate_ids:
+                    undone_ids.add(rec['undoes'])
+
+        for s in states:
+            harvest(s.get('receipts'))
+        found = await query(
+            tx,
+            owner.schema_text(
+                'MATCH ()-[e:RELATES_TO]->() '
+                'WHERE e.group_id = $group AND e.wary_committed = true '
+                'AND e.wary_belief_receipts IS NOT NULL '
+                'AND any(eid IN $candidate_ids WHERE e.wary_belief_receipts CONTAINS eid) '
+                'RETURN e.wary_belief_receipts AS receipts'
+            ),
+            group=GROUP,
+            candidate_ids=sorted(candidate_ids),
+        )
+        for row_rec in found:
+            harvest(json.loads(row_rec.get('receipts') or '[]'))
+        return {eid: rec for eid, rec in applied_by_id.items() if eid not in undone_ids}
+
+    def _receipt_edge_deltas(receipts_map, *, include_invalidating: bool):
+        """Extract exact per-edge-UUID appended links and (if requested) invalidation timestamps from verified receipts."""
+        links_by_uuid = {}
+        invalidations_by_uuid = {}
+        for eid, rec in receipts_map.items():
+            before_imgs = rec.get('before')
+            after_imgs = rec.get('after')
+            reviewed_row = rec.get('reviewed_row') if isinstance(rec.get('reviewed_row'), dict) else {}
+            if (not isinstance(before_imgs, list) or not isinstance(after_imgs, list)
+                    or len(before_imgs) != len(after_imgs)):
+                continue
+            for b_img, a_img in zip(before_imgs, after_imgs):
+                if not isinstance(b_img, dict) or not isinstance(a_img, dict):
+                    continue
+                uid = a_img.get('uuid')
+                if not uid or b_img.get('uuid') != uid:
+                    continue
+                b_links = b_img.get('links')
+                a_links = a_img.get('links')
+                if (not isinstance(b_links, list) or not isinstance(a_links, list)
+                        or len(a_links) < len(b_links) or a_links[:len(b_links)] != b_links):
+                    continue
+                for link in a_links[len(b_links):]:
+                    if not isinstance(link, dict) or link.get('effect_id') != eid:
+                        continue
+                    if not include_invalidating and link.get('how') in ('replaced_by', 'suspended_by'):
+                        continue
+                    links_by_uuid.setdefault(uid, []).append(link)
+                if (include_invalidating
+                        and (reviewed_row.get('relation') == 'replaces' or reviewed_row.get('retract') is True)
+                        and b_img.get('invalid_at') is None
+                        and a_img.get('invalid_at') is not None
+                        and a_img.get('expired_at') is not None):
+                    invalidations_by_uuid.setdefault(uid, []).append((
+                        eid,
+                        reviewed_row.get('retract') is True,
+                        a_img['invalid_at'],
+                        a_img['expired_at'],
+                    ))
+        return links_by_uuid, invalidations_by_uuid
+
+    def _instant_eq(left, right):
+        if left == right:
+            return True
+        if not left or not right:
+            return False
+        try:
+            return instant(left) == instant(right)
+        except ReconciliationRequired:
+            return False
+
+    def _links_extended_only_by_exact(ref_links, live_links, allowed_links):
+        """Return matched extra link dicts if live_links extends ref_links using only exact multiset-bounded allowed_links, else None."""
+        if not isinstance(ref_links, list) or not isinstance(live_links, list):
+            return None
+        if len(live_links) < len(ref_links) or live_links[:len(ref_links)] != ref_links:
+            return None
+        extras = live_links[len(ref_links):]
+        if not extras:
+            return []
+        pool = list(allowed_links or ())
+        matched = []
+        for extra in extras:
+            matched_idx = None
+            for idx, candidate in enumerate(pool):
+                if extra == candidate:
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                return None
+            matched.append(pool.pop(matched_idx))
+        return matched
+
+    def _invalid_change_justified_by_receipt(
+        ref_invalid,
+        ref_expired,
+        live_invalid,
+        live_expired,
+        matched_extras,
+        allowed_invals,
+        *,
+        check_expired: bool = True,
+    ):
+        """Couple replaced_by extra links bidirectionally with (invalid_at, expired_at) transitions."""
+        replaced_eids = {
+            lnk.get('effect_id')
+            for lnk in (matched_extras or ())
+            if isinstance(lnk, dict) and lnk.get('how') == 'replaced_by'
+        }
+        invals = list(allowed_invals or ())
+        if replaced_eids:
+            if ref_invalid is not None or live_invalid is None:
+                return False
+            if check_expired and live_expired is None:
+                return False
+            for eid in replaced_eids:
+                if not any(
+                    rec_eid == eid
+                    and not is_retract
+                    and _instant_eq(live_invalid, rec_inv)
+                    and (not check_expired or _instant_eq(live_expired, rec_exp))
+                    for rec_eid, is_retract, rec_inv, rec_exp in invals
+                ):
+                    return False
+            return True
+        if _instant_eq(ref_invalid, live_invalid) and (not check_expired or _instant_eq(ref_expired, live_expired)):
+            return True
+        if ref_invalid is not None or live_invalid is None or (check_expired and live_expired is None):
+            return False
+        # Without a matched replaced_by link, only a verified retract receipt can justify invalidation.
+        return any(
+            is_retract
+            and _instant_eq(live_invalid, rec_inv)
+            and (not check_expired or _instant_eq(live_expired, rec_exp))
+            for _, is_retract, rec_inv, rec_exp in invals
+        )
+
+    def replay_matches_with_batch_effects(states, ref_images, snapshots, ref_families, subsequent_receipts):
+        if not subsequent_receipts:
+            return False
+        if not (len(states) == len(ref_images) == len(snapshots) == len(ref_families)):
+            return False
+        replay_links_by_uuid, replay_invals_by_uuid = _receipt_edge_deltas(
+            subsequent_receipts, include_invalidating=True,
+        )
+        for s, ref_img, live_snap, ref_snap in zip(states, ref_images, snapshots, ref_families):
+            uid = s['uuid']
+            live_img = image(s)
+            if any(live_img.get(k) != ref_img.get(k) for k in ('uuid', 'committed', 'current', 'retracted')):
+                return False
+            img_extras = _links_extended_only_by_exact(ref_img.get('links'), live_img.get('links'), replay_links_by_uuid.get(uid))
+            if img_extras is None:
+                return False
+            if not _invalid_change_justified_by_receipt(
+                ref_img.get('invalid_at'), ref_img.get('expired_at'),
+                live_img.get('invalid_at'), live_img.get('expired_at'),
+                img_extras, replay_invals_by_uuid.get(uid),
+            ):
+                return False
+            if (live_snap.get('registry_digest') != ref_snap.get('registry_digest')
+                    or live_snap.get('metadata') != ref_snap.get('metadata')):
+                return False
+            live_ep = live_snap.get('endpoint') or {}
+            ref_ep = ref_snap.get('endpoint') or {}
+            if any(live_ep.get(k) != ref_ep.get(k) for k in (
+                'uuid', 'logical', 'record', 'source', 'revision', 'content', 'current', 'retracted'
+            )):
+                return False
+            try:
+                ref_ep_links = json.loads(ref_ep.get('relations') or '[]')
+                live_ep_links = json.loads(live_ep.get('relations') or '[]')
+            except (TypeError, json.JSONDecodeError):
+                return False
+            ep_extras = _links_extended_only_by_exact(ref_ep_links, live_ep_links, replay_links_by_uuid.get(uid))
+            if ep_extras is None:
+                return False
+            if not _invalid_change_justified_by_receipt(
+                ref_ep.get('invalid_at'), ref_ep.get('expired_at'),
+                live_ep.get('invalid_at'), live_ep.get('expired_at'),
+                ep_extras, replay_invals_by_uuid.get(uid),
+            ):
+                return False
+            live_fams = live_snap.get('family')
+            ref_fams = ref_snap.get('family')
+            if not isinstance(live_fams, list) or not isinstance(ref_fams, list) or len(live_fams) != len(ref_fams):
+                return False
+            norm_live = []
+            for unit_live, unit_ref in zip(live_fams, ref_fams):
+                if not isinstance(unit_live, dict) or not isinstance(unit_ref, dict):
+                    return False
+                ref_leaf_map = {}
+                for sf in unit_ref.get('source_families') or ():
+                    for leaf in sf.get('revisions') or ():
+                        if isinstance(leaf, dict) and leaf.get('uuid'):
+                            ref_leaf_map[leaf['uuid']] = leaf
+                cleaned_sfs = []
+                for sf in unit_live.get('source_families') or ():
+                    cleaned_revs = []
+                    for leaf in sf.get('revisions') or ():
+                        leaf_copy = dict(leaf)
+                        luid = leaf_copy.get('uuid')
+                        ref_leaf = ref_leaf_map.get(luid)
+                        if ref_leaf is not None:
+                            leaf_extras = _links_extended_only_by_exact(
+                                ref_leaf.get('relations') or [],
+                                leaf_copy.get('relations') or [],
+                                replay_links_by_uuid.get(luid),
+                            )
+                            if leaf_extras is None:
+                                return False
+                            if not _invalid_change_justified_by_receipt(
+                                ref_leaf.get('invalid_at'), None,
+                                leaf_copy.get('invalid_at'), None,
+                                leaf_extras, replay_invals_by_uuid.get(luid),
+                                check_expired=False,
+                            ):
+                                return False
+                            leaf_copy['relations'] = list(ref_leaf.get('relations') or [])
+                            leaf_copy['invalid_at'] = ref_leaf.get('invalid_at')
+                        cleaned_revs.append(leaf_copy)
+                    cleaned_sfs.append({**sf, 'revisions': cleaned_revs})
+                norm_live.append({**unit_live, 'source_families': cleaned_sfs})
+            if norm_live != ref_fams:
+                return False
+        return True
 
     async def write(tx, s):
         got = await query(tx, owner.schema_text('MATCH ()-[e:RELATES_TO {uuid:$uuid, group_id:$group}]->() '
@@ -1057,6 +1310,8 @@ async def apply_relations(service, path: Path, *, driver=None) -> dict:
                             raise ReconciliationRequired('undo_receipt_pins_mismatch')
                         if len(undos) > 1:
                             raise ReconciliationRequired('duplicate_undo_receipt')
+                    peer_batch_effects = known_batch_effects - {effect_id}
+                    replay_batch_verified = False
                     if matches:
                         reference = undos[0] if row.get('undo') and undos else matches[0]
                         if len(matches) != 1 or not reference.get('after_family'):
@@ -1065,14 +1320,32 @@ async def apply_relations(service, path: Path, *, driver=None) -> dict:
                                      family.get('eligibility'), family.get('registry_digest'))
                                      for pin, family in zip(pins, families)]
                         if snapshots != reference['after_family']:
-                            raise ReconciliationRequired('after_family_changed')
+                            subsequent_receipts = (
+                                await verified_batch_receipts(tx, states, peer_batch_effects)
+                                if (not row.get('undo')
+                                    and peer_batch_effects
+                                    and not any(x.get('undoes') == effect_id for x in anchor['receipts']))
+                                else {}
+                            )
+                            if (subsequent_receipts
+                                    and replay_matches_with_batch_effects(
+                                        states, matches[0]['after'], snapshots, reference['after_family'], subsequent_receipts,
+                                    )):
+                                replay_batch_verified = True
+                            else:
+                                raise ReconciliationRequired('after_family_changed')
                     else:
                         if any(s.get('committed') is not True or s.get('current') is not True or
                                s['invalid_at'] is not None for s in states):
                             raise ReconciliationRequired('endpoint_not_current_committed_and_valid')
+                        allowed_links_by_uuid = None
+                        if peer_batch_effects:
+                            verified_receipts = await verified_batch_receipts(tx, states, peer_batch_effects)
+                            allowed_links_by_uuid, _ = _receipt_edge_deltas(verified_receipts, include_invalidating=False)
                         for pin, family in zip(pins, families):
                             await verify_reviewed_side(tx, driver, GROUP, pin, family.get('unit'),
-                                                       family.get('eligibility'), family.get('registry_digest'))
+                                                       family.get('eligibility'), family.get('registry_digest'),
+                                                       allowed_links_by_uuid=allowed_links_by_uuid)
                     if row.get('undo'):
                         requested = effect_id
                         receipt = matches[0]
@@ -1100,7 +1373,9 @@ async def apply_relations(service, path: Path, *, driver=None) -> dict:
                             outcome = 'UNDONE'
                     else:
                         if matches:
-                            if len(matches) != 1 or any(x.get('undoes') == effect_id for x in anchor['receipts']) or [image(s) for s in states] != matches[0]['after']:
+                            if len(matches) != 1 or any(x.get('undoes') == effect_id for x in anchor['receipts']):
+                                raise ReconciliationRequired('replay_after_image_changed')
+                            if not replay_batch_verified and [image(s) for s in states] != matches[0]['after']:
                                 raise ReconciliationRequired('replay_after_image_changed')
                             outcome = 'ALREADY'
                         else:
@@ -1145,6 +1420,8 @@ async def apply_relations(service, path: Path, *, driver=None) -> dict:
                         for s in states:
                             await write(tx, s)
                 committed = True
+                if outcome in ('APPLIED', 'ALREADY'):
+                    known_batch_effects.add(effect_id)
                 result = dict(index=index, status=outcome, effect_id=effect_id,
                               receipt=(receipt if outcome in ('APPLIED', 'UNDONE', 'ALREADY_UNDONE') else matches[0]))
                 if outcome in ('UNDONE', 'ALREADY_UNDONE'):
@@ -1303,6 +1580,8 @@ async def main(argv: list[str]) -> int:
     ap.add_argument('--calls', type=int, help='maximum provider requests for the projection ledger')
     ap.add_argument("--relations", type=Path,
                     help="reviewed relations between accepted records (relation pass); writes them and stops")
+    ap.add_argument("--batch-effects-file", type=Path,
+                    help="JSON array of prior verified effect_ids from the same reviewed currency batch (with --relations)")
     ap.add_argument("--native", action="store_true",
                     help="Graphiti's own extraction (add_episode): a second model reading of the source. Never used by "
                          "the pipeline; only on purpose")
@@ -1334,12 +1613,20 @@ async def main(argv: list[str]) -> int:
         projection_target.check(records.record_path(GROUP).parent, cfg)
         if not GROUP.startswith(records.DEV_PREFIX) and not owner.env('IDENTITY_REGISTRY'):
             ap.error('durable structured writes require an explicit WARY_IDENTITY_REGISTRY')
+    if args.batch_effects_file and not args.relations:
+        ap.error("--batch-effects-file requires --relations")
     if args.relations:
         from graphiti_core.driver.neo4j_driver import Neo4jDriver
+        batch_effects = None
+        if args.batch_effects_file:
+            raw_effects = json.loads(args.batch_effects_file.read_text(encoding='utf-8'))
+            if not isinstance(raw_effects, list) or any(not isinstance(e, str) or not e.strip() for e in raw_effects):
+                ap.error("--batch-effects-file must be a JSON array of nonempty effect_id strings")
+            batch_effects = raw_effects
         # Reviewed effects change no embeddings and require no inference clients or index DDL.
         driver = runtime_profile._read_only_neo4j_driver(Neo4jDriver)(uri, cfg['user'], cfg['password'], database=database)
         try:
-            result = await apply_relations(None, args.relations, driver=driver)
+            result = await apply_relations(None, args.relations, driver=driver, batch_effects=batch_effects)
             print(json.dumps({"status": "relations_applied", **result}))
             return 2 if any(row['status'] == 'HOLD' for row in result['rows']) else 0
         finally:

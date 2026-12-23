@@ -510,12 +510,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest='command', required=True)
 
     p_check = sub.add_parser('check', help='Check whether a job scope is allowed to run now (exit 0=allowed, 3=gated).')
-    p_check.add_argument('scope', help='Job scope, e.g. nightly, churn, reconcile, all.')
+    p_check.add_argument('scope', help='Job scope, e.g. nightly, reconcile, all.')
     p_check.add_argument('--window', default=None, help='Optional execution window override (HH:MM-HH:MM or always).')
     p_check.add_argument('--json', action='store_true', help='Print full JSON gate status.')
 
     p_set = sub.add_parser('set', help='Set a scoped operational hold.')
-    p_set.add_argument('scope', help='Job scope, e.g. nightly, churn, reconcile, all.')
+    p_set.add_argument('scope', help='Job scope, e.g. nightly, reconcile, all.')
     p_set.add_argument('--until', default=None, help='"lifted" (manual), YYYY-MM-DD, or ISO timestamp.')
     p_set.add_argument('--date', default=None, help='Single local calendar day YYYY-MM-DD to hold.')
     p_set.add_argument('--reason', default='', help='Reason for the hold.')

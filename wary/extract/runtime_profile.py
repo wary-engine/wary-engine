@@ -627,6 +627,54 @@ async def initialize_empty_local_embedding_registry(
         }
 
 
+def validate_local_target_preflight(
+    config,
+    *,
+    read_only: bool = False,
+    allow_empty_rebuild: bool = False,
+    target_validator=None,
+):
+    """Pure pre-network validation of the local Neo4j target and embedding registry.
+
+    Mirrors the early local-target checks in _initialize_local without opening
+    any Neo4j connection, so batch ingest fails fast before extraction on
+    unregistered target collisions or mismatched embedding registries while
+    offline/outage workflows can still preserve pending records.
+    """
+    if config.database.provider.lower() != 'neo4j':
+        raise ValueError('The local profile requires the inspected Neo4j path')
+    existing = database_driver_config(config.database)
+    existing_database = getattr(
+        getattr(getattr(config.database, 'providers', None), 'neo4j', None),
+        'database',
+        None,
+    ) or existing['database']
+    # The pinned API initializer drops the configured database and defaults to
+    # neo4j. Protect both names, consistently with assert_api_target_compatible.
+    existing_databases = dict.fromkeys((existing_database, existing['database'], 'neo4j'))
+    uri, database = canonical_target(*target())
+    # Validate active local embedding backend/settings even before a registry exists.
+    local_embedding_id()
+    embedding_dim = int(local_embedding_settings()['dimensions'])
+    if embedding_dim < 1:
+        raise ValueError('Positive embedding dimension is required')
+    registry = _registered_target(uri, database)
+    opt_in = allow_empty_rebuild or owner.env('LOCAL_ALLOW_EMPTY_REBUILD') == '1'
+    # Match _verify_local_database's unconditional existing-target normalization even
+    # when opt_in or a matching registry is present, so non-loopback/TLS NEO4J_URI
+    # mismatches fail before extraction rather than after.
+    for existing_name in existing_databases:
+        canonical_target(existing['uri'], existing_name)
+    # Preserve the old early rejection with no database/client construction when
+    # no deliberate rebuild was selected and no matching registry exists.
+    if not read_only and not opt_in and registry is None:
+        validator = target_validator or _validate_local_database_target
+        for existing_name in existing_databases:
+            validator(uri, database, existing_uri=existing['uri'],
+                      existing_database=existing_name, registered=registry is not None)
+    return uri, database, registry, existing, existing_databases, opt_in
+
+
 async def _initialize_local(service, *, read_only=False, allow_empty_rebuild=False, require_reranker=True):
     """Bypass vendor initialize, which can silently construct remote defaults.
 
@@ -643,23 +691,13 @@ async def _initialize_local(service, *, read_only=False, allow_empty_rebuild=Fal
     from graphiti_core.driver.neo4j_driver import Neo4jDriver
     from graphiti_core import Graphiti
 
-    if service.config.database.provider.lower() != 'neo4j':
-        raise ValueError('The local profile requires the inspected Neo4j path')
-    existing = database_driver_config(service.config.database)
-    existing_database = getattr(service.config.database.providers.neo4j, 'database', 'neo4j')
-    # The pinned API initializer drops the configured database and defaults to
-    # neo4j. Protect both names, consistently with assert_api_target_compatible.
-    existing_databases = dict.fromkeys((existing_database, 'neo4j'))
-    uri, database = canonical_target(*target())
+    uri, database, registry, existing, existing_databases, opt_in = validate_local_target_preflight(
+        service.config,
+        read_only=read_only,
+        allow_empty_rebuild=allow_empty_rebuild,
+        target_validator=local_profile.validate_database_target,
+    )
     registry_path = record_directory(uri, database) / 'embedding-profile.json'
-    registry = _registered_target(uri, database)
-    opt_in = allow_empty_rebuild or owner.env('LOCAL_ALLOW_EMPTY_REBUILD') == '1'
-    # Preserve the old early rejection with no database/client construction when
-    # no deliberate rebuild was selected and no matching registry exists.
-    if not read_only and not opt_in and registry is None:
-        for existing_name in existing_databases:
-            local_profile.validate_database_target(uri, database, existing_uri=existing['uri'],
-                existing_database=existing_name, registered=registry is not None)
     profile = local_profile.LocalProfile()
     async with AsyncGraphDatabase.driver(uri, auth=(existing['user'], existing['password'])) as checker:
         await _verify_local_database(checker, uri, database, existing, existing_databases, profile.embedding_dim, registry,

@@ -90,6 +90,28 @@ def _parse_before_cutoff(before: Any) -> datetime | None:
     return dt
 
 
+def relations_as_of(relations: Any, *, before: Any = None) -> list[dict]:
+    """Return relation entries effective as of `before` (all entries when `before` is None).
+
+    Matches `active_inverse_links` cutoff semantics: any link carrying a parseable `at` timestamp
+    is retained only when `at < before`, preventing post-cutoff reversals or refinements from leaking
+    into historical replays.
+    """
+    before_dt = _parse_before_cutoff(before)
+    parsed = parse_relations(relations)
+    if before_dt is None:
+        return parsed
+    active: list[dict] = []
+    for link in parsed:
+        raw_at = link.get('at')
+        if raw_at is not None and str(raw_at).strip():
+            at_dt = parse_instant(raw_at)
+            if at_dt is not None and not (at_dt < before_dt):
+                continue
+        active.append(link)
+    return active
+
+
 def active_inverse_links(relations: Any, *, before: Any = None) -> list[dict]:
     """Return `replaced_by` / `suspended_by` links active as of `before` (or now when `before` is None).
 

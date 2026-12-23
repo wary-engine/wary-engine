@@ -1685,9 +1685,31 @@ async def get_node_claims(driver, group, node_uuids, *, kinds=None, limit_per_no
         before = normalize_before(before)
     nodes, _, _ = await driver.execute_query(
         'MATCH (n:Entity {group_id: $group}) WHERE n.uuid IN $uuids AND ' + published_node('n') + owner.schema_text(' '
-        'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, coalesce(n.wary_aliases, []) AS aliases, n.wary_scope AS scope'),
+        'RETURN n.uuid AS uuid, n.name AS name, labels(n) AS labels, coalesce(n.wary_aliases, []) AS aliases, '
+        'n.wary_scope AS scope, n.wary_contract AS contract, n.wary_artifact_kind AS artifact_kind, '
+        'COUNT { MATCH (:ArtifactPassage {group_id: $group})-[:PASSAGE_OF]->(n) } + '
+        'COUNT { MATCH (:ArticlePassage {group_id: $group})-[:PASSAGE_OF]->(n) } AS passages, '
+        'COUNT { MATCH (n)-[:ARTIFACT_IN {group_id: $group}]->(:Episodic {group_id: $group}) } AS artifact_in'),
         group=group, uuids=requested, routing_='r')
-    found = {row['uuid']: dict(row) for row in nodes}
+    artifact_contract = owner.contract('artifact')
+    found = {}
+    for row in nodes:
+        d = dict(row)
+        node_info = {k: d[k] for k in ('uuid', 'name', 'labels', 'aliases', 'scope') if k in d}
+        contract = d.get('contract')
+        artifact_kind = d.get('artifact_kind')
+        passages = int(d.get('passages') or 0)
+        artifact_in = int(d.get('artifact_in') or 0)
+        if contract == artifact_contract or artifact_kind or passages > 0 or artifact_in > 0:
+            if contract:
+                node_info['contract'] = contract
+            if artifact_kind:
+                node_info['artifact_kind'] = artifact_kind
+            if passages > 0:
+                node_info['passages'] = passages
+            if artifact_in > 0:
+                node_info['artifact_in'] = artifact_in
+        found[d['uuid']] = node_info
     results = []
     for uid in requested:
         result = dict(node_uuid=uid, available=uid in found, node=found.get(uid))

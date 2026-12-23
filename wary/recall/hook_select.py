@@ -25,7 +25,11 @@ from wary.recall import selection_representation
 from wary.recall import supersession
 from wary.recall.hook_queries import PROJECT_SCOPE, TASK_CONTEXT, TASK_QUERIES, _content_tokens, _override
 from wary.recall.hook_render import EVIDENCE_GROUPS, assertion_leaves, judge_line, typed_edge_facet
-from wary.recall.hook_retrieve import GENERIC_PROJECT_WORDS as _GENERIC_PROJECT_WORDS, RANKED_SUBJECT_SEARCH
+from wary.recall.hook_retrieve import (
+    GENERIC_PROJECT_WORDS as _GENERIC_PROJECT_WORDS,
+    RANKED_SUBJECT_SEARCH,
+    _domain_tokens,
+)
 
 
 # Compatibility aliases for report/replay scripts. Live calls resolve these per request.
@@ -877,12 +881,31 @@ def ambient_pool(found, subject_found, shown, session_id, compacted_since, limit
                 keep.append(leaf)
         if not keep:
             return None
+        if before:
+            pruned_keep = []
+            changed = False
+            for leaf in keep:
+                raw_rels = leaf.get('relations')
+                if raw_rels:
+                    as_of = supersession.relations_as_of(raw_rels, before=before)
+                    if len(as_of) != len(raw_rels):
+                        leaf = dict(leaf, relations=as_of)
+                        changed = True
+                pruned_keep.append(leaf)
+            keep = pruned_keep
+        else:
+            changed = False
         if len(keep) != len(leaves):
             # Retain independently eligible sources of a reviewed assertion even if its original display leaf was filtered.
             ids = {v['record'] for v in keep}
             group = c['assertion']
             families = [dict(f, revisions=[v for v in f['revisions'] if v['record'] in ids]) for f in group.get('families', [])]
             c = dict(keep[0], assertion=dict(group, families=[f for f in families if f['revisions']], siblings=keep[1:]))
+        elif changed:
+            if isinstance(c.get('assertion'), dict):
+                c = dict(keep[0], assertion=dict(c['assertion'], siblings=keep[1:]))
+            else:
+                c = keep[0]
         if routes:
             c = dict(c, subject_discovery=routes[0], subject_discoveries=routes)
         return c
@@ -997,17 +1020,112 @@ def ambient_pool(found, subject_found, shown, session_id, compacted_since, limit
             for leaf in leaves
         )
 
+    def _subject_kind_tier(c: dict) -> int:
+        kind = c.get('kind')
+        if kind in DIRECT_KINDS:
+            return 0
+        if kind in CONTEXT_KINDS:
+            return 1
+        if _is_literal_only(c):
+            return 3
+        return 2
+
+    def _subject_is_direct(c: dict) -> bool:
+        ppr_hop = c.get('_ppr_hop')
+        if isinstance(ppr_hop, int) and not isinstance(ppr_hop, bool):
+            return ppr_hop == 0
+        routes = c.get('subject_discoveries') or ([c['subject_discovery']] if c.get('subject_discovery') else [])
+        return any(
+            isinstance(via, dict) and via.get('route') == 'literal' and not via.get('via_link')
+            for via in routes
+        )
+
+    owner_tokens = _content_tokens(owner.owner_name())
+    distinctive_ctx = (
+        (_domain_tokens(' '.join(sorted(context_tokens))) - _GENERIC_PROJECT_WORDS - owner_tokens)
+        if context_tokens else set()
+    )
+
+    def _subject_context_overlap(c: dict) -> int:
+        if not distinctive_ctx or c.get('rerank_score') is not None:
+            return 0
+        stmt = str(c.get('statement') or '')
+        if c.get('kind') == 'NODE PROPERTY':
+            stmt = _NODE_PROPERTY_SCAFFOLD.sub(' ', stmt)
+        cand_tokens = _domain_tokens(stmt) - _GENERIC_PROJECT_WORDS - owner_tokens
+        return len(cand_tokens & distinctive_ctx)
+
+    def _subject_node_key(c: dict) -> str:
+        tgt = c.get('target_node_uuid')
+        if isinstance(tgt, str) and tgt:
+            return tgt
+        via = c.get('subject_discovery')
+        if isinstance(via, dict) and isinstance(via.get('uuid'), str) and via['uuid']:
+            return via['uuid']
+        routes = c.get('subject_discoveries')
+        if isinstance(routes, list):
+            for route in routes:
+                if isinstance(route, dict) and isinstance(route.get('uuid'), str) and route['uuid']:
+                    return route['uuid']
+        return str(c.get('record') or '')
+
+    def _diversify_by_subject_node(items: list[dict]) -> list[dict]:
+        """Interleave distinct subject nodes round-robin within each unscored (kind, direct) tier."""
+        if len(items) <= 1:
+            return items
+        out: list[dict] = []
+        grouped: dict[tuple[int, bool, int], list[dict]] = {}
+        group_order: list[tuple[int, bool, int]] = []
+        for item in items:
+            is_unscored = item.get('rerank_score') is None
+            gkey = (
+                _subject_kind_tier(item),
+                is_unscored,
+                (0 if _subject_is_direct(item) else 1) if is_unscored else 0,
+            )
+            if gkey not in grouped:
+                grouped[gkey] = []
+                group_order.append(gkey)
+            grouped[gkey].append(item)
+        for gkey in group_order:
+            if not gkey[1]:  # scored claims keep exact MiniLM rerank_score order
+                out.extend(grouped[gkey])
+                continue
+            by_node: dict[str, list[dict]] = {}
+            node_order: list[str] = []
+            for item in grouped[gkey]:
+                nkey = _subject_node_key(item)
+                if nkey not in by_node:
+                    by_node[nkey] = []
+                    node_order.append(nkey)
+                by_node[nkey].append(item)
+            if len(node_order) <= 1:
+                out.extend(grouped[gkey])
+                continue
+            offsets = {nk: 0 for nk in node_order}
+            while True:
+                progressed = False
+                for nk in node_order:
+                    idx_n = offsets[nk]
+                    nlist = by_node[nk]
+                    if idx_n < len(nlist):
+                        out.append(nlist[idx_n])
+                        offsets[nk] = idx_n + 1
+                        progressed = True
+                if not progressed:
+                    break
+        return out
+
     broad = [c for c in broad if c['record'] not in duplicates]
-    subject_only = sorted(
+    subject_only = _diversify_by_subject_node(sorted(
         (c for r, c in subject.items() if r not in duplicates),
         key=lambda c: (
-            0 if c.get('kind') in DIRECT_KINDS
-            else 1 if c.get('kind') in CONTEXT_KINDS
-            else 3 if _is_literal_only(c)
-            else 2,
+            _subject_kind_tier(c),
             score_key(c),
+            0 if _subject_is_direct(c) else 1,
+            -_subject_context_overlap(c),
         ),
-    )
+    ))
     broad_primary = [c for c in broad if not _is_literal_only(c)]
     broad_literal = [c for c in broad if _is_literal_only(c)]
     subject_primary = [c for c in subject_only if not _is_literal_only(c)]

@@ -205,5 +205,3 @@ links:
 # schedule:
 #   nightly:
 #     window: "00:00-07:00"    # or "always" (default when unset); supports overnight wrap like "23:00-07:00"
-#   churn:
-#     yield_for_nightly: auto  # auto | always | never

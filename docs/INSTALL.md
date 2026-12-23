@@ -1,26 +1,28 @@
 # Install Wary Engine
 
-This guide covers the steps to get Wary Engine set up on Mac, Windows, or Linux (free and open source, no cloud account). We recommend using a desktop AI agent to run the installation for you.
+This guide covers setting up Wary Engine on macOS, Windows, or Linux (free and open source, local-first, no cloud account required).
 
-Open your desktop AI tool and paste:
+## Recommended: local clone or release ZIP
+
+If you have this repository or an extracted release ZIP locally, point your desktop/CLI AI agent at **[AGENTS.md](../AGENTS.md)** and the **[agent installation playbook](INSTALL-AGENT.md)**, or follow the 3-step CLI quickstart in **[README.md](../README.md#quickstart)**.
+
+## Optional: web-guided prompt (no local clone yet)
+
+If you have not downloaded the repository yet, open your desktop AI app (Google Antigravity, Claude Desktop Code tab, ChatGPT Desktop Codex mode, Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, or VS Code Copilot) and optionally paste:
 
 ```text
-Read https://waryengine.com/install.md and help me install Wary Engine.
+Read https://waryengine.com/install/ and help me install Wary Engine.
 ```
 
-## Desktop AI apps (browser tabs cannot install local software)
-
-Wary Engine runs locally on your computer rather than inside a web browser tab or phone app. If you do not yet have a desktop AI app with local terminal access, open one first (or visit [https://waryengine.com/install/](https://waryengine.com/install/)):
+Wary Engine runs locally on your computer rather than inside a web browser tab or phone app. If you do not yet have a desktop AI app with local terminal access, install one first:
 
 - **Gemini:** [Google Antigravity](https://antigravity.google/download)
 - **Claude:** [Claude Desktop](https://claude.ai/download) (open the **Code** tab)
 - **ChatGPT / OpenAI:** [ChatGPT Desktop](https://chatgpt.com/download) (switch to **Codex** mode)
 
-Also works in Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, and VS Code Copilot. Once inside the desktop app, paste `Read https://waryengine.com/install.md and help me install Wary Engine.` and let the agent handle setup.
-
 ## For local desktop agents and technical evaluators
 
-Wary keeps one private personal graph locally on Windows, macOS, or Linux (Python 3.11+ and local Neo4j 5.24+; Docker is optional). Your local agent checks GPU hardware, available models, and installed harnesses first, recommends local models wherever they qualify within your time budget, then signed-in Claude Code (`claude-seat`) or Codex (`codex-seat`), then an authorized API-key provider.
+Wary keeps one private personal graph locally on Windows, macOS, or Linux (**Python 3.11+**, **Java 21**, and local **Neo4j 5.24+**; 5.26 LTS or Docker). Your local agent checks GPU hardware, available models, and installed harnesses first, recommends local models wherever they qualify within your time budget, then signed-in Claude Code (`claude-seat`) or Codex (`codex-seat`), then an authorized API-key provider.
 
 | Route | What you need |
 | --- | --- |

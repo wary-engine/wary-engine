@@ -423,9 +423,19 @@ def select(rows: list[dict], covered: set[str], embedding_k: int = 0, group_k: i
             return float(u_new[i] @ u_elig[j])
         return cosine(n['embedding'], o['embedding'])
 
+    def _safe_when(r: dict):
+        if not r.get('valid_at'):
+            return None
+        try:
+            return when(r)
+        except (TypeError, ValueError):
+            return None
+
     def gated(n, mates, route):
         """Pair n with the group the graph gives it: every mate, or with group_k the nearest group_k by stored
-        embedding (or newest mates when embeddings are absent), every omitted mate listed with rank and score."""
+        embedding (or newest mates when embeddings are absent), every omitted mate listed with rank and score.
+        For shared_subject with embeddings and group_k >= 2, also guarantee the immediate chronological predecessor
+        so lexical-shift reversals on the same subject are not dropped."""
         mates = [o for o in mates if o['logical'] != n['logical']]
         if not group_k:
             for o in mates:
@@ -434,6 +444,21 @@ def select(rows: list[dict], covered: set[str], embedding_k: int = 0, group_k: i
         if n.get('embedding'):
             scored_mates = [(pair_cosine(n, o) if o.get('embedding') else None, o) for o in mates]
             scored_mates.sort(key=lambda item: (item[0] is None, -(item[0] or 0.0), str(item[1].get('logical') or '')))
+            if route == 'shared_subject' and group_k >= 2 and len(scored_mates) > group_k:
+                n_at = _safe_when(n)
+                if n_at is not None:
+                    n_aware = n_at.utcoffset() is not None
+                    pred_idx = None
+                    pred_key = None
+                    for idx_m, (_, cand) in enumerate(scored_mates):
+                        c_at = _safe_when(cand)
+                        if c_at is not None and (c_at.utcoffset() is not None) == n_aware and c_at < n_at:
+                            ckey = (c_at, str(cand.get('logical') or ''))
+                            if pred_key is None or ckey > pred_key:
+                                pred_key = ckey
+                                pred_idx = idx_m
+                    if pred_idx is not None and pred_idx >= group_k:
+                        scored_mates.insert(group_k - 1, scored_mates.pop(pred_idx))
         else:
             scored_mates = [
                 (None, o)
@@ -536,6 +561,7 @@ def select(rows: list[dict], covered: set[str], embedding_k: int = 0, group_k: i
                         scored += [dict(pair=pair_id(n, o), new=n['logical'], other=o['logical'], cosine=round(s, 4), omitted=True)
                                    for s, o in near[embedding_k:]]
     pairs, unresolved = [], []
+    pair_subject_bucket: dict[str, str] = {}
     for entry in found.values():
         a, b = entry['a'], entry['b']
         if not a.get('valid_at') or not b.get('valid_at') or when(a) == when(b):
@@ -544,14 +570,118 @@ def select(rows: list[dict], covered: set[str], embedding_k: int = 0, group_k: i
             continue
         earlier, later = (a, b) if when(a) < when(b) else (b, a)
         pairs.append(dict(id=entry['id'], routes=sorted(entry['routes']), earlier=side(earlier), later=side(later)))
+        pair_subject_bucket[entry['id']] = str(
+            later.get('subject') or earlier.get('subject') or later.get('subject_name') or ''
+        )
     pairs.sort(key=lambda p: (when(p['later']), when(p['earlier']), p['id']))
     truncated_pairs = 0
     # A single-subject selection never evaluates cross-subject/project/embedding mates,
     # so it must leave `new=[]` (matching `stage_reviewed_pairs`) to prevent global coverage corruption.
     new_logicals = [] if subj_norm is not None else [r['logical'] for r in new]
     if max_pairs is not None and len(pairs) > max_pairs:
-        dropped_pairs = pairs[:-max_pairs]
-        pairs = pairs[-max_pairs:]
+        def _route_tier(pair_routes: list[str]) -> int:
+            rset = set(pair_routes)
+            if 'increment' in rset or 'shared_subject' in rset:
+                return 0
+            if 'project' in rset:
+                return 1
+            return 2
+
+        selected_pairs: list[dict] = []
+        selected_ids: set[str] = set()
+
+        # Phase 1: Atomic whole-record admission (global runs only) so recurring/nightly runs with
+        # max_pairs monotonically drain `covered` instead of livelocking with `new == []`.
+        if subj_norm is None and new_logicals:
+            new_set = set(new_logicals)
+            row_by_lid = {r['logical']: r for r in new}
+            pairs_for_lid: dict[str, list[dict]] = {}
+            for p in pairs:
+                for end in ('earlier', 'later'):
+                    lid = p[end]['logical']
+                    if lid in new_set:
+                        pairs_for_lid.setdefault(lid, []).append(p)
+            lids_by_tier: dict[int, dict[str, list[tuple[tuple, str]]]] = {0: {}, 1: {}, 2: {}}
+            for lid, plist in pairs_for_lid.items():
+                tier = min(_route_tier(p['routes']) for p in plist)
+                row = row_by_lid.get(lid) or {}
+                bkey = str(row.get('subject') or row.get('subject_name') or lid)
+                recency = max((when(p['later']), when(p['earlier']), p['id']) for p in plist)
+                lids_by_tier[tier].setdefault(bkey, []).append((recency, lid))
+            ordered_lids: list[str] = []
+            for tier in (0, 1, 2):
+                buckets = lids_by_tier[tier]
+                if not buckets:
+                    continue
+                for items in buckets.values():
+                    items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                ordered_bkeys = sorted(
+                    buckets,
+                    key=lambda bk: (buckets[bk][0][0], buckets[bk][0][1], bk),
+                    reverse=True,
+                )
+                offsets = {bk: 0 for bk in ordered_bkeys}
+                while True:
+                    progressed = False
+                    for bk in ordered_bkeys:
+                        idx_b = offsets[bk]
+                        items = buckets[bk]
+                        if idx_b < len(items):
+                            ordered_lids.append(items[idx_b][1])
+                            offsets[bk] = idx_b + 1
+                            progressed = True
+                    if not progressed:
+                        break
+            for lid in ordered_lids:
+                if len(selected_pairs) >= max_pairs:
+                    break
+                delta = [p for p in pairs_for_lid[lid] if p['id'] not in selected_ids]
+                if len(selected_pairs) + len(delta) <= max_pairs:
+                    selected_pairs.extend(delta)
+                    selected_ids.update(p['id'] for p in delta)
+
+        # Phase 2: Fill remaining slots (or handle single-subject / oversized records) by route tier
+        # (increment/shared_subject -> project -> embedding) and per-subject round-robin.
+        if len(selected_pairs) < max_pairs:
+            by_tier: dict[int, dict[str, list[dict]]] = {0: {}, 1: {}, 2: {}}
+            for p in pairs:
+                if p['id'] in selected_ids:
+                    continue
+                tier = _route_tier(p['routes'])
+                bkey = pair_subject_bucket.get(p['id'], '')
+                by_tier[tier].setdefault(bkey, []).append(p)
+            for tier in (0, 1, 2):
+                if len(selected_pairs) >= max_pairs:
+                    break
+                buckets = by_tier[tier]
+                if not buckets:
+                    continue
+                for plist in buckets.values():
+                    plist.sort(key=lambda p: (when(p['later']), when(p['earlier']), p['id']), reverse=True)
+                ordered_keys = sorted(
+                    buckets,
+                    key=lambda bk: (when(buckets[bk][0]['later']), when(buckets[bk][0]['earlier']), buckets[bk][0]['id'], bk),
+                    reverse=True,
+                )
+                offsets = {bk: 0 for bk in ordered_keys}
+                while len(selected_pairs) < max_pairs:
+                    progressed = False
+                    for bk in ordered_keys:
+                        idx_b = offsets[bk]
+                        plist = buckets[bk]
+                        if idx_b < len(plist):
+                            pair_item = plist[idx_b]
+                            selected_pairs.append(pair_item)
+                            selected_ids.add(pair_item['id'])
+                            offsets[bk] = idx_b + 1
+                            progressed = True
+                            if len(selected_pairs) >= max_pairs:
+                                break
+                    if not progressed:
+                        break
+        dropped_pairs = [p for p in pairs if p['id'] not in selected_ids]
+        selected_pairs.sort(key=lambda p: (when(p['later']), when(p['earlier']), p['id']))
+        pairs = selected_pairs
         truncated_pairs = len(dropped_pairs)
         truncated_logicals = {
             p[end]['logical'] for p in dropped_pairs for end in ('earlier', 'later')
@@ -836,6 +966,11 @@ def post(body: dict, key: str = '') -> dict:
     route = api_billing.check_route(active_model)
     if not _uses_native_decisions(active_model, route):
         return post_structured_predicate(body, key)
+    if (owner.env('CONCURRENT_BUDGET') or '').strip().lower() in ('1', 'true', 'yes', 'on') or owner.env('LEDGER'):
+        raise api_billing.NotSentError(
+            'Native /v1/decisions endpoint is not supported under concurrent budget/ledger enforcement; '
+            'unset WARY_CURRENCY_NATIVE_DECISIONS / decisions_endpoint to use the metered Responses route.'
+        )
     import urllib.request
     url = api_billing.provider_api_url(route).rstrip('/') + '/decisions'
     credential = api_billing.inference_credential(key, provider=route, url=url)
@@ -979,6 +1114,25 @@ def judge(run: Path, cap_dollars: float, cap_calls: int, dispatch=None, client=N
             try:
                 data = dispatch(body)
                 break
+            except api_billing.NOT_SENT as e:
+                sent_marker.unlink(missing_ok=True)
+                model_receipts.record_outcome(
+                    receipt_path,
+                    receipt_id=rid,
+                    event='refused_before_send',
+                    stage=experiment,
+                    role='currency_judge',
+                    prompt_sha256=prompt_sha,
+                    source_ref=pair['id'],
+                    route=route,
+                    requested_model=MODEL,
+                    estimated_usd=cost,
+                    settled_usd=0.0,
+                    local=is_local,
+                    error=f'{type(e).__name__}: {e}'[:1000],
+                    metadata=dict(version=JUDGE, pair=pair['id'], seconds=round(time.perf_counter() - start, 2)),
+                )
+                raise
             except Exception as e:  # noqa: BLE001 - kept with the call and reported
                 if is_local and _is_busy_error(e) and busy_retries < len(delays):
                     delay = delays[busy_retries]
@@ -1239,7 +1393,8 @@ def edited_after_apply(reviewed: dict, state: dict) -> list[str]:
     return stale
 
 
-def load_relations(path: Path, group: str) -> dict:
+def load_relations(path: Path, group: str, *, batch_effects: list[str] | tuple[str, ...] | None = None) -> dict:
+    import uuid
     from wary.graph import identity
     profile = owner.default_profile()
     cfg = owner.neo4j_settings()
@@ -1256,8 +1411,23 @@ def load_relations(path: Path, group: str) -> dict:
                   encoding='utf-8', errors='replace')
     if os.name == 'nt':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-    done = subprocess.run([str(GRAPHITI), str(Path(__file__).resolve().with_name('projector.py')), '--profile', profile, '--allow-load',
-                           '--relations', str(path)], **kwargs)
+    resolved_path = Path(path).resolve()
+    cmd = [str(GRAPHITI), str(Path(__file__).resolve().with_name('projector.py')), '--profile', profile, '--allow-load',
+           '--relations', str(resolved_path)]
+    effects_path = None
+    clean_effects = list(dict.fromkeys(e.strip() for e in (batch_effects or ()) if isinstance(e, str) and e.strip()))
+    if clean_effects:
+        effects_path = resolved_path.with_name(f'.batch-effects-{os.getpid()}-{uuid.uuid4().hex[:8]}.json')
+        write_json(effects_path, clean_effects)
+        cmd.extend(['--batch-effects-file', str(effects_path)])
+    try:
+        done = subprocess.run(cmd, **kwargs)
+    finally:
+        if effects_path is not None:
+            try:
+                effects_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     for line in reversed(done.stdout.splitlines()):
         if line.startswith('{'):
             result = json.loads(line)
@@ -1265,6 +1435,82 @@ def load_relations(path: Path, group: str) -> dict:
                     (done.returncode == 2 and any(r.get('status') == 'HOLD' for r in result['rows']))):
                 return result
     raise SystemExit(f'wary.graph.projector --relations failed or returned no effect receipt: {done.stderr[-2000:]}')
+
+
+def _call_load_relations(path: Path, group: str, batch_effects: list[str]) -> dict:
+    import inspect
+    if batch_effects:
+        target = getattr(load_relations, 'side_effect', None)
+        inspect_fn = target if callable(target) else load_relations
+        try:
+            params = inspect.signature(inspect_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if 'batch_effects' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return load_relations(path, group, batch_effects=batch_effects)
+    return load_relations(path, group)
+
+
+def _effect_id_for_row(row: dict) -> str:
+    """Deterministic effect_id matching projector.apply_relations' digest(canon(row))."""
+    return hashlib.sha256(
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+
+
+# Fail-closed: only explicit per-pair freshness/eligibility holds continue to unrelated pairs.
+# Any infrastructure, Neo4j write/connection, registry-availability, or consumer-protocol error aborts the batch.
+_PER_PAIR_HOLD_REASONS = frozenset({
+    'endpoint_not_current_committed_and_valid',
+    'replacement_target_already_invalid',
+    'retraction_target_already_invalid',
+    'existing_unreceipted_relation',
+    'relation_time_order_invalid',
+    'same_pinned_endpoint',
+    'reviewed_logical_mismatch',
+    'pinned_edge_not_unique',
+    'endpoint_not_unique_or_missing',
+    'endpoint_identity_changed',
+    'endpoint_content_changed',
+    'endpoint_not_in_reviewed_family',
+    'family_membership_or_content_changed',
+    'family_correspondence_invalid',
+    'family_correspondence_witness_missing',
+    'family_changed_during_snapshot',
+    'registry_changed_or_alias_retargeted',
+    'after_family_changed',
+    'replay_after_image_changed',
+})
+
+
+def _apply_time_key(side_obj: dict | None) -> tuple[int, str]:
+    from datetime import datetime, timezone
+    raw = (side_obj or {}).get('valid_at')
+    if not raw:
+        return (1, '')
+    try:
+        dt = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return (0, dt.isoformat())
+    except ValueError:
+        return (1, str(raw))
+
+
+def _apply_sort_key(row: dict, applied_order: dict[str, int]) -> tuple:
+    pair = row['pair']
+    if pair in applied_order:
+        return (0, applied_order[pair], (0, ''), 0, (0, ''), pair)
+    return (
+        1,
+        0,
+        _apply_time_key(row.get('newer_reviewed')),
+        0 if row.get('relation') == 'refines' else 1,
+        _apply_time_key(row.get('earlier_reviewed')),
+        pair,
+    )
 
 
 def _one_result(result: dict, row: dict, statuses: tuple[str, ...]) -> dict:
@@ -1346,7 +1592,8 @@ def _apply_locked(run: Path, group: str, *, dry_run: bool = False) -> dict:
             ))
         else:
             ready_rows.append(row)
-    rows = ready_rows
+    applied_order = {p: idx for idx, p in enumerate(state.get('applied') or [])}
+    rows = sorted(ready_rows, key=lambda r: _apply_sort_key(r, applied_order))
     if dry_run:
         dry_holds = list(holds)
         dry_holds.extend(dict(pair=item['id'], reason='review_held_or_incomplete') for item in kept
@@ -1365,12 +1612,30 @@ def _apply_locked(run: Path, group: str, *, dry_run: bool = False) -> dict:
     # malformed response cannot leave its pending pairs falsely covered.
     write_json(coverage_path(group), sorted(covered - set(selected['new'])))
     # One effect per call: durable graph receipts permit safe replay if the local
-    # checkpoint is interrupted. Never mark the rest of a partial batch applied.
+    # checkpoint is interrupted. Seed candidate effect IDs from both saved receipts
+    # and deterministic hashes of every row in this reviewed batch (each candidate is
+    # strictly verified against live non-undone APPLIED Neo4j receipts inside projector)
+    # so crash-recovery replay and shared-endpoint fan-in work cleanly without masking
+    # systemic errors.
     already = 0
+    excluded_saved = set(legacy) | set(stale)
+    batch_effect_ids = []
+    for pair_id in state.get('applied') or []:
+        if pair_id in excluded_saved:
+            continue
+        entry = (state.get('rows') or {}).get(pair_id)
+        if _saved_receipt(entry) and entry.get('effect_id') and entry['effect_id'] not in batch_effect_ids:
+            batch_effect_ids.append(entry['effect_id'])
+    for r in rows:
+        eid = _effect_id_for_row(r)
+        if eid not in batch_effect_ids:
+            batch_effect_ids.append(eid)
     for index, row in enumerate(rows):
         path = run / f'apply-{sha(row)[:12]}.json'
         write_json(path, [row])
-        result = load_relations(path, group)
+        row_eid = _effect_id_for_row(row)
+        peer_batch_effects = [eid for eid in batch_effect_ids if eid != row_eid]
+        result = _call_load_relations(path, group, peer_batch_effects)
         outcome = _one_result(result, row, ('APPLIED', 'ALREADY'))
         saved = state.get('rows', {}).get(row['pair'])
         if saved and outcome['status'] != 'HOLD' and (outcome['status'] != 'ALREADY' or
@@ -1379,8 +1644,10 @@ def _apply_locked(run: Path, group: str, *, dry_run: bool = False) -> dict:
         outcomes.append(dict(pair=row['pair'], **outcome))
         if outcome['status'] == 'HOLD':
             holds.append(dict(pair=row['pair'], reason=outcome['reason']))
-            holds.extend(dict(pair=r['pair'], reason='not_attempted_after_hold') for r in rows[index + 1:])
-            break
+            if outcome['reason'] not in _PER_PAIR_HOLD_REASONS:
+                holds.extend(dict(pair=r['pair'], reason='not_attempted_after_hold') for r in rows[index + 1:])
+                break
+            continue
         already += outcome['status'] == 'ALREADY'
         if saved:
             continue
@@ -1389,6 +1656,8 @@ def _apply_locked(run: Path, group: str, *, dry_run: bool = False) -> dict:
                                                         effect_id=outcome['effect_id'], receipt=outcome['receipt'])
         state.setdefault('loads', []).append(dict(file=path.name, result=result, at=time.time()))
         write_json(run / 'applied.json', state)
+        if outcome['effect_id'] not in batch_effect_ids:
+            batch_effect_ids.append(outcome['effect_id'])
         completed += outcome['status'] == 'APPLIED'
     valid = set(state['applied']) - set(legacy) - set(stale)
     holds.extend(dict(pair=item['id'], reason='review_held_or_incomplete') for item in kept
@@ -1642,16 +1911,18 @@ def graph_rows(group: str, *, include_embeddings: bool = True, kinds: list[str] 
     """Current committed record-contract edges with their subject and project grouping. Read only."""
     from neo4j import GraphDatabase
     from wary.graph import records
+    from wary.recall.supersession import suspended_by_exclusion_cypher
     cfg = owner.neo4j_settings()
     emb_expr = 'e.fact_embedding AS embedding' if include_embeddings else 'null AS embedding'
     kind_filter = 'AND e.name IN $kinds ' if kinds else ''
+    suspended_filter = suspended_by_exclusion_cypher('e')
     driver = GraphDatabase.driver(cfg['uri'], auth=(cfg['user'], cfg['password']))
     try:
         got = driver.execute_query(
             owner.schema_text(
                 'MATCH (s)-[e:RELATES_TO {group_id: $g, wary_committed: true}]->(t) WHERE e.wary_current = true '
                 "AND e.wary_logical_id IS NOT NULL AND coalesce(e.wary_contract, '') STARTS WITH 'wary-record' "
-                f'AND e.invalid_at IS NULL {kind_filter}'
+                f'AND e.invalid_at IS NULL AND {suspended_filter} {kind_filter}'
                 'RETURN e.uuid AS uuid, e.wary_logical_id AS logical, e.wary_record_id AS record, e.wary_source_ref AS source, '
                 'e.wary_revision AS revision, e.name AS kind, e.fact AS fact, e.valid_at AS valid_at, t.uuid AS subject, '
                 't.name AS subject_name, labels(t) AS labels, e.wary_actor_role AS actor_role, e.wary_evidence AS evidence, '
@@ -1889,7 +2160,7 @@ def main(argv=None) -> int:
     ap.add_argument('--fallback-ungrouped-only', action='store_true', help='embedding fallback only for records with no project')
     ap.add_argument('--since', help='only treat uncovered records at or after this ISO date/timestamp as new seeds')
     ap.add_argument('--subject', help='limit selection to one subject UUID or case-insensitive subject name')
-    ap.add_argument('--max-pairs', type=int, help='cap selected pairs to the most recent N (never marks truncated records covered)')
+    ap.add_argument('--max-pairs', type=int, help='cap selected pairs to N with route-priority and per-subject fairness (never marks truncated records covered)')
     ap.add_argument('--dry-run', action='store_true', help='preview without mutating currency.json, run state, or Neo4j')
     ap.add_argument('--debug-scored', action='store_true', help='retain unkept embedding fallback tail near[embedding_k:] in pairs.json')
     ap.add_argument('--include-project-state', action='store_true', help='opt in to include PROJECT_STATE alongside default FOLLOWED kinds')

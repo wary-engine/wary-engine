@@ -12,7 +12,7 @@ references together. Isolation must cover the group-independent registry as well
     python -m wary.graph.backup expire [--dry-run | --apply] [--confirm-name NAME]
 
 Run with the Wary Python environment (python -m wary.graph.backup ...). Read-only on GROUP; restore writes only NEW_GROUP
-(an wary-dev-* group), its projection log and the registry directory given, which may not be a protected registry (PROTECTED_REGISTRIES).
+(a wary-dev-* group), its projection log and the registry directory given, which may not be a protected registry (PROTECTED_REGISTRIES).
 
 What one backup directory holds:
 - graph.json: every node with group_id GROUP and every relationship touching one, all properties with their Neo4j
@@ -1120,7 +1120,7 @@ RESTORE_BATCH_SIZE = 1000
 
 def guard(new: str, registry: Path, *, allow_group_migration: bool = False, reuse_registry: bool = False):
     if not allow_group_migration and not new.startswith(owner.DEV_PREFIX):
-        raise SystemExit(owner.schema_text('restore writes only to an wary-dev-* group'))
+        raise SystemExit(owner.schema_text('restore writes only to a wary-dev-* group'))
     if registry is None:
         raise SystemExit('restore needs --registry: the identity registry is group-independent')
     if not reuse_registry and extended(registry) in (extended(r) for r in (*PROTECTED_REGISTRIES, effective_registry())):

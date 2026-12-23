@@ -276,6 +276,53 @@ def make_plan(names: list[tuple], listing: list[dict], read, source: dict) -> di
     return plan_groups(groups, read, source, problems)
 
 
+_UNMOVABLE_DOCUMENT_REL_TYPES = frozenset({'PASSAGE_OF', 'ARTIFACT_IN'})
+
+
+def _indexed_document_contracts() -> frozenset[str]:
+    return frozenset({owner.contract('artifact')})
+
+
+def _retire_document_and_uuid_problems(nodes: list[dict], rels: list[dict], *,
+                                       remap: dict[str, str], retired_self: set[str]) -> list[str]:
+    """Return blocking problems when retiring nodes carry indexed document contracts or unmovable edges."""
+    problems: list[str] = []
+    doc_contracts = _indexed_document_contracts()
+    contract_prop = owner.prop('contract')
+    for n in nodes:
+        props = n.get('props') or {}
+        contract = props.get(contract_prop)
+        if contract in doc_contracts:
+            problems.append(
+                f"cannot retire indexed document node {n['uuid']} ({props.get('name')!r}, contract={contract!r}); "
+                f"keep the indexed document as survivor instead"
+            )
+    doc_rel_samples: dict[str, tuple[int, str]] = {}
+    for r in rels:
+        if remap.get(r['start'], r['start']) == remap.get(r['end'], r['end']):
+            if (rel_key(r) in retired_self and r['type'] == 'RELATES_TO'
+                    and r['props'].get('name') == 'PART_OF'
+                    and r['props'].get(contract_prop) == owner.contract('project')):
+                continue
+        if r['type'] in _UNMOVABLE_DOCUMENT_REL_TYPES:
+            rtype = r['type']
+            count, sample = doc_rel_samples.get(rtype, (0, rel_key(r)))
+            doc_rel_samples[rtype] = (count + 1, sample)
+            continue
+        raw_uuid = (r.get('props') or {}).get('uuid')
+        if not isinstance(raw_uuid, str) or not raw_uuid.strip() or '|' in raw_uuid:
+            problems.append(
+                f"moved relationship {rel_key(r)} ({r['type']}) lacks an exact uuid property required for rollback"
+            )
+    for rtype in sorted(doc_rel_samples):
+        count, sample = doc_rel_samples[rtype]
+        problems.append(
+            f"cannot retire node carrying {rtype} document links ({count} edge(s), e.g. {sample}); "
+            f"passage work pointers pin the document UUID (keep the indexed document as survivor instead)"
+        )
+    return problems
+
+
 def plan_groups(groups, read, source, problems, **extra):
     """One plan/receipt engine for reviewed groups; discovery and correspondence supply only the groups."""
     retire_all = sorted({u for g in groups for u in g['retire']})
@@ -295,6 +342,7 @@ def plan_groups(groups, read, source, problems, **extra):
                     and r['props'].get('name') == 'PART_OF' and r['props'].get(owner.prop('contract')) == owner.contract('project')):
                 continue
             problems.append(f"{rel_key(r)} ({r['type']}, {r['props'].get('name')}) would join a node to itself: {r['start']} -> {r['end']}")
+    problems.extend(_retire_document_and_uuid_problems(nodes, rels, remap=remap, retired_self=retired_self))
     problems.extend(_duplicate_structural_bridge_problems(rels, survivor_rels, remap, group=GROUP))
     plan = dict(kind='named-thing-fold', group=GROUP, observed_at=datetime.now(timezone.utc).isoformat(), source=source, groups=groups,
                 before=dict(nodes={n['uuid']: dig(n) for n in nodes}, relationships={rel_key(r): dig(r) for r in rels},
@@ -1180,6 +1228,9 @@ def prepare_changes(plan, nodes, old, survivors_before, survivor_rels):
     # Mention identity is derived from its episode and entity. Use the projector's survivor identity on replay.
     seen = {r['props']['uuid']:r for r in survivor_rels if r['type'] == 'MENTIONS' and r['end'] in kept}
     retired_self = set((plan.get('correspondence') or {}).get('retired_self_part_of_uuids') or ())
+    doc_problems = _retire_document_and_uuid_problems(nodes, old, remap=remap, retired_self=retired_self)
+    if doc_problems:
+        raise rc.Refused('refused: ' + '; '.join(doc_problems))
     new, dropped = [], []
     for r in sorted(old, key=lambda r: (r['type'], rel_key(r))):
         start, end = remap.get(r['start'], r['start']), remap.get(r['end'], r['end'])

@@ -180,7 +180,7 @@ OWNED_ATTRIBUTE_TASK = True
 
 ACTOR_RELATIONS = tuple(ACT_DESCRIPTIONS)
 # Acts and relations between positions are events in time: the loader keeps them valid
-# when Graphiti's recency contradiction step marks them invalid (load.keep_acts_valid).
+# when Graphiti's recency contradiction step marks them invalid (projector.keep_acts_valid).
 # World-state types (OWNS, USES) and free predicates may still age out.
 NEVER_INVALIDATED = frozenset(ACT_DESCRIPTIONS) | frozenset(RELATION_DESCRIPTIONS)
 EDGE_TYPE_MAP = {
