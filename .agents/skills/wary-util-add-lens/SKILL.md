@@ -9,7 +9,7 @@ Extend Wary Engine's declarative clean-room lens engine (`wary/extract/lenses.py
 
 ## 0. Scope Gate Before Writing Code
 
-1. Check existing core layers (`governing`, `principles`, `standing`, `open`) and clean-room lenses (`deliverable`, `world`, `project`) first. Do not create a new lens if an existing lens already captures the signal.
+1. Check existing core layers (`governing`, `principles`, `standing`, `open`) and clean-room lenses (`deliverable`, `world`, `project`, `state`, `resonance`) first. Do not create a new lens if an existing lens already captures the signal.
 2. Keep every new lens **strictly opt-in**: `extract.lenses` in `config/wary.yaml` defaults to `[]` so V1 Core stays lean unless the operator opts in via `config/wary.yaml` or `WARY_LENSES`.
 3. Decide up front whether the lens reuses existing `LENS_KINDS` and `SUBJECT_TYPES` in `wary/graph/records.py` or requires a new record kind (which adds Seam 3 below).
 
@@ -25,7 +25,7 @@ Author three small functions and register one `LensSpec` entry in `LENS_SPECS`:
    - Let malformed, out-of-bounds, or off-floor spans raise `evidence_spans.SpanRefused` or `ValueError` so `materialize_lens_output()` routes them into `refused` and `review_queue.from_refused()` instead of silently dropping or repairing them.
    - Emit complete `wary-record` dicts (`key`, `kind`, `statement`, `subject`, `subject_type`, `actor_role`, `actor_name`, `stance`, `adoption`, `changes`, `conditions`, `reason`, `uncertainty`, `evidence`, `lens`, `review: 'code-checked, not reviewed'`).
 3. **Register `LensSpec` in `LENS_SPECS`:**
-   - Choose a unique `prefix` that does **not** collide with existing prefixes (`K`, `P`, `S`, `O`, `D`, `W`, `PJ`).
+   - Choose a unique `prefix` that does **not** collide with existing prefixes (`K`, `P`, `S`, `O`, `D`, `W`, `PJ`, `ST`, `RS`).
    - Set `owner_only=True` if claims belong strictly to the owner's floor (`build_live_packet()` and `stage_lens()` then default to compact-assistant whole-chat rendering via `floor_spans.render_gated()`).
    - Set `wording_reviewed=False` until the owner explicitly reviews and approves the prompt and schema.
    - Wire optional `build_critic_prompt` / `build_critic_schema` and `has_critic=True` only if an Extract -> Verify split is needed.
@@ -67,7 +67,7 @@ Run targeted offline checks before any live model run:
 
 ## Common Failure Modes to Avoid
 
-- **Key prefix collision:** Reusing `K`, `P`, `S`, `O`, `D`, `W`, or `PJ`, which breaks combined-artifact keys.
+- **Key prefix collision:** Reusing `K`, `P`, `S`, `O`, `D`, `W`, `PJ`, `ST`, or `RS`, which breaks combined-artifact keys.
 - **Retyped quotes:** Asking the model for raw quote strings instead of numbered span selectors.
 - **Identity family fallthrough:** Adding a new record `kind` without a branch in `identity.family(kind)`, causing it to fall through to `'governing'`.
 - **Unreviewed live runs or synthetic evals:** Flipping `wording_reviewed=True` without owner inspection or claiming quality from made-up chat logs.

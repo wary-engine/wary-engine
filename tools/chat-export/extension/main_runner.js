@@ -136,6 +136,10 @@
         if (typeof window.museAuth !== 'function') throw new Error('muse.js not loaded');
         return { site: 'muse', ...(await window.museAuth()) };
       }
+      if (site === 'antigravity') {
+        if (typeof window.antigravityAuth !== 'function') throw new Error('antigravity.js not loaded');
+        return { site: 'antigravity', ...(await window.antigravityAuth()) };
+      }
       if (site === 'gemini') {
         const wiz = window.WIZ_global_data || {};
         const signedIn = Boolean(wiz.SNlM0e);
@@ -186,7 +190,7 @@
     },
 
     async exportItems({ site, items = [], dryRun = false, pace = null, jobId = null, nonce = null } = {}) {
-      const fn = site === 'chatgpt' ? window.exportChatGPT : site === 'gemini' ? window.exportGemini : site === 'muse' ? window.exportMuse : window.exportClaude;
+      const fn = site === 'chatgpt' ? window.exportChatGPT : site === 'gemini' ? window.exportGemini : site === 'muse' ? window.exportMuse : site === 'antigravity' ? window.exportAntigravity : window.exportClaude;
       if (typeof fn !== 'function') throw new Error(`${site}.js not loaded`);
       if (pace) applyPace(pace);
       resetActiveSink();

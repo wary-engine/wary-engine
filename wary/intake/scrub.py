@@ -1387,6 +1387,7 @@ def _record_strings(record: dict) -> list[str]:
         record.get("subject"), record.get("statement"),
         record.get("conditions"), record.get("reason"),
         record.get("uncertainty"), record.get("actor_name"),
+        record.get("related_entity"),
     ]
     impact = record.get("scrub_impact")
     if isinstance(impact, dict):
@@ -1760,6 +1761,7 @@ def build_post_check_packet(
             "conditions": r.get("conditions") or "",
             "reason": r.get("reason") or "",
             "uncertainty": r.get("uncertainty") or "",
+            **({"related_entity": r["related_entity"]} if r.get("related_entity") else {}),
             "evidence": [{"message": e.get("message"), "quote": e.get("quote")} for e in (r.get("evidence") or [])],
             "ended_evidence": [{"message": e.get("message"), "quote": e.get("quote")} for e in (r.get("ended_evidence") or [])],
             "adoption": [
@@ -1903,7 +1905,7 @@ def deterministic_post_check(
         )
         core_has_placeholder = any(
             has_redaction_placeholder(rec.get(k) or "")
-            for k in ("subject", "statement", "conditions", "reason", "uncertainty")
+            for k in ("subject", "statement", "conditions", "reason", "uncertainty", "related_entity")
         )
         screen_hit = screen_record_fields(rec, screen_list).flagged
         if all_quotes_untouched and not core_has_placeholder and not screen_hit:
@@ -1930,7 +1932,7 @@ def deterministic_post_check(
         ]
         if len(stripped_words) < 3 or has_redaction_placeholder(rec.get("subject") or ""):
             # If the core subject itself was redacted and generalization leaves a bare client fact, drop it unless method-oriented.
-            if rec.get("kind") in ("STATUS", "EVENT", "PROPOSAL") or len(stripped_words) < 3:
+            if rec.get("kind") in ("STATUS", "STATE_EVENT", "EVENT", "PROPOSAL") or len(stripped_words) < 3:
                 decisions.append({
                     "key": rec["key"],
                     "action": "drop",
@@ -2084,13 +2086,25 @@ def apply_post_check(
                 if field_name not in fields_modified:
                     fields_modified.append(field_name)
 
-        # Sanitize actor_name / uncertainty deterministically too.
+        # Sanitize actor_name / uncertainty / related_entity deterministically too.
         for extra_field in ("actor_name", "uncertainty"):
             if isinstance(updated.get(extra_field), str) and updated[extra_field]:
                 safe_extra, extra_changed = _sanitize_text_field(updated[extra_field], screen_list)
                 if extra_changed:
                     updated[extra_field] = safe_extra
                     fields_modified.append(extra_field)
+        if isinstance(updated.get("related_entity"), str) and updated["related_entity"]:
+            safe_rel, rel_changed = _sanitize_text_field(updated["related_entity"], screen_list)
+            if rel_changed:
+                rel_words = [
+                    w for w in safe_rel.split()
+                    if w.lower() not in ("confidential", "organization", "identifier", "detail", "person", "client", "entity", "the", "a", "an")
+                ]
+                if not rel_words:
+                    updated.pop("related_entity", None)
+                else:
+                    updated["related_entity"] = safe_rel
+                fields_modified.append("related_entity")
 
         # Apply any Stage-4 rewritten evidence quotes and compute honest match flags per edge.
         quote_overrides: dict[int, list[str]] = {}

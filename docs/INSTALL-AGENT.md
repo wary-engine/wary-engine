@@ -1,8 +1,8 @@
 # Install Wary Engine with an agent
 
-Use this playbook and command reference when setting up Wary Engine on the user's own computer. **Run the authorized steps yourself rather than handing terminal commands to a human**, and pause only for genuine user decisions (confidential screening rules, cloud/API spend authorization, or IT restrictions).
+Use this playbook and command reference when setting up Wary Engine on the user's own computer. Run setup steps under the host client's normal confirmation flow, and confirm explicitly on user choices such as confidential screening rules, cloud/API spend authorization, or IT restrictions.
 
-> **Browser-chat stop sign:** If you are in a plain web browser tab or mobile app (`gemini.google.com`, `chatgpt.com`, `claude.ai`) without local shell access, **stop here**. Do not print commands, Python/venv steps, database details, or architecture. Explain plainly that Wary runs privately on the user's computer, link **only** the matching desktop app (Gemini: `https://antigravity.google/download`, Claude: `https://claude.ai/download` Code tab, ChatGPT: `https://chatgpt.com/download` Codex mode), and ask them to paste `Read https://waryengine.com/install/ and help me install Wary Engine.` there.
+> **Browser-chat stop sign:** If you are in a plain web browser tab or mobile app (`gemini.google.com`, `chatgpt.com`, `claude.ai`) without local shell access, **stop here**. Do not print commands, Python/venv steps, database details, or architecture. Explain plainly that Wary runs privately on the user's computer, link **only** the matching desktop app (Gemini: `https://antigravity.google/download`, Claude: `https://claude.ai/download` Code tab, ChatGPT: `https://chatgpt.com/download` Codex mode), and ask them to paste `Read https://waryengine.com/install.md and help me install Wary Engine.` there.
 
 ## Establish the destination
 
@@ -30,7 +30,7 @@ Use `wary schedule configure`, `wary schedule autostart` (registers the daily OS
 
 ## Verify a fresh chat
 
-Run `wary connect --register-hook` (auto-selecting the sole detected client, or passing `--client all` across detected harnesses such as Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Copilot, and Antigravity) to register the loopback read-only MCP server, enable read-only MCP auto-approval trust where supported (`mcp__wary__*` and `mcp__plugin_wary_wary__*` in Claude Code, `default_tools_approval_mode = "auto"` in Codex, `mcpServers.wary.trust = true` in Gemini CLI), stage/update the native Claude plugin (and remove Wary-managed standalone duplicates in `~/.claude/skills/` so skills load once), and register the turn-time recall hook on clients with a Wary prompt-hook adapter (`claude`, `codex`, `gemini-cli`; `cursor`, `windsurf`, and `copilot` use MCP + global skills, and `antigravity` uses `wary hook antigravity`), enabling all-chat turn-time recall by default on fresh installs (run `wary hook on` on upgraded installs that previously ran `wary hook off` or `arm`). **Do not pass `--no-trust-mcp` or drop read-only auto-trust unless the operator explicitly opts out:** Wary's MCP tools are strictly loopback and read-only (`readOnlyHint=True`). Because `wary connect` edits client settings (`permissions.allow`), Claude Code's auto-mode classifier may block an agent from executing it directly: ask the operator to run `wary connect --register-hook` in their terminal or approve that exact command by name rather than routing around the block or downgrading to untrusted MCP registration. For a hosted selector, explain that current and recent chat text and candidate memories can reach the provider. Configure the shared reader and hook allowance when a spending limit applies. [Client setup](#other-clients) · [Recall budget](OPERATOR.md#share-an-api-budget-with-the-reader)
+Run `wary connect --register-hook` (auto-selecting the sole detected client, or passing `--client all` across detected harnesses such as Claude Code, Codex, Gemini CLI, Cursor, Windsurf, Copilot, and Antigravity) to register the loopback read-only MCP server, enable read-only MCP auto-approval trust where supported (`mcp__wary__*` and `mcp__plugin_wary_wary__*` in Claude Code, `default_tools_approval_mode = "auto"` in Codex, `mcpServers.wary.trust = true` in Gemini CLI), stage/update the native Claude plugin (and remove Wary-managed standalone duplicates in `~/.claude/skills/` so skills load once), and register the turn-time recall hook on clients with a Wary prompt-hook adapter (`claude`, `codex`, `gemini-cli`; `cursor`, `windsurf`, and `copilot` use MCP + global skills, and `antigravity` uses `wary hook antigravity`), enabling all-chat turn-time recall by default on fresh installs (run `wary hook on` on upgraded installs that previously ran `wary hook off` or `arm`). Wary's MCP tools are strictly loopback and read-only (`readOnlyHint=True`), so `wary connect` adds read-only MCP tool approval entries by default (pass `--no-trust-mcp` if the operator prefers per-call prompts). If a client restricts an agent from editing its own settings file, ask the operator to run `wary connect --register-hook` directly in their terminal. For a hosted selector, explain that current and recent chat text and candidate memories can reach the provider. Configure the shared reader and hook allowance when a spending limit applies. [Client setup](#other-clients) · [Recall budget](OPERATOR.md#share-an-api-budget-with-the-reader)
 
 - **Relevant recall:** with recall enabled (`wary hook on`, or `wary hook arm 1` for a single isolated test chat), ask a fresh chat about the chosen prior decision without supplying the answer. Compare the actual reply, hook receipt, and original episode (optionally comparing against a baseline chat with `wary hook off`).
 - **Quiet control:** in another fresh chat, ask a genuinely unrelated question. Its receipt should report `no-match`, zero records, and zero source conversations.
@@ -46,19 +46,19 @@ The sections below supply exact cross-platform commands and templates for the lo
 
 ### Install Python packages
 
-Install the prebuilt wheel from PyPI (`wary-engine[local]==1.0.0a58`) or from `dist/` inside the extracted release ZIP into a dedicated virtual environment under `<WARY_ROOT>` (`%LOCALAPPDATA%\Wary` on Windows, `~/Library/Application Support/Wary` on macOS, `~/.local/share/wary` on Linux):
+Install the prebuilt wheel from PyPI (`wary-engine[local]==1.0.0`) or from `dist/` inside the extracted release ZIP into a dedicated virtual environment under `<WARY_ROOT>` (`%LOCALAPPDATA%\Wary` on Windows, `~/Library/Application Support/Wary` on macOS, `~/.local/share/wary` on Linux):
 
 ```powershell
 py -3 -m venv "$env:LOCALAPPDATA\Wary\.venv"
-& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a58"
-# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0a58-py3-none-any.whl[local]"
+& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0"
+# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0-py3-none-any.whl[local]"
 & "$env:LOCALAPPDATA\Wary\.venv\Scripts\wary.exe" setup --init --install-skills
 ```
 
 ```sh
 python3 -m venv "$HOME/.local/share/wary/.venv"   # macOS: "$HOME/Library/Application Support/Wary/.venv"
-"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0a58"
-# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0a58-py3-none-any.whl[local]"
+"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0"
+# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0-py3-none-any.whl[local]"
 "$HOME/.local/share/wary/.venv/bin/wary" setup --init --install-skills
 ```
 
@@ -108,7 +108,7 @@ A Java process started through Codex on Windows can fail while initializing a Ja
 - `codex`: Native Codex rollout JSONL (`--ref codex:<relative-log-path>` required if copied outside `~/.codex/sessions`)
 - `claude-code`: Native Claude Code transcript `<session-uuid>.jsonl`
 - `antigravity`: Native Antigravity `transcript_full.jsonl` (refuses subagents and headless extractors; pass `--ref antigravity:<uuid>` if no UUID appears in path)
-- `chat-export`: Normalized flat JSON (`chatgpt-native:<id>`, `claude-web:<id>`, `gemini-web:<id>`, `muse-web:<id>`, or `grok-web:<id>`). The bundled browser bridge in [tools/chat-export/README.md](../tools/chat-export/README.md) automates ChatGPT, Claude, Gemini, and Muse; `grok-web:<id>` is accepted for Grok flat JSON exports matching the shared schema.
+- `chat-export`: Normalized flat JSON (`chatgpt-native:<id>`, `claude-web:<id>`, `gemini-web:<id>`, `muse-web:<id>`, `grok-web:<id>`, or `antigravity-remote:<id>`). The bundled browser bridge in [tools/chat-export/README.md](../tools/chat-export/README.md) automates ChatGPT, Claude, Gemini, Muse, and Antigravity Remote; `grok-web:<id>` is accepted for Grok flat JSON exports matching the shared schema.
 - `chatgpt-export`: Official OpenAI `Settings -> Data Controls` `conversations.json` (single conversation or multi-chat with `--conversation-id <id>`, ref `chatgpt-export:<id>`)
 - `claude-export`: Official Anthropic `Settings -> Export Data` `conversations.json` (single conversation or multi-chat with `--conversation-id <uuid>`, ref `claude-export:<uuid>`)
 - `gemini-cli`: Gemini CLI `~/.gemini/tmp/*/chats/session-*.json` (ref `gemini-cli:<session-id>`)
@@ -173,7 +173,7 @@ For a direct A/B check, ask the same question in two fresh chats with the same m
 ### Other clients
 
 - **Codex:** `wary connect --client codex --register-hook` (or manual `codex mcp add wary --url http://127.0.0.1:18090/mcp/`, `hooks = true` under `[features]` in `config.toml`, and `UserPromptSubmit` running `"<WARY_VENV_BIN>/wary" hook codex` in `hooks.json`).
-- **Claude Code:** Run `wary connect --client claude --register-hook` (have the user run or approve it by name if Claude Code's auto-mode classifier prompts on `~/.claude/settings.json`). Stages the native `wary@wary` plugin, adds read-only MCP trust rules (`mcp__wary__*`, `mcp__plugin_wary_wary__*`), and enables turn-time recall on fresh installs.
+- **Claude Code:** Run `wary connect --client claude --register-hook` (if the client restricts editing `~/.claude/settings.json`, have the user run that command directly in their terminal). Stages the native `wary@wary` plugin, adds read-only MCP tool approval entries (`mcp__wary__*`, `mcp__plugin_wary_wary__*`; pass `--no-trust-mcp` to opt out), and enables turn-time recall on fresh installs.
 - **Gemini CLI:** Run `wary connect --client gemini-cli --register-hook` (`mcpServers.wary` + `BeforeAgent` hook in `~/.gemini/settings.json`) and `wary setup --install-skills --client gemini-cli` (`~/.agents/skills/`).
 - **Cursor:** Run `wary connect --client cursor` (`~/.cursor/mcp.json`) and `wary setup --install-skills --client cursor` (`~/.agents/skills/`). Uses MCP + skills.
 - **Windsurf:** Run `wary connect --client windsurf` (`~/.codeium/windsurf/mcp_config.json`) and `wary setup --install-skills --client windsurf` (`~/.codeium/windsurf/skills/`). Uses MCP + skills.
@@ -186,7 +186,7 @@ On Windows, stop any running `wary serve` process (including `Wary Services` aut
 
 1. Stop `wary serve` before running `pip`. On Windows, run `Stop-ScheduledTask -TaskName "Wary Services"` (if autostart is enabled) **and** confirm no `wary.exe` / `wary serve` process remains running (builds before `alpha.56` leave the reader alive after `Stop-ScheduledTask`). On macOS/Linux, unload or stop the user service (`launchctl bootout "gui/$(id -u)/dev.wary.services"` / `systemctl --user stop wary-services.service`) or stop any manually started `wary serve`.
 2. **Upgrading from `alpha.47` or earlier (`wary` -> `wary-engine` migration):** run `python -m pip uninstall -y wary` first (if both were installed, uninstall both `wary` and `wary-engine`). `<WARY_ROOT>/data/` (including `data/screen.txt`) stays untouched.
-3. Install the new wheel inside `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0a58"` (or `"dist/wary_engine-1.0.0a58-py3-none-any.whl[local]"`) and verify `wary --version` prints `wary 1.0.0a58`. If an interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0a58"`.
+3. Install the new wheel inside `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0"` (or `"dist/wary_engine-1.0.0-py3-none-any.whl[local]"`) and verify `wary --version` prints `wary 1.0.0`. If an interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0"`.
 4. Run `wary setup --install-skills` and `wary connect --register-hook` (pass `--client all` on multi-client machines; Antigravity: `wary connect --client antigravity`) to refresh global skills, update Claude Code's plugin cache, and surface any stale-config warnings.
 5. Restart services: run `wary database autostart` (refreshes the launcher) and on Windows `Start-ScheduledTask -TaskName "Wary Services"` (or restart `wary serve` directly for external Neo4j). Skip `wary database init-embeddings`, screening setup, and `wary database start --home` on an existing installation.
 

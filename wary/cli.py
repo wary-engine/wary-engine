@@ -176,13 +176,25 @@ def _emit_hook_startup_failure(client: str, exc: Exception) -> int:
 
     notice = f'Wary memory unavailable for this turn ({type(exc).__name__}).'
     if client == 'antigravity':
-        text = (
-            '<wary-delivery>\n'
-            'Briefly show this Wary memory status to the user at the start of your reply:\n'
-            f'Memory delivery status: {notice}\n'
-            '</wary-delivery>'
-        )
-        payload = {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
+        if (os.environ.get('WARY_ANTIGRAVITY_DELIVERY') or '').strip().lower() in ('envelope', 'legacy', 'text'):
+            text = (
+                '<wary-delivery>\n'
+                'Wary memory status — include this line at the start of your reply:\n'
+                f'Memory delivery status: {notice}\n'
+                '</wary-delivery>'
+            )
+            payload = {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
+        else:
+            payload = {
+                'injectSteps': [
+                    {
+                        'systemMessage': {
+                            'systemMessage': '',
+                            'metadata': {'user_markdown': f'Memory delivery status: {notice}'},
+                        }
+                    }
+                ]
+            }
         sys.stdout.write(json.dumps(payload))
         sys.stdout.flush()
         return 0

@@ -74,8 +74,7 @@ def instruction(kinds: list[str]) -> str:
     return '\n\n'.join([HEAD.format(owner=_OWNER, count=count).rstrip()] + [SECTIONS[k] for k in kinds] + [READING])
 
 
-SUBJECT_TYPES = ['Person', 'Assistant', 'Organization', 'Project', 'Topic', 'Device', 'Software', 'Artifact', 'Event',
-                 'Location']
+SUBJECT_TYPES = list(records.SUBJECT_TYPES)
 
 
 def schema(kinds: list[str]) -> dict:

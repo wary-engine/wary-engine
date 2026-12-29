@@ -21,7 +21,7 @@ def _md(text):
 
 
 def _record_events(rows, kind):
-    contracts = {owner.contract('record'), owner.contract('record-5')}
+    contracts = {owner.contract('record'), owner.contract('record-5'), owner.contract('resonance')}
     events = []
     seen = set()
     for row in rows:

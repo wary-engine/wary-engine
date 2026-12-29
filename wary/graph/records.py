@@ -43,15 +43,16 @@ LEGACY = (owner.contract('record-5'),)
 # Only `STARTS WITH 'wary-record'` is ever a prefix test, and no other contract starts with wary-record; the rest are
 # compared whole, so wary-email and wary-email-project (or wary-project and wary-project-context) never match each other.
 SERVED = (owner.contract('record'), owner.contract('link'), owner.contract('email'), owner.contract('email-project'), owner.contract('project'), owner.contract('philosophy'), owner.contract('world'),
-          owner.contract('project-context'), owner.contract('observation'))
+          owner.contract('project-context'), owner.contract('observation'), owner.contract('resonance'))
 LINK_KINDS = ('REFERENCE', 'REACTION')
 EMAIL_KINDS = ('QUOTES', 'SERVES')
 PHILOSOPHY_KINDS = ('PHILOSOPHY',)
 WORLD_KINDS = ('OWNS', 'USES')
 DELIVERABLE_KINDS = ('DELIVERABLE',)
+STATE_KINDS = ('STATE_EVENT',)
 # Side passes beside the record contract that carry wary_source_ref and wary_logical_id: a revision of the source's records
 # neither retires nor relinks them, and the relation pass doesn't relate them.
-SIDE_CONTRACTS = (owner.contract('link'), owner.contract('philosophy'), owner.contract('project-context'), owner.contract('facet'), owner.contract('observation'))
+SIDE_CONTRACTS = (owner.contract('link'), owner.contract('philosophy'), owner.contract('project-context'), owner.contract('facet'), owner.contract('observation'), owner.contract('resonance'))
 ACTS = ('adopted', 'rejected', 'deferred')
 ROOT = owner.ROOT
 NAMESPACE = uuidlib.UUID('6f0c7a52-3d1e-4b8a-9c55-2f1e8d0b7a10')
@@ -61,7 +62,7 @@ KINDS = ('PROPOSAL', 'DECISION', 'REQUIREMENT', 'PREFERENCE', 'QUESTION', 'OPTIO
 PROJECT_KINDS = ('PROJECT_PURPOSE', 'PROJECT_ROLE', 'PROJECT_STATE', 'PROJECT_RISK', 'PROJECT_GAIN', 'PROJECT_LINK',
                  'PROJECT_RESPONSIBILITY')
 # Shared read and clean-room lenses (wary/extract/lenses.py): lens kinds projected under the record contract.
-LENS_KINDS = PROJECT_KINDS + PHILOSOPHY_KINDS + DELIVERABLE_KINDS + WORLD_KINDS
+LENS_KINDS = PROJECT_KINDS + PHILOSOPHY_KINDS + DELIVERABLE_KINDS + WORLD_KINDS + STATE_KINDS
 LIBRARIAN_KINDS = tuple(dict.fromkeys(KINDS + LINK_KINDS + EMAIL_KINDS + PHILOSOPHY_KINDS + WORLD_KINDS + LENS_KINDS + ('PART_OF',)))
 # Owner-reviewed cross-project structural bridges (contract wary-librarian-bridge):
 # never in SERVED, KINDS, LENS_KINDS, or LIBRARIAN_KINDS so they never masquerade as owner claims.
@@ -400,6 +401,51 @@ def stated_at(e: dict) -> datetime:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
+SUBJECT_MAX_CHARS = 80
+_INTERNAL_SENTENCE_RE = re.compile(r'\b([A-Za-z]{2,})([.!?])\s+[A-Z]')
+_NON_SENTENCE_ABBREVS = frozenset({
+    'inc', 'corp', 'ltd', 'dept', 'rev', 'ver', 'dr', 'mr', 'mrs', 'ms', 'st', 'jr', 'sr', 'vs', 'etc',
+})
+_URI_OR_PATH_RE = re.compile(r'^(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[/\\]|/|~/)')
+
+
+def _has_internal_sentence(text: str, words: list[str]) -> bool:
+    """True when multi-word prose contains an internal sentence boundary (excluding short names and corporate abbrevs)."""
+    if len(words) < 5:
+        return False
+    for match in _INTERNAL_SENTENCE_RE.finditer(text):
+        word, punct = match.group(1).lower(), match.group(2)
+        if punct == '.' and word in _NON_SENTENCE_ABBREVS:
+            continue
+        return True
+    return False
+
+
+def subject_bloat_flags(subject: str, subject_type: str = '') -> list[str]:
+    """Non-blocking review flags for bloated, sentence-length, or comma-list record subjects.
+
+    Flags never refuse or drop an owner record; they surface noisy entity names for review.
+    """
+    subj = ' '.join(str(subject or '').split()).strip()
+    if not subj:
+        return []
+    flags: list[str] = []
+    if len(subj) > SUBJECT_MAX_CHARS:
+        flags.append(f'subject: bloated name ({len(subj)} chars > {SUBJECT_MAX_CHARS}): {subj[:80]}')
+    words = subj.split()
+    is_path_like = bool(_URI_OR_PATH_RE.match(subj)) and len(words) == 1
+    if not is_path_like and (
+        _has_internal_sentence(subj, words)
+        or (len(words) >= 6 and subj[-1] in '.?!' and not _FILE_EXT_RE.search(subj))
+    ):
+        flags.append(f'subject: sentence-like subject ({len(subj)} chars): {subj[:80]}')
+    if subject_type != 'Person' and len(subj) > 40:
+        parts = [p.strip() for p in subj.split(',') if p.strip()]
+        if len(parts) >= 3:
+            flags.append(f'subject: comma-list subject ({len(subj)} chars): {subj[:80]}')
+    return flags
+
+
 def validate(records: dict, messages: list[dict]) -> dict:
     """Code checks only; meaning is the reviewer's. Returns problems and flags per key, and coverage."""
     by_n = {m['n']: m for m in messages}
@@ -416,6 +462,7 @@ def validate(records: dict, messages: list[dict]) -> dict:
                 found.append(f'{field} not in contract: {r[field]}')
         if r['actor_role'] == 'other_named' and not r['actor_name'].strip():
             found.append('other_named without actor_name')
+        flags.extend(subject_bloat_flags(r.get('subject') or '', r.get('subject_type') or ''))
         roles = check_evidence(r['evidence'], by_n, 'evidence', found, flags, scrubbed=scrubbed)
         if r.get('ended_evidence'):
             check_evidence(r['ended_evidence'], by_n, 'ended_evidence', found, flags, scrubbed=scrubbed)
@@ -1733,6 +1780,7 @@ ASSISTANT_BY_SOURCE = {
     'claude-code': 'Claude',
     'codex': 'Codex',
     'antigravity': 'Antigravity',
+    'antigravity-remote': 'Antigravity',
     'gemini-cli': 'Gemini',
     'gemini-web': 'Gemini',
     'muse-web': 'Muse',
@@ -1747,6 +1795,7 @@ _SOURCE_SURFACES = {
     'claude-code': 'claude',
     'codex': 'codex',
     'antigravity': 'antigravity',
+    'antigravity-remote': 'antigravity-remote',
     'gemini-cli': 'gemini-cli',
     'gemini-web': 'gemini-web',
     'muse-web': 'muse-web',
@@ -1839,7 +1888,9 @@ _NON_SOFTWARE_SINGLE_WORDS = frozenset("""
 _NON_SOFTWARE_CONCEPT_HEADS = frozenset("""
     family families relationship relationships principle principles mindset strategy strategies acceptance
     restriction nesting analogy guidance philosophy ethics policy culture governance discipline taxonomy
-    hierarchy approach methodology
+    hierarchy approach methodology procedure procedures checklist checklists marketing modularization
+    comparison tradeoff tradeoffs boundary boundaries failure decision decisions discussion overview
+    summary recap
     """.split())
 _SOFTWARE_QUALIFIER_WORDS = frozenset("""
     subprocess terminal script plugin library sdk cli api server client engine database db app tool bot agent
@@ -1851,6 +1902,9 @@ _SOFTWARE_QUALIFIER_WORDS = frozenset("""
 _CLAUSE_SIGNAL_WORDS = frozenset("""
     that which who whose recognizing regarding concerning about between when where while because
     """.split())
+_PROSE_LINK_WORDS = frozenset("""
+    of to and vs versus instead across
+    """.split())
 _FILE_EXT_RE = re.compile(r'\.[a-z0-9]{1,6}$', re.IGNORECASE)
 _ALNUM_RE = re.compile(r'[^a-z0-9]+')
 
@@ -1859,11 +1913,30 @@ def normalize_software_label(name: str, label: str) -> str:
     """Deterministically prevent obvious non-software concepts/clauses from landing as :Software."""
     if label != 'Software':
         return label
-    text = person_names.clean(name)
-    if not text or '/' in text or '\\' in text or _FILE_EXT_RE.search(text):
+    raw = ' '.join((name or '').split()).strip()
+    if not raw:
         return label
+    raw_words = raw.split()
+    # Preserve single-token file paths, repo slugs, URLs, and filenames (e.g. wary/graph/records.py, owner/repo).
+    if len(raw_words) == 1 and ('/' in raw or '\\' in raw or _FILE_EXT_RE.search(raw)):
+        return label
+    # Multi-sentence prose or long 6+ word descriptions are Topics, not concrete Software.
+    if _has_internal_sentence(raw, raw_words):
+        return 'Topic'
+    if len(raw) >= 65 and len(raw_words) >= 6:
+        return 'Topic'
+    text = person_names.clean(name)
+    if not text:
+        return label
+    # Comma-separated list of 3+ distinct items (e.g. "production Neo4j, release staging, scheduled tasks, ...").
+    comma_parts = [p.strip() for p in text.split(',') if p.strip()]
     words = text.lower().replace('_', ' ').split()
     if not words:
+        return label
+    if len(comma_parts) >= 3 and len(words) >= 4:
+        return 'Topic'
+    # Preserve short filename phrases (e.g. "restore-codex-projects.py", "Python script.py").
+    if len(words) <= 3 and _FILE_EXT_RE.search(text) and ',' not in text:
         return label
     # Preserve single-token CamelCase / code identifiers (e.g., Graphiti, PowerShell, SQLite, Neo4j).
     if len(words) == 1:
@@ -1873,9 +1946,12 @@ def normalize_software_label(name: str, label: str) -> str:
     # Evaluate grammatical clause structure and concept head nouns BEFORE software modifier checks so
     # "Library First Principle" (head=principle) and "The schema change that restricted..." reclassify to Topic,
     # while "Python Library" (head=library) and "child subprocess" (head=subprocess) stay Software.
-    if (words[0] in person_names.OPENERS and len(words) >= 6
-            and any(w.strip('.,;:') in _CLAUSE_SIGNAL_WORDS for w in words)):
-        return 'Topic'
+    if words[0] in person_names.OPENERS and len(words) >= 6:
+        if any(w.strip('.,;:') in _CLAUSE_SIGNAL_WORDS for w in words):
+            return 'Topic'
+        if (not any(w.strip('.,;:') in _SOFTWARE_QUALIFIER_WORDS for w in words)
+                and any(w.strip('.,;:') in _PROSE_LINK_WORDS for w in words)):
+            return 'Topic'
     last = words[-1].strip('.,;:')
     if last in _NON_SOFTWARE_CONCEPT_HEADS:
         return 'Topic'
@@ -2012,6 +2088,10 @@ def _record_endpoints(r, artifact, messages, group, assistant, entity):
     # memory_model: a DECISION's source is the person deciding. The proposer stays in wary_actor and is
     # mentioned by its evidence episodes.
     decider = entity(owner.owner_name(), 'Person', False) if r['kind'] == 'DECISION' else actor
+    if r['kind'] in WORLD_KINDS:
+        holder = str(r.get('holder') or '').strip()
+        if holder and not owner.is_owner_name(holder) and holder.casefold() != 'household':
+            decider = entity(holder, 'Person', True)
     if r.get('subject_reference'):
         try:
             manifest = entity_binding.get_manifest(r['subject_reference'], artifact)
@@ -2317,7 +2397,8 @@ def plan(group: str, item: dict, artifact: dict, parts: list[dict], blocks: list
                         **(dict(evidence_range=bounds, episode_ranges=episode_ranges) if bounds is not None else {}),
                         **({'quote_repair': e['quote_repair']} if e.get('quote_repair') else {}))
 
-        evidence = [locate(e, (actor, subject, *members.get(actor, []), *members.get(subject, [])))
+        extra_holders = [decider] if decider != actor else []
+        evidence = [locate(e, (actor, subject, *extra_holders, *members.get(actor, []), *members.get(subject, [])))
                     for e in r['evidence']]
         subj_ent = entities.get(subject)
         if subj_ent is not None:
@@ -2336,7 +2417,7 @@ def plan(group: str, item: dict, artifact: dict, parts: list[dict], blocks: list
         decided_at = max(acted or times) if r['kind'] == 'DECISION' else None
         before_end = len(times)
         ended_evidence = (
-            [locate(e, (actor, subject, *members.get(actor, []), *members.get(subject, [])))
+            [locate(e, (actor, subject, *extra_holders, *members.get(actor, []), *members.get(subject, [])))
              for e in r['ended_evidence']]
             if r['kind'] in WORLD_KINDS and r.get('ended_evidence') else []
         )
@@ -2411,6 +2492,18 @@ def plan(group: str, item: dict, artifact: dict, parts: list[dict], blocks: list
                 attributes[owner.prop('engages')] = r['engages']
             if 'open' in r:
                 attributes[owner.prop('open')] = bool(r['open'])
+        elif r['kind'] in STATE_KINDS:
+            attributes[owner.prop('lens')] = r.get('lens') or 'state'
+            for key in ('state_kind', 'related_entity'):
+                val = r.get(key)
+                if val not in (None, ''):
+                    if scrubbed and key == 'related_entity' and '[REDACTED' in str(val).upper():
+                        continue
+                    attributes[owner.prop(key)] = val
+        elif r['kind'] == 'RESONANCE' and r.get('lens') == 'resonance':
+            attributes[owner.prop('lens')] = 'resonance'
+            if r.get('valence') not in (None, ''):
+                attributes['valence'] = r['valence']
         if artifact.get('shared') is not None:  # the shared read's lenses were merged into this artifact (switch on)
             shared_attributes(attributes, r, actor_name, authored_by, evidence, adoption, decided_at)
         edges.append(dict(uuid=ident(group, 'record', ids[r['key']]), name=r['kind'], fact=r['statement'],
@@ -2870,11 +2963,33 @@ def _without_mutable(native_json: str) -> str | None:
     return json.dumps(native, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
+def _native_metadata_matches(stored: str, planned: str) -> bool:
+    """Compare wary_native_metadata strictly, except for two narrow legacy allowances:
+    1. MUTABLE_CONVERSATION_FIELDS stored on old episodes inside native_conversation.
+    2. An additive `native_model` key on the planned side that was absent on the stored episode
+       (never a changed or removed `native_model`, and never any other differing key).
+    """
+    old_s = _without_mutable(stored)
+    new_s = _without_mutable(planned)
+    if old_s is None or new_s is None:
+        return False
+    if old_s == new_s:
+        return True
+    try:
+        old = json.loads(old_s)
+        new = json.loads(new_s)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(old, dict) and isinstance(new, dict) and 'native_model' not in old and 'native_model' in new:
+        trimmed = {k: v for k, v in new.items() if k != 'native_model'}
+        return old == trimmed
+    return False
+
+
 def episode_as_planned(row: dict | None, part: dict) -> bool:
-    """A stored episode matches its plan: content and every planned metadata value exactly. The one allowance is for an
-    episode stored before MUTABLE_CONVERSATION_FIELDS left episodes: its wary_native_metadata may still carry them in
-    native_conversation, and is then compared with exactly those fields removed (native ids, times, url and the rest
-    still checked)."""
+    """A stored episode matches its plan: content and every planned metadata value exactly. The allowances for
+    wary_native_metadata are MUTABLE_CONVERSATION_FIELDS removed from native_conversation, and an additive
+    `native_model` absent from an older stored episode (native ids, times, url and the rest still checked)."""
     if (not row or row['content'] != part['body']
             or not _same_native_time(row.get('valid_at'), part.get('at'))):
         return False
@@ -2884,8 +2999,7 @@ def episode_as_planned(row: dict | None, part: dict) -> bool:
             continue
         if key != owner.prop('native_metadata') or not isinstance(stored, str) or not isinstance(value, str):
             return False
-        old = _without_mutable(stored)
-        if old is None or old != _without_mutable(value):
+        if not _native_metadata_matches(stored, value):
             return False
     return True
 
@@ -3075,7 +3189,7 @@ async def close_ended_world_edges(driver, group: str, p: dict) -> int:
     older than the ended evidence timestamp.
     """
     ended = [
-        dict(uuid=e['uuid'], target=e['target'], kind=e['name'],
+        dict(uuid=e['uuid'], source=e['source'], target=e['target'], kind=e['name'],
              invalid_at=e['invalid_at'].isoformat() if hasattr(e['invalid_at'], 'isoformat') else str(e['invalid_at']))
         for e in p.get('edges', [])
         if e.get('name') in WORLD_KINDS and e.get('invalid_at') is not None
@@ -3085,7 +3199,7 @@ async def close_ended_world_edges(driver, group: str, p: dict) -> int:
     rows, _, _ = await driver.execute_query(
         owner.schema_text(
             'UNWIND $ended AS x '
-            'MATCH ()-[e:RELATES_TO {group_id: $group}]->(t:Entity {group_id: $group, uuid: x.target}) '
+            'MATCH (s:Entity {group_id: $group, uuid: x.source})-[e:RELATES_TO {group_id: $group}]->(t:Entity {group_id: $group, uuid: x.target}) '
             'WHERE e.name = x.kind AND e.uuid <> x.uuid AND e.invalid_at IS NULL '
             "AND (coalesce(e.wary_contract, '') STARTS WITH 'wary-record' OR e.wary_contract = 'wary-world') "
             'AND (e.valid_at IS NULL OR e.valid_at < datetime(x.invalid_at)) '
@@ -3142,7 +3256,8 @@ def claim(edge, history: dict | None = None) -> dict:
         )
     correction = {}
     for key in ('deliverable_kind', 'artifact_ref', 'produced_by', 'holder',
-                'who', 'who_type', 'role', 'other_project', 'link_kind'):
+                'who', 'who_type', 'role', 'other_project', 'link_kind',
+                'state_kind', 'related_entity'):
         value = a.get(owner.prop(key))
         if isinstance(value, str):
             value = value.strip()
@@ -3204,6 +3319,10 @@ def rerank_passage(edge) -> str:
         head = f'DECISION by {decider}' + ('' if owner.is_owner_role(role) else f', proposed by {role}')
     elif edge.name == 'DELIVERABLE' and a.get(owner.prop('artifact_ref')):
         head = f"DELIVERABLE [{a[owner.prop('artifact_ref')]}] by {role}"
+    elif edge.name == 'STATE_EVENT' and a.get(owner.prop('state_kind')):
+        related = a.get(owner.prop('related_entity'))
+        tag = f"{a[owner.prop('state_kind')]}; related: {related}" if related else a[owner.prop('state_kind')]
+        head = f"STATE_EVENT [{tag}] by {role}"
     else:
         head = f'{edge.name} by {role}'
     head += f", {a.get(owner.prop('stance'))}"

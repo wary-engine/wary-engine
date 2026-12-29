@@ -639,6 +639,8 @@ def _session(raw: str, entry: dict, path: Path) -> str:
 
 
 def _title(raw: str, *, kind: str, session: str, default: str) -> str:
+    if kind == 'Antigravity session':
+        return session
     try:
         if kind == 'Chat export':
             conv = json.loads(raw).get('conversation') or {}

@@ -27,7 +27,7 @@ from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
 EXT_DIR = TOOL_DIR / "extension"
-EXPORTER_FILES = ("claude.js", "chatgpt.js", "gemini.js", "muse.js", "bulk.js")
+EXPORTER_FILES = ("claude.js", "chatgpt.js", "gemini.js", "muse.js", "antigravity.js", "bulk.js")
 HOST_NAME = "dev.wary.chat_export"
 EXT_ID_RE = re.compile(r"^[a-p]{32}$")
 

@@ -114,7 +114,7 @@ def _validate(config: dict) -> None:
     if config.get('route') != _route(config['profile'], config.get('provider')):
         raise ValueError('Extraction assignment changed; review and approve schedule configuration again')
     sites = config.get('browser_sites', []) + config.get('private_browser_sites', [])
-    if any(site not in ('chatgpt', 'claude', 'gemini') for site in sites):
+    if any(site not in ('chatgpt', 'claude', 'gemini', 'antigravity') for site in sites):
         raise ValueError('Unknown browser export site')
     if sites and not Path(config.get('exporter', '')).is_file():
         raise ValueError('The configured bundled chat-export CLI is unavailable')
@@ -1034,8 +1034,8 @@ def main(argv=None) -> int:
     actions = parser.add_subparsers(dest='action', required=True)
     configure_parser = actions.add_parser('configure', help='Preview or approve recurring source folders and per-run limits')
     configure_parser.add_argument('--source', action='append', help='KIND=ABSOLUTE_FOLDER; repeat for each source')
-    configure_parser.add_argument('--browser-site', action='append', choices=('chatgpt', 'claude', 'gemini'))
-    configure_parser.add_argument('--private-browser-site', action='append', choices=('chatgpt', 'claude', 'gemini'))
+    configure_parser.add_argument('--browser-site', action='append', choices=('chatgpt', 'claude', 'gemini', 'antigravity'))
+    configure_parser.add_argument('--private-browser-site', action='append', choices=('chatgpt', 'claude', 'gemini', 'antigravity'))
     configure_parser.add_argument('--exporter', help='Installed tools/chat-export/cli.py')
     configure_parser.add_argument('--profile', choices=('local', 'api'))
     configure_parser.add_argument('--provider')

@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/wary-engine/wary-engine/security/advisories/new
     about: Do not open a public issue for security bugs. Use GitHub Private Vulnerability Reporting (see SECURITY.md).
   - name: End-User Quick Reference & Install Guide
-    url: https://waryengine.com/quick-reference/
+    url: https://waryengine.com/how-it-works/#quick-reference
     about: One-page overview of setup, BYOM options, skills, and troubleshooting.

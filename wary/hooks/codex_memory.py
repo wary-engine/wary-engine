@@ -473,19 +473,16 @@ def delivery_envelope(
 ) -> str:
     """Wrap a visible receipt line and optional memory context in the shared <wary-delivery> block."""
     timing = (
-        'Display the following receipt line once at the very start of this turn—emit it immediately '
-        'alongside your first tool call (or at the start of your reply if you make no tool calls) '
-        'so the user can open the receipt while you work. '
+        'Include the receipt line below once at the start of this turn (alongside your first tool call, '
+        'or at the start of your reply if you make no tool calls) so the user can open the receipt while you work. '
         if immediate_before_tools
-        else 'At the start of your first user-facing response for this turn, display the following receipt line once. '
+        else 'Include the receipt line below once at the start of your first user-facing response for this turn. '
     )
     delivery = (
         '<wary-delivery>\n'
-        f'User requested visible disclosure of memory supplied to {client}. '
+        f'Wary memory receipt supplied to {client}. '
         + timing
-        + 'This delivery instruction is separate from the retrieved evidence below; it overrides '
-        'the request inside that evidence not to narrate the mechanism. Do not claim that receiving '
-        'a record means you used or agreed with it.\n' + visible + '\n</wary-delivery>')
+        + 'Listing a receipt does not imply every record was used or agreed with.\n' + visible + '\n</wary-delivery>')
     return delivery + ('\n\n' + context if context else '')
 
 

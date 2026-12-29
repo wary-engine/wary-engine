@@ -29,6 +29,18 @@ All 13 record kinds validated by `records.py`:
 | `INTERPRETATION` | Attributed reading, framing, or explanation of source material |
 | `COMMITMENT` | Explicit personal commitment or promise by an actor |
 
+## Clean-Room Lens Kinds (`LENS_KINDS`)
+
+Opt-in clean-room lenses (`wary/extract/lenses.py`, default OFF in `extract.lenses`) project additional typed kinds under `LENS_KINDS`:
+
+- **Project lens (`PROJECT_KINDS`):** `PROJECT_PURPOSE`, `PROJECT_ROLE`, `PROJECT_STATE`, `PROJECT_RISK`, `PROJECT_GAIN`, `PROJECT_LINK`, `PROJECT_RESPONSIBILITY`
+- **Deliverable lens (`DELIVERABLE_KINDS`):** `DELIVERABLE`
+- **World lens (`WORLD_KINDS`):** `OWNS`, `USES`
+- **State lens (`STATE_KINDS`):** `STATE_EVENT` (also included in default `get_node_claims` kinds alongside `DECISION`, `CORRECTION`, and `REQUIREMENT`)
+- **Philosophy (`PHILOSOPHY_KINDS`):** `PHILOSOPHY`
+
+The opt-in `resonance` lens (`RS` prefix) reuses the core `RESONANCE` kind and writes `wary-record` with `wary_lens='resonance'` under its isolated `resonance` identity family (with `wary-resonance` registered on the read-side `SERVED` / `SIDE_CONTRACTS` allowlist).
+
 ## Stances (`STANCES`)
 
 **Interpretation:** `stated` records an assertion, `proposed` does not imply adoption, `adopted` is a positive acceptance, `rejected` and `deferred` retain decisions not to proceed, and `open` preserves incompleteness. Do not silently promote one stance to another because the same idea appears again.
@@ -50,10 +62,10 @@ The owner role defaults to `user`. Validation accepts the configured owner role,
 ## Contracts
 
 - Primary V1 contracts written by V1 Core:
-  - `wary-record`: accepted records (`wary/graph/records.py`)
+  - `wary-record`: accepted records, including opt-in clean-room lens outputs such as `wary_lens='resonance'` (`wary/graph/records.py`, `wary/extract/lenses.py`)
   - `wary-concept-correspondence-1`: reviewed hierarchy/alias correspondence edges (`wary/graph/concept_correspondence.py`, `wary/graph/fold.py`)
   - `wary-observation`: session observations (`wary/graph/records.py`)
-- `SERVED` read allowlist (`records.py`): `wary-record` and `wary-observation` plus optional extension contract identifiers (`wary-link`, `wary-email`, `wary-email-project`, `wary-project`, `wary-philosophy`, `wary-world`, `wary-project-context`) retained for optional extension modules.
+- `SERVED` read allowlist (`records.py`): `wary-record`, `wary-observation`, `wary-link`, and reserved `wary-resonance`, plus optional extension contract identifiers (`wary-email`, `wary-email-project`, `wary-project`, `wary-philosophy`, `wary-world`, `wary-project-context`) retained for optional extension modules.
 
 ## Evidence & Span Rule
 

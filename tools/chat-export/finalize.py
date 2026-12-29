@@ -36,7 +36,7 @@ if len(sys.argv) < 4 or any(a in ("-h", "--help") for a in sys.argv[1:]):
     sys.exit(0 if any(a in ("-h", "--help") for a in sys.argv[1:]) else 2)
 root_arg, validator = Path(sys.argv[1]).absolute(), sys.argv[3]
 root = root_arg.resolve()
-SITES = {"chatgpt", "claude", "gemini", "muse"}
+SITES = {"chatgpt", "claude", "gemini", "muse", "antigravity"}
 
 
 def checked(path):

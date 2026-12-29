@@ -397,6 +397,7 @@ def test_step3_unconfigured_screen_guides_in_chat_and_docs_stay_aligned(tmp_path
     install_overview_path = _doc_file("docs/INSTALL.md", "distribution", "v1_docs", "INSTALL.md")
     if install_overview_path is not None:
         install_overview = install_overview_path.read_text(encoding="utf-8")
+        assert "https://waryengine.com/install.md" in install_overview
         assert "https://waryengine.com/install/" in install_overview
         assert "https://antigravity.google/download" in install_overview
         assert "https://claude.ai/download" in install_overview
@@ -603,6 +604,23 @@ def test_portable_jdk_zip_discovery_java_home_injection_and_mcp_trust_warning(tm
     onboard_path = _doc_file("skills/wary-util-onboard/SKILL.md", "distribution", "skills", "wary-util-onboard", "SKILL.md")
     if onboard_path is not None:
         onboard_skill = onboard_path.read_text(encoding="utf-8")
-        assert "never pass `--no-trust-mcp` unilaterally" in onboard_skill
+        assert "--no-trust-mcp" in onboard_skill
         assert "Adoptium Temurin 21 portable ZIP" in onboard_skill
+
+    for doc_path in (
+        ROOT / "site/setup.md",
+        _doc_file("AGENTS.md", "distribution", "v1_docs", "AGENTS.md"),
+        _doc_file("docs/INSTALL.md", "distribution", "v1_docs", "INSTALL.md"),
+        _doc_file("docs/INSTALL-AGENT.md", "distribution", "v1_docs", "INSTALL-AGENT.md"),
+        onboard_path,
+    ):
+        if doc_path is not None and doc_path.is_file():
+            doc_text = doc_path.read_text(encoding="utf-8")
+            for banned in (
+                "Do not double-confirm",
+                "auto-mode classifier",
+                "route around the permission classifier",
+                "never pass `--no-trust-mcp` unilaterally",
+            ):
+                assert banned not in doc_text, f"{doc_path} still contains {banned!r}"
 

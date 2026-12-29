@@ -459,7 +459,7 @@ class GraphEvidence:
             except Exception:
                 raise ValueError('article_guarded_reader_failed') from None
         args = dict(node_uuids=[subject_uuid], kinds=['REFERENCE'], limit_per_node=50,
-                    history=False, group_assertions=False)
+                    history=False, group_assertions=False, verbose=True)
         seen = set()
         while True:
             claims = await guarded_read('get_node_claims', args, scoped=True)
@@ -561,7 +561,7 @@ class GraphEvidence:
                 after, cursors, returned, baseline = None, set(), set(), None
                 while True:
                     args = dict(node_uuids=[uid], kinds=kinds, limit_per_node=50, history=history,
-                                before=before, group_assertions=False)
+                                before=before, group_assertions=False, verbose=True)
                     if after is not None:
                         args['after'] = after
                     page = await self.call('get_node_claims', args)

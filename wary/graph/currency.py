@@ -2164,6 +2164,7 @@ def main(argv=None) -> int:
     ap.add_argument('--dry-run', action='store_true', help='preview without mutating currency.json, run state, or Neo4j')
     ap.add_argument('--debug-scored', action='store_true', help='retain unkept embedding fallback tail near[embedding_k:] in pairs.json')
     ap.add_argument('--include-project-state', action='store_true', help='opt in to include PROJECT_STATE alongside default FOLLOWED kinds')
+    ap.add_argument('--include-state-events', action='store_true', help='opt in to include STATE_EVENT records alongside default FOLLOWED kinds')
     ap.add_argument('--dollars', type=float)
     ap.add_argument('--calls', type=int)
     ap.add_argument('--show-inputs', action='store_true',
@@ -2197,7 +2198,12 @@ def main(argv=None) -> int:
         run.mkdir(parents=True, exist_ok=True)
     if a.step in ('select', 'stage-pairs', 'apply', 'undo', 'baseline') and not a.group:
         ap.error('--group is required')
-    selected_kinds = (*FOLLOWED, 'PROJECT_STATE') if a.include_project_state else FOLLOWED
+    extra_kinds: list[str] = []
+    if a.include_project_state:
+        extra_kinds.append('PROJECT_STATE')
+    if a.include_state_events:
+        extra_kinds.append('STATE_EVENT')
+    selected_kinds = (*FOLLOWED, *extra_kinds) if extra_kinds else FOLLOWED
     if a.step == 'select':
         rows = graph_rows(
             a.group,

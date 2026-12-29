@@ -1,4 +1,4 @@
-"""Provider-agnostic autonomous CLI for exporting ChatGPT, Claude, Gemini, and Muse conversations.
+"""Provider-agnostic autonomous CLI for exporting ChatGPT, Claude, Gemini, Muse, and Antigravity Remote conversations.
 
 Works identically from any AI agent harness (Antigravity, Codex, Claude Code,
 Cursor, Gemini CLI), terminal, or Windows Task Scheduler / cron. Talks over
@@ -7,15 +7,17 @@ user's real signed-in Chrome, Edge, or Brave browser — never touching cookies/
 and never triggering browser Save As dialogs.
 
 Commands:
-  python cli.py status [--site chatgpt|claude|gemini|muse|all] [--include-muse]
-  python cli.py list --site chatgpt|claude|gemini|muse [--updated-since <ISO> | --state-file <path>]
+  python cli.py status [--site chatgpt|claude|gemini|muse|antigravity|all] [--include-muse] [--include-antigravity]
+  python cli.py list --site chatgpt|claude|gemini|muse|antigravity [--updated-since <ISO> | --state-file <path>]
   python cli.py export --url <url> [--url ...] --dest <dir> [--dry-run]
-  python cli.py bulk --site chatgpt|claude|gemini|muse|all [--include-muse] --dest <export_root> [--incremental --state-file <path>]
+  python cli.py bulk --site chatgpt|claude|gemini|muse|antigravity|all [--include-muse] [--include-antigravity] --dest <export_root> [--incremental --state-file <path>]
   python cli.py stop
 
-Note: `--site all` covers background-safe sites (`chatgpt`, `claude`, `gemini`) by default so
-unattended runs never exit 4 when a visible foreground `muse.ai` tab is closed. Pass
-`--site muse` (or `--site all --include-muse`) when a visible signed-in `muse.ai` tab is open.
+Note: `--site all` covers default background-safe sites (`chatgpt`, `claude`, `gemini`) so
+unattended runs never exit 4 when optional sites (`muse.ai` or `antigravity.google.com`) are
+unused or closed. Pass `--site antigravity` (or `--site all --include-antigravity`) for cloud
+Antigravity Remote runs, and `--site muse` (or `--site all --include-muse`) when a visible
+signed-in `muse.ai` tab is open.
 
 Exit codes:
   0  Success
@@ -51,9 +53,10 @@ CHATGPT_URL_RE = re.compile(r"https?://(?:www\.)?(?:chatgpt\.com|chat\.openai\.c
 CLAUDE_URL_RE = re.compile(r"https?://(?:www\.)?claude\.ai/chat/([0-9a-fA-F-]+)")
 GEMINI_URL_RE = re.compile(r"https?://gemini\.google\.com/(?:u/\d+/)?(?:app|gem/[^/]+)/([0-9a-zA-Z_-]+)")
 MUSE_URL_RE = re.compile(r"https?://(?:www\.)?muse\.ai/thread/([0-9a-fA-F-]{36})")
+ANTIGRAVITY_URL_RE = re.compile(r"https?://antigravity\.google\.com/(?:u/\d+/)?remote/(?:c/)?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
 
 BACKGROUND_SITES = ("chatgpt", "claude", "gemini")
-ALL_SITES = ("chatgpt", "claude", "gemini", "muse")
+ALL_SITES = ("chatgpt", "claude", "gemini", "muse", "antigravity")
 
 DEFAULT_PACE = {
     "chatgpt": {"gap": 10000, "floor": 10000, "jitter": 5000, "slowOn429": True},
@@ -61,6 +64,7 @@ DEFAULT_PACE = {
     "gemini": {"gap": 2500, "floor": 2500, "jitter": 1000, "slowOn429": True},
     # Muse: one gateway socket to the account's own VM; a short gap is gentle enough (15 sessions in ~12s observed).
     "muse": {"gap": 1500, "floor": 1500, "jitter": 500, "slowOn429": True},
+    "antigravity": {"gap": 1500, "floor": 1500, "jitter": 500, "slowOn429": True},
 }
 
 
@@ -97,7 +101,10 @@ def parse_chat_url(url: str) -> tuple[str, str]:
     m = MUSE_URL_RE.search(url)
     if m:
         return "muse", m.group(1).lower()
-    raise ValueError(f"unrecognized chat URL (expected chatgpt.com/c/<id>, claude.ai/chat/<id>, gemini.google.com/app/<id>, or muse.ai/thread/<id>): {url}")
+    m = ANTIGRAVITY_URL_RE.search(url)
+    if m:
+        return "antigravity", m.group(1).lower()
+    raise ValueError(f"unrecognized chat URL (expected chatgpt.com/c/<id>, claude.ai/chat/<id>, gemini.google.com/app/<id>, muse.ai/thread/<id>, or antigravity.google.com/remote/<uuid>): {url}")
 
 
 class BridgeClient:
@@ -379,7 +386,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 3
 
     if args.site == "all":
-        sites = list(ALL_SITES if getattr(args, "include_muse", False) else BACKGROUND_SITES)
+        sites = list(BACKGROUND_SITES)
+        if getattr(args, "include_muse", False):
+            sites.append("muse")
+        if getattr(args, "include_antigravity", False):
+            sites.append("antigravity")
     else:
         sites = [args.site]
     results = []
@@ -519,7 +530,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             for it in items:
                 if not it["name"]:
                     title = by_id.get(it["id"], {}).get("title")
-                    prefix = {"chatgpt": "chatgpt-", "gemini": "gemini-", "muse": "muse-"}.get(site, "")
+                    prefix = {"chatgpt": "chatgpt-", "gemini": "gemini-", "muse": "muse-", "antigravity": "antigravity-"}.get(site, "")
                     it["name"] = f"{prefix}{kebab(title)}-{it['id'][:8]}"
             if args.dry_run:
                 all_rows.extend(dry)
@@ -734,7 +745,11 @@ def cmd_bulk(args: argparse.Namespace) -> int:
     inventory_path = Path(args.inventory).resolve() if args.inventory else (export_root / "inventory.json")
 
     if args.site == "all":
-        sites = list(ALL_SITES if getattr(args, "include_muse", False) else BACKGROUND_SITES)
+        sites = list(BACKGROUND_SITES)
+        if getattr(args, "include_muse", False):
+            sites.append("muse")
+        if getattr(args, "include_antigravity", False):
+            sites.append("antigravity")
     else:
         sites = [args.site]
 
@@ -990,21 +1005,22 @@ def cmd_stop(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", "") or "").lower().replace("_", "").replace("-", "") != "utf8":
         sys.stdout.reconfigure(encoding="utf-8", errors=getattr(sys.stdout, "errors", None))
-    parser = argparse.ArgumentParser(description="Autonomous provider-agnostic ChatGPT, Claude, Gemini, and Muse chat exporter.")
+    parser = argparse.ArgumentParser(description="Autonomous provider-agnostic ChatGPT, Claude, Gemini, Muse, and Antigravity Remote chat exporter.")
     parser.add_argument("--incognito", action="store_true", help="Use only an already-open private window; never fall back to the normal account")
     parser.add_argument("--state-dir", help="Override bridge state directory")
     parser.add_argument("--browser", choices=("auto", "chrome", "chromium", "edge", "brave"), default="auto")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_st = sub.add_parser("status", help="Check bridge connectivity and site sign-in state")
-    p_st.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse", "all"), default="all")
+    p_st.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse", "antigravity", "all"), default="all")
     p_st.add_argument("--include-muse", action="store_true", help="Include foreground-tab muse.ai when --site all")
+    p_st.add_argument("--include-antigravity", action="store_true", help="Include antigravity.google.com Remote Agents when --site all")
     p_st.add_argument("--no-open", action="store_true", help="Do not open a background tab if none is open")
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
 
-    p_ls = sub.add_parser("list", help="Enumerate chats on ChatGPT, Claude, Gemini, or Muse")
-    p_ls.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse"), required=True)
+    p_ls = sub.add_parser("list", help="Enumerate chats on ChatGPT, Claude, Gemini, Muse, or Antigravity Remote")
+    p_ls.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse", "antigravity"), required=True)
     p_ls.add_argument("--updated-since", help="ISO UTC timestamp filter")
     p_ls.add_argument("--state-file", help="Read next_updated_since from a state JSON file")
     p_ls.add_argument("--skip-dir", help="Skip 8-char IDs already exported under this directory")
@@ -1014,8 +1030,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ls.set_defaults(func=cmd_list)
 
     p_ex = sub.add_parser("export", help="Export specific chat URLs or IDs")
-    p_ex.add_argument("--url", action="append", help="Chat URL (chatgpt.com/c/..., claude.ai/chat/..., gemini.google.com/app/..., or muse.ai/thread/...; Muse main chat: --site muse --id <session uuid>)")
-    p_ex.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse"), help="Site when passing --id")
+    p_ex.add_argument("--url", action="append", help="Chat URL (chatgpt.com/c/..., claude.ai/chat/..., gemini.google.com/app/..., muse.ai/thread/..., or antigravity.google.com/remote/<uuid>; Muse main chat: --site muse --id <session uuid>)")
+    p_ex.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse", "antigravity"), help="Site when passing --id")
     p_ex.add_argument("--id", action="append", help="Conversation ID (requires --site)")
     p_ex.add_argument("--dest", required=True, help="Destination directory for exported JSON and companions")
     p_ex.add_argument("--name", help="Explicit file stem (single-chat export only)")
@@ -1027,8 +1043,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ex.set_defaults(func=cmd_export)
 
     p_bk = sub.add_parser("bulk", help="Run whole-account or incremental export with streaming writes")
-    p_bk.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse", "all"), default="all")
+    p_bk.add_argument("--site", choices=("chatgpt", "claude", "gemini", "muse", "antigravity", "all"), default="all")
     p_bk.add_argument("--include-muse", action="store_true", help="Include foreground-tab muse.ai when --site all")
+    p_bk.add_argument("--include-antigravity", action="store_true", help="Include antigravity.google.com Remote Agents when --site all")
     p_bk.add_argument("--dest", required=True, help="Export root directory (writes to <dest>/_incoming then sorts)")
     p_bk.add_argument("--inventory", help="Inventory output path (default <dest>/inventory.json)")
     p_bk.add_argument("--incremental", action="store_true", help="Pull only chats updated after state file timestamp")

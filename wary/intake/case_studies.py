@@ -206,8 +206,10 @@ def extraction_worker_request(content: str) -> bool:
 def antigravity_worker_kind(step: dict) -> str | None:
     """Recognize a native subagent start or a machine request, before admission or hook binding."""
     if step.get('type') != 'USER_INPUT':
-        if step.get('type') == 'SYSTEM_MESSAGE' and '<wary-delivery>' in str(step.get('content') or ''):
-            return None
+        if step.get('type') == 'SYSTEM_MESSAGE':
+            raw_sys = str(step.get('content') or '')
+            if '<wary-delivery>' in raw_sys or not raw_sys.strip():
+                return None
         return 'subagent' if step.get('step_index') == 0 else None
     content = step.get('content')
     if not isinstance(content, str):
@@ -400,6 +402,9 @@ def read_source(path: Path, admission: dict | None = None) -> dict:
         ref = source_ref_for(str(path), provider, session)
         if ref and personal_sources.native_key(ref, session) in blocked:
             raise _AdmissionWithdrawn('admission withdrawn')
+    def chat_export_provider(source_name: object) -> str:
+        low = str(source_name or '').strip().lower()
+        return 'antigravity-remote' if low == 'antigravity' else low
 
     if admission:
         kind = admission['kind']
@@ -409,7 +414,7 @@ def read_source(path: Path, admission: dict | None = None) -> dict:
         if kind in ('ChatGPT data export', 'Claude data export') and raw.lstrip().startswith('['):
             _, conv = personal_sources._select_export_conversation(raw, kind=kind, conversation_id=session)
             raw = json.dumps(conv, ensure_ascii=False)
-        provider = (json.loads(raw)['conversation']['source'].lower() if kind == 'Chat export' else
+        provider = (chat_export_provider(json.loads(raw)['conversation']['source']) if kind == 'Chat export' else
                     {'Codex session': 'codex', 'Claude Code session': 'claude-code',
                      'Antigravity session': 'antigravity', 'Gemini CLI session': 'gemini-cli',
                      'ChatGPT data export': 'chatgpt-export', 'Claude data export': 'claude-export'}[kind])
@@ -449,7 +454,7 @@ def read_source(path: Path, admission: dict | None = None) -> dict:
     else:
         chat = json.loads(raw)
         if isinstance(chat, dict) and isinstance(chat.get('conversation'), dict):
-            provider = chat['conversation']['source'].lower()
+            provider = chat_export_provider(chat['conversation']['source'])
             session = chat['conversation']['id']
             verify_identity(provider, session)
             messages = chat_export_sources.extract_messages(chat)
@@ -633,7 +638,7 @@ def admission_status(provider: str, subagent: bool = False, headless_extractor: 
     if provider == 'claude-code':
         return dict(admitted=True, category='claude-code-session',
                     rule='Configured local Claude Code session source')
-    if provider in ('chatgpt', 'claude', 'gemini', 'muse', 'grok'):
+    if provider in ('chatgpt', 'claude', 'gemini', 'muse', 'grok', 'antigravity-remote'):
         return dict(admitted=True, category='chat-export',
                     rule='Exported chat archive')
     if provider == 'gemini-cli':
@@ -1090,8 +1095,8 @@ def discover_candidate_paths(
 
 def source_ref_for(path_str: str | None, provider: str, session_id: str | None) -> str | None:
     """Resolve the canonical Wary Engine `ref` (`codex:...`, `claude-code:...`, `antigravity:...`,
-    `chatgpt-native:...`, `claude-web:...`, `gemini-web:...`, `muse-web:...`, `grok-web:...`,
-    `chatgpt-export:...`, `claude-export:...`, `gemini-cli:...`) for a source path and session ID."""
+    `antigravity-remote:...`, `chatgpt-native:...`, `claude-web:...`, `gemini-web:...`, `muse-web:...`,
+    `grok-web:...`, `chatgpt-export:...`, `claude-export:...`, `gemini-cli:...`) for a source path and session ID."""
     if not session_id:
         return None
     if provider == 'claude-code':
@@ -1108,6 +1113,8 @@ def source_ref_for(path_str: str | None, provider: str, session_id: str | None) 
         return f'grok-web:{session_id}'
     if provider == 'antigravity':
         return f'antigravity:{session_id}'
+    if provider == 'antigravity-remote':
+        return f'antigravity-remote:{session_id}'
     if provider == 'codex' and path_str:
         p = Path(path_str)
         parts = p.parts
@@ -1219,22 +1226,88 @@ def match_turn_receipts(target_session_id: str | None, message_id: str | None, q
     return matched
 
 
+_POSITIVE_RESONANCE_PHRASES: tuple[str, ...] = (
+    'i like that',
+    'high value',
+    'great insight',
+    'music to my ears',
+    'glad i called',
+    'you did good',
+    'good looks',
+    'good man',
+    'heads up change',
+    'heads up play',
+    'nailed it',
+    'spot on',
+    'let it be so',
+    'love that',
+    'well aligned',
+    'nice one',
+    'clean improvement',
+    'beauty',
+    'ideal',
+)
+_POSITIVE_RESONANCE_RE = re.compile(
+    r'\b(?:' + '|'.join(re.escape(p).replace(r'\ ', r'\s+') for p in _POSITIVE_RESONANCE_PHRASES) + r')\b',
+    re.IGNORECASE,
+)
+_POSITIVE_RESONANCE_EMOJIS: tuple[str, ...] = (
+    '🤜🤛', '🤙', '🍻', '🥂', '🔥', '🎯', '👏', '🙌', '💯', '🎉', '❤️', '😂', '🤣',
+)
+_NEGATIVE_REACTION_EMOJIS: tuple[str, ...] = (
+    '😅', '😓', '😳', '😪', '😬', '👎', '😒', '🙄',
+)
+_CLAUSE_NEGATION_RE = re.compile(
+    r"\b(?:not|never|hardly|scarcely|far\s+from|isn'?t|wasn'?t|aren'?t|don'?t|doesn'?t|didn'?t|"
+    r"wouldn'?t|shouldn'?t|couldn'?t)\b"
+    r"(?:\s+(?:really|quite|very|so|at\s+all|an?|the|think(?:\s+(?:it|that|you))?|feel(?:\s+like)?)){0,4}\s*$",
+    re.IGNORECASE,
+)
+_USER_STATED_NEGATIVE_MEANING_RE = re.compile(
+    r'\b(?:negative|sarcas\w*|ironic\w*|criti\w*|reject\w*|not\s+(?:a\s+)?(?:positive|praise|resonance|compliment)|'
+    r'no\s+(?:praise|resonance|compliment)|non[- ]?positive)\b',
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_positive_cue(text: str) -> bool:
+    """True when any word-bounded positive resonance cue appears without local clause negation."""
+    for match in _POSITIVE_RESONANCE_RE.finditer(text):
+        window_start = max(0, match.start() - 56)
+        prefix = text[window_start:match.start()]
+        # Restrict negation lookback to the current clause.
+        clause_prefix = re.split(r'[.!?;:\n,]', prefix)[-1]
+        if not _CLAUSE_NEGATION_RE.search(clause_prefix):
+            return True
+    return False
+
+
 def classify_observation_act(observation: dict) -> tuple[str, str | None]:
     """Deterministically map an observation's classifications and reaction to a Layer 1 user-authored edge kind
     (`CORRECTION`, `RESONANCE`, `REACTION`, `REQUIREMENT`, or `PREFERENCE`) and optional reaction valence."""
     cls_tokens = ' | '.join(str(x).lower() for x in (observation.get('classifications') or []))
     rx = observation.get('reaction') if isinstance(observation.get('reaction'), dict) else None
     rx_expr = str((rx or {}).get('expression') or '').lower()
+    rx_meaning = str((rx or {}).get('meaning') or '').lower()
+    rx_user_stated_positive = (
+        str((rx or {}).get('meaning_basis') or '').lower() == 'user_stated'
+        and any(w in rx_meaning for w in ('resonance', 'praise', 'compliment', 'positive'))
+        and not bool(_USER_STATED_NEGATIVE_MEANING_RE.search(rx_meaning))
+    )
 
     is_correction = any(
         w in cls_tokens
         for w in ('correction', 'mission drift', 'mission-drift', 'priority inversion', 'unsupported interpretation')
     )
-    is_positive_endorsement = (
-        'success' in cls_tokens
-        or any(p in rx_expr for p in ('i like that', 'high value', 'great insight', 'music to my ears', 'glad i called', 'you did good'))
+    has_neg_emoji = any(e in rx_expr for e in _NEGATIVE_REACTION_EMOJIS)
+    has_pos_emoji = any(e in rx_expr for e in _POSITIVE_RESONANCE_EMOJIS) and not has_neg_emoji
+    expr_is_resonance = (
+        (not has_neg_emoji and _has_unnegated_positive_cue(rx_expr))
+        or has_pos_emoji
     )
-    if is_correction and not ('success' in cls_tokens and not any(w in cls_tokens for w in ('correction', 'failure'))):
+    has_positive_class = 'success' in cls_tokens or 'resonance' in cls_tokens
+    is_positive_endorsement = has_positive_class or expr_is_resonance or rx_user_stated_positive
+    if is_correction and not (has_positive_class and not any(w in cls_tokens for w in ('correction', 'failure'))):
         return 'CORRECTION', 'negative' if rx else None
     if is_positive_endorsement:
         return 'RESONANCE', 'positive'

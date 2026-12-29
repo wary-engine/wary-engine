@@ -1,6 +1,6 @@
 // MV3 Service Worker for Wary Chat Export Bridge.
 // Connects to the local Native Messaging host ("dev.wary.chat_export") and executes
-// exporter scripts strictly inside signed-in chatgpt.com, claude.ai, gemini.google.com, or muse.ai tabs.
+// exporter scripts strictly inside signed-in chatgpt.com, claude.ai, gemini.google.com, muse.ai, or antigravity.google.com tabs.
 
 const HOST_NAME = 'dev.wary.chat_export';
 const SITES = {
@@ -24,6 +24,11 @@ const SITES = {
     patterns: ['https://muse.ai/*'],
     exporterFile: 'exporters/muse.js',
     needsVisible: true,
+  },
+  antigravity: {
+    url: 'https://antigravity.google.com/remote',
+    patterns: ['https://antigravity.google.com/*'],
+    exporterFile: 'exporters/antigravity.js',
   },
 };
 
@@ -309,6 +314,7 @@ async function handleRpc(method, params = {}) {
     const claudeTabs = await chrome.tabs.query({ url: SITES.claude.patterns });
     const geminiTabs = await chrome.tabs.query({ url: SITES.gemini.patterns });
     const museTabs = await chrome.tabs.query({ url: SITES.muse.patterns });
+    const agTabs = await chrome.tabs.query({ url: SITES.antigravity.patterns });
     const incognitoAllowed = await isIncognitoAllowed();
     return {
       browser_context_selection: true,
@@ -316,7 +322,7 @@ async function handleRpc(method, params = {}) {
       incognito_allowed: incognitoAllowed,
       extension_id: chrome.runtime.id,
       version: chrome.runtime.getManifest().version,
-      open_tabs: { chatgpt: gptTabs.length, claude: claudeTabs.length, gemini: geminiTabs.length, muse: museTabs.length },
+      open_tabs: { chatgpt: gptTabs.length, claude: claudeTabs.length, gemini: geminiTabs.length, muse: museTabs.length, antigravity: agTabs.length },
       active_jobs: [...jobTabs.keys()],
     };
   }

@@ -1,8 +1,39 @@
 # Changelog
 
-All notable public changes to **Wary Engine** are recorded here. Wary Engine follows [Semantic Versioning](docs/VERSIONING.md); prerelease builds (`v1.0.0-alpha.NN` / PEP 440 `1.0.0aNN`) target the stable `v1.0.0` release.
+All notable public changes to **Wary Engine** are recorded here. Wary Engine follows [Semantic Versioning](docs/VERSIONING.md); prerelease builds (`v1.0.0-alpha.NN` / `v1.0.0-rc.N`, PEP 440 `1.0.0aNN` / `1.0.0rcN`) target the stable `v1.0.0` release.
 
 Full release artifacts and per-file SHA-256 manifests (`PACKAGE-SHA256.json`) are published on [GitHub Releases](https://github.com/wary-engine/wary-engine/releases).
+
+## [v1.0.0] (`1.0.0`) - 2026-12-29
+
+First stable **Wary Engine V1 Core** release (includes all `v1.0.0-rc.1` updates below, which remained internal-only and were superseded by `v1.0.0`).
+
+- **Compact MCP claim payloads:**
+  - `search_claims` and `get_node_claims` now return compact default payloads (trimming verbose internal extraction/UUID receipt metadata and capping inline quotes at `360` chars, with opt-in `verbose=True` for full receipts while keeping internal `hook_retrieve`, librarian, and inquiry callers on full fields), lowering multi-turn prompt tokens `9-21%` while improving multi-hop `StateMemBench` accuracy.
+- **Opt-in clean-room `resonance` lens (`RS` prefix, `RESONANCE` kind):**
+  - Captures genuine positive reactions, including understated praise (`"good looks"`, `"good man"`, `"ideal"`, `"beauty"`, `"heads up change"`) and positive reaction emojis while filtering out ironic/negative emojis, routine sign-offs, and negated or hypothetical lookalikes, feeding `brief_wins` and `wary case-studies`.
+  - Off by default (`extract.lenses: []`); opt in via `config/wary.yaml` (`extract.lenses: [..., resonance]`, `llm.roles.resonance`), `WARY_LENSES`, or `wary ingest-live prepare --lenses resonance`. Writes `wary-record` with `wary_lens='resonance'` under its isolated `resonance` identity family, and registers `wary-resonance` in `records.SERVED` and `SIDE_CONTRACTS`.
+- **Full `StateMemBench` (`n = 322`), live V1 benchmarks & contract docs:**
+  - Updated `docs/BENCHMARKS.md` with full 5-model `StateMemBench` (`n = 322`, `6,440` evaluations across Anthropic, OpenAI, Google, and open local models, `27/27` quiet controls, `322/322` graph completeness), 3-lab diminishing-returns escalation cascades, unmodified live V1 40-turn hook replay, and deterministic zero-trust contract tables.
+  - Updated `docs/RECORD-CONTRACT.md` and `wary-util-add-lens` with `resonance` (`RS` prefix) and `LENS_KINDS` parity.
+- **Upgrade notes:** Stop any running `wary serve` process before upgrading on Windows (`Stop-ScheduledTask -TaskName "Wary Services"` and confirm no `wary.exe` remains locked), install `"wary-engine[local]==1.0.0"` (or `"dist/wary_engine-1.0.0-py3-none-any.whl[local]"` from `Wary-v1.0.0.zip`), confirm `wary --version` prints `wary 1.0.0`, run `wary setup --install-skills` and `wary connect --register-hook` (`wary connect --client antigravity` on Antigravity), and restart services with `wary database autostart`.
+
+## [v1.0.0-rc.1] (`1.0.0rc1`) - 2026-12-27 (internal-only; superseded by `v1.0.0`)
+
+- **Antigravity hook fidelity & Remote cloud chat export:**
+  - Delivered Antigravity turn-time recall receipts via native `metadata.user_markdown` by default (sending only `<wary-memory>` to the model so thought summaries stay clean; `WARY_ANTIGRAVITY_DELIVERY=envelope` restores the legacy envelope) and neutralized delivery-envelope phrasing.
+  - Preserved unanswered queued Antigravity `USER_INPUT` turns across trailing `GENERIC` / `SYSTEM_MESSAGE` steps and added opt-in prompt-free hook diagnostics (`WARY_ANTIGRAVITY_HOOK_TRACE=1`).
+  - Added the Antigravity Remote (`antigravity.google.com/remote`) browser chat-export adapter (`tools/chat-export/antigravity.js`, extension/CLI wiring, `antigravity-remote:` prefix/intake/recurring parity, jspb wire payload handling, and resource-prefixed cloud UUID normalization).
+- **Opt-in `state` lens, extraction quality & recall parity:**
+  - Added the opt-in clean-room `state` extraction lens (`STATE_EVENT` / `ST` prefix, `extract.lenses` / `llm.roles.state` config, Stage-4 Scrub `related_entity` handling, Antigravity quote-block gating, and `wary-util-add-lens` skill roster parity) and included `STATE_EVENT` in `NODE_HOP_KINDS` and `node_reads.DEFAULT_KINDS`.
+  - Prevented URL, file-URI, deliverable-list, and prose `Software` node-name bloat across lens extraction, link extraction, and record normalization; aligned `layer_standing.SUBJECT_TYPES` with canonical `records.SUBJECT_TYPES`; and preserved named household holders while guarding unstated brands in `world` lens `OWNS` claims.
+- **Live capture, reconciliation & backup reliability:**
+  - `wary ingest-live` now freezes approved source bytes into `source-snapshots/` before admission, preserves Antigravity session UUID titles, allows additive `native_model` metadata, and fails fast on provenance mismatch.
+  - Isolated batch witness conflicts in `wary reconcile` so sibling packets continue cleanly and added reversible `wary reconcile archive-errors` for process-error triage without touching completed proposals or held runs.
+  - Optimized `python -m wary.graph.backup` to avoid crawling the full `data/` tree when checking uncommitted planned revisions.
+- **Documentation & onboarding collateral:**
+  - Simplified `Wary-Quick-Reference.pdf`, aligned web-guided install prompts to `https://waryengine.com/install.md`, and tightened neutral user-confirmation phrasing across install guides and onboarding skills.
+- **Upgrade notes:** Stop any running `wary serve` process before upgrading on Windows (`Stop-ScheduledTask -TaskName "Wary Services"` and confirm no `wary.exe` remains locked), install `"wary-engine[local]==1.0.0rc1"` (or `"dist/wary_engine-1.0.0rc1-py3-none-any.whl[local]"` from `Wary-v1.0.0-rc.1.zip`), confirm `wary --version` prints `wary 1.0.0rc1`, run `wary setup --install-skills` and `wary connect --register-hook` (`wary connect --client antigravity` on Antigravity), and restart services with `wary database autostart`.
 
 ## [v1.0.0-alpha.58] (`1.0.0a58`) - 2026-12-22
 

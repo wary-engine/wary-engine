@@ -46,7 +46,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 import uuid
 
 if not __package__:
@@ -150,6 +150,112 @@ def unread_path() -> Path:
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+URL_DISPLAY_TITLE_MAX = 70
+_SHAREPOINT_ROUTE_SEG_RE = re.compile(r'^:[a-z]:$', re.IGNORECASE)
+_SHAREPOINT_MODE_SEGS = frozenset({'r', 's', 'g', 'u', 't'})
+_GENERIC_URL_TAILS = frozenset({
+    'index.html', 'index.htm', 'index.md', 'default.aspx', 'allitems.aspx', 'dispform.aspx',
+    'editform.aspx', 'view', 'edit', 'download', 'raw', 'blob', 'tree', 'home',
+    'readme.md', 'readme.txt', 'readme.rst', 'readme', 'skill.md', 'agents.md',
+    'package.json', 'pyproject.toml', 'manifest.json', 'changelog.md', 'license.md', 'license',
+})
+_GENERIC_URL_PARENTS = frozenset({
+    'blob', 'tree', 'raw', 'main', 'master', 'head', 'src', 'docs', 'doc', 'skills',
+})
+_URL_DOC_EXT_RE = re.compile(
+    r'(\.(?:pdf|docx?|pptx?|xlsx?|csv|tsv|md|txt|rst|html?|json|jsonl|ya?ml|xml|py|js|ts|ps1|sh|zip|tar|gz|png|jpe?g|webp|svg))$',
+    re.IGNORECASE,
+)
+_HEX_OR_UUID_SEG_RE = re.compile(
+    r'^(?:[0-9a-f]{24,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{8,12})$',
+    re.IGNORECASE,
+)
+_READABLE_SLUG_RE = re.compile(r'^[a-z0-9]+(?:[-_][a-z0-9]+){2,}$', re.IGNORECASE)
+
+
+def _is_opaque_url_segment(seg: str) -> bool:
+    if not seg or ' ' in seg or _URL_DOC_EXT_RE.search(seg):
+        return False
+    if _HEX_OR_UUID_SEG_RE.fullmatch(seg):
+        return True
+    if len(seg) < 28:
+        return False
+    if ':' in seg or '@' in seg:
+        return True
+    if _READABLE_SLUG_RE.fullmatch(seg):
+        return False
+    return (
+        any(ch.isdigit() for ch in seg)
+        or ('-' not in seg and '_' not in seg and any(ch.isupper() for ch in seg) and any(ch.islower() for ch in seg))
+    )
+
+
+def _truncate_display(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[: max(1, limit - 1)].rstrip(' ,;:/-_—–')
+    return (cut or text[: max(1, limit - 1)]) + '…'
+
+
+def url_display_title(url: str, *, max_len: int = URL_DISPLAY_TITLE_MAX) -> str:
+    """Derive a clean, bounded Artifact display title from a URL without changing its canonical key or wary_url."""
+    raw = ' '.join(str(url or '').split()).strip()
+    if not raw:
+        return ''
+    limit = max(16, int(max_len))
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return _truncate_display(raw, limit)
+    if (parsed.scheme or '').lower() not in ('http', 'https') or not parsed.hostname:
+        return _truncate_display(raw, limit)
+    host = parsed.hostname.lower().strip('.').removeprefix('www.')
+    if not host:
+        return _truncate_display(raw, limit)
+    raw_segs = [
+        ' '.join(unquote(seg).split()).strip()
+        for seg in (parsed.path or '').split('/')
+        if seg
+    ]
+    segs = [seg for seg in raw_segs if seg]
+    # Strip SharePoint / OneDrive sharing prefix tokens (e.g. /:p:/r/sites/...).
+    if len(segs) >= 2 and _SHAREPOINT_ROUTE_SEG_RE.fullmatch(segs[0]):
+        segs = segs[1:]
+        if len(segs) >= 2 and segs[0].lower() in _SHAREPOINT_MODE_SEGS:
+            segs = segs[1:]
+    if not segs:
+        return _truncate_display(host, limit)
+
+    last = segs[-1]
+    ext_match = _URL_DOC_EXT_RE.search(last)
+    is_opaque_last = _is_opaque_url_segment(last)
+    is_readable_doc = (bool(ext_match) or ' ' in last) and not is_opaque_last
+
+    if last.lower() in _GENERIC_URL_TAILS and len(segs) >= 2:
+        parent = next((seg for seg in reversed(segs[:-1]) if seg.lower() not in _GENERIC_URL_PARENTS), segs[-2])
+        candidate = f'{host} — {parent}/{last}'
+    elif is_readable_doc:
+        candidate = f'{host} — {last}'
+        if len(candidate) > limit and ext_match:
+            ext = ext_match.group(1)
+            prefix = f'{host} — '
+            stem = last[: -len(ext)]
+            avail = limit - len(prefix) - len(ext) - 1
+            if avail >= 6:
+                trimmed = stem[:avail].rstrip(' ,;:/-_—–')
+                return f'{prefix}{trimmed or stem[:avail]}…{ext}'
+    else:
+        tail = list(segs[-3:])
+        candidate = f'{host}/{"/".join(tail)}'
+        if len(candidate) > limit:
+            compact = [
+                (seg[:8].rstrip(' ,;:/-_—–') + '…') if (len(seg) > 16 and _is_opaque_url_segment(seg)) else seg
+                for seg in tail
+            ]
+            candidate = f'{host}/{"/".join(compact)}'
+    return _truncate_display(candidate, limit)
 
 
 def canonical(url: str) -> str:
@@ -1746,7 +1852,11 @@ async def project(run: Path, group: str, refs: list[str] | None = None) -> dict:
             save, o = result['save'], result['output']
             if save.get('project') is None:
                 save = dict(save, project=await project_hint(save['ref']))
-            title = (o or {}).get('title') or save['canonical']
+            raw_title = ((o or {}).get('title') or '').strip()
+            if raw_title.lower().startswith(('http://', 'https://')):
+                title = url_display_title(raw_title)
+            else:
+                title = raw_title or url_display_title(save['canonical'])
             work = await entity(
                 ident('entity', 'url', save['canonical']), title, 'Artifact', wary_scope='shared',
                 wary_url=save['canonical'],

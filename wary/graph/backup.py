@@ -632,10 +632,11 @@ def find_artifacts(revisions: set, *, prior_manifests=None, runs=(), optional_re
             break
         if path in seen_fast:
             continue
-        # These are the graph exports produced by this module, not accepted
-        # record artifacts. They can be gigabytes each, including this backup's
+        # These are the graph exports produced by this module (including nested
+        # nightly follow-on backups under data/runs/), not accepted record
+        # artifacts. They can be gigabytes each, including this backup's
         # just-written graph.json, so do not load them during artifact lookup.
-        if path.name == 'graph.json' and path.parent.parent == ROOT / 'data/backups':
+        if path.name == 'graph.json':
             continue
         _inspect_candidate(path)
     return found
@@ -818,19 +819,22 @@ def backup(group: str, out: Path, registry: Path | None = None, *, reuse_if_curr
             return _backup_locked(group, out, registry, runs=runs)
         from wary.graph.backup_retention import find_reusable_backup
 
-        _preflight_checkpoint_artifacts(group, runs=runs)
+        preflight_artifacts = _preflight_checkpoint_artifacts(group, runs=runs)
         boundary, graph = _live_boundary(group, registry)
         decision = find_reusable_backup(exclusion.parent, group, live_boundary=boundary,
                                         max_age_hours=max_age_hours, require_sha_verify=True)
         if decision['reusable']:
             return dict(reused=True, backup=decision['candidate'], reuse_check=decision)
-        return dict(_backup_locked(group, out, registry, graph=graph, runs=runs),
+        return dict(_backup_locked(group, out, registry, graph=graph, runs=runs,
+                                   preflight_artifacts=preflight_artifacts),
                     reused=False, reuse_check=decision)
 
 
-def _backup_locked(group: str, out: Path, registry: Path, *, graph=None, runs=()) -> dict:
+def _backup_locked(group: str, out: Path, registry: Path, *, graph=None, runs=(),
+                   preflight_artifacts: dict | None = None) -> dict:
     runs = tuple(runs)
-    preflight_artifacts = _preflight_checkpoint_artifacts(group, runs=runs) if graph is None else {}
+    if preflight_artifacts is None:
+        preflight_artifacts = _preflight_checkpoint_artifacts(group, runs=runs) if graph is None else {}
     _progress('backup', 'started')
     projection = projection_path(group) / 'projected.jsonl'
     out = ordinary(Path(out))
@@ -887,11 +891,19 @@ def _backup_locked(group: str, out: Path, registry: Path, *, graph=None, runs=()
                 if boundary_rel in files else None)
     waived = boundary['revisions'] if boundary is not None else frozenset()
     revisions = {r['revision'] for r in log_rows} | {p[owner.prop('revision')] for p in edges if p.get(owner.prop('revision'))}
+    committed_revisions = {r['revision'] for r in log_rows if r.get('status') == 'committed'} | {
+        p[owner.prop('revision')] for p in edges
+        if p.get(owner.prop('revision')) and p.get(owner.prop('committed'))
+    }
     artifacts = {rev: path for rev, path in preflight_artifacts.items() if rev in revisions}
     remaining = revisions - set(artifacts)
     if remaining:
-        unwaived_remaining = {r for r in remaining if r not in waived}
-        optional_remaining = {r for r in remaining if r in waived}
+        # Only committed, unwaived revisions are required by require_complete();
+        # waived and uncommitted (e.g. historical planned-only) revisions are
+        # still collected opportunistically from prior backups and --run dirs
+        # without forcing a full ROOT/data crawl when absent.
+        unwaived_remaining = {r for r in remaining if r in committed_revisions and r not in waived}
+        optional_remaining = remaining - unwaived_remaining
         artifacts.update(find_artifacts(unwaived_remaining, runs=runs, optional_revisions=optional_remaining))
     for revision, path in artifacts.items():
         write(out / 'artifacts' / f'{revision}.json', extended(path).read_bytes(), files, out)
@@ -930,10 +942,6 @@ def _backup_locked(group: str, out: Path, registry: Path, *, graph=None, runs=()
                                                            for r in revisions)), relation_rows=len(relation_rows),
         relation_files=relation_files, feedback=feedback, files=files)
     if boundary is not None:
-        committed_revisions = {r['revision'] for r in log_rows if r.get('status') == 'committed'} | {
-            p[owner.prop('revision')] for p in edges
-            if p.get(owner.prop('revision')) and p.get(owner.prop('committed'))
-        }
         waived_missing = [r for r in committed_revisions if _HEX64.fullmatch(r) and r not in artifacts and r in waived]
         manifest['artifact_archive_boundary'] = dict(
             file=boundary_rel,

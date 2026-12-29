@@ -274,7 +274,7 @@ def published_node(alias, group='$group'):
             f"((_wary_pub_rev.wary_committed IS NULL AND _wary_pub_rev.wary_screen_status IS NULL) OR "
             f"(_wary_pub_rev.wary_committed=true AND _wary_pub_rev.wary_screen_status IN ['screen_passed','sanitized_note'])) }})))"))
 
-DEFAULT_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT')
+DEFAULT_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT', 'STATE_EVENT')
 ORDERING = 'source valid_at DESC, nulls last, edge UUID ASC; not authority or relevance'
 
 # Return native domain properties without pulling the potentially enormous

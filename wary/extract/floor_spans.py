@@ -22,6 +22,10 @@ _ASSISTANT_LABELS = frozenset({
 _BLOCKQUOTE_RE = re.compile(r'^\s*>')
 _DIVIDER_RE = re.compile(r'^\s*[-_=*]{3,}\s*$')
 _ORIGINAL_MSG_RE = re.compile(r'^\s*-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}\s*$', re.IGNORECASE)
+_ANTIGRAVITY_QUOTE_RE = re.compile(
+    r'^\s*@\[[^\]]+\]\s+is\s+a\s+\[(?:Text Block|Quote)\]\s*:\s*$',
+    re.IGNORECASE,
+)
 
 
 def _is_owner_label(label: str) -> bool:
@@ -65,6 +69,7 @@ def split(text: str) -> list[dict]:
     offset = 0
     in_attached = False
     in_forwarded = False
+    in_antigravity_quote = False
     header_run = 0
     header_saw_dated_or_from = False
     header_saw_owner_from = False
@@ -84,6 +89,9 @@ def split(text: str) -> list[dict]:
             holder, reason = 'attached', 'attached_material'
             if _ATTACH_END_RE.match(stripped):
                 in_attached = False
+        elif in_antigravity_quote or _ANTIGRAVITY_QUOTE_RE.match(stripped):
+            in_antigravity_quote = True
+            holder, reason = 'third_party', 'antigravity_quote'
         elif _ORIGINAL_MSG_RE.match(stripped):
             in_forwarded = True
             header_run = 0

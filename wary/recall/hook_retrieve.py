@@ -164,7 +164,7 @@ async def retrieve(url: str, texts: list[str], gate: bool=False, recent: int=0, 
             async def one_search(number: int, text: str, stage: str) -> dict:
                 project = projects[number] if projects and number < len(projects) else None
                 start = time.perf_counter()
-                arguments = dict(query=text, limit=limit, **claim_cut, **order)
+                arguments = dict(query=text, limit=limit, verbose=True, **claim_cut, **order)
                 grouped = None
                 if _override('GROUP_ASSERTIONS', GROUP_ASSERTIONS):
                     try:
@@ -338,7 +338,7 @@ def kept_nodes(url: str, kept: list[dict]) -> dict:
 # mega-hubs/hygiene and re-judged in Pass 2 before anything enters context.
 # Override via WARY_NODE_HOP=0|false|no|off to disable.
 NODE_HOP = (owner.env('NODE_HOP', '1') or '1').strip().lower() not in ('0', 'false', 'no', 'off')
-NODE_HOP_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT', 'PRINCIPLE')
+NODE_HOP_KINDS = ('DECISION', 'CORRECTION', 'REQUIREMENT', 'PRINCIPLE', 'STATE_EVENT')
 NODE_HOP_MAX_SUBJECTS = 6
 NODE_HOP_MAX_NEIGHBORS = 4
 NODE_HOP_LIMIT_PER_NODE = 20
@@ -670,7 +670,7 @@ async def subject_candidates(url: str, texts: list[str], before: str | None = No
                 chunks = [non_hubs[i:i + batch_size] for i in range(0, len(non_hubs), batch_size)]
                 chunks.extend([[uid] for uid in hubs])
                 async def one(chunk):
-                    arguments = dict(node_uuids=chunk, kinds=kinds, limit_per_node=50)
+                    arguments = dict(node_uuids=chunk, kinds=kinds, limit_per_node=50, verbose=True)
                     if before:
                         arguments['before'] = before
                     try:
@@ -1170,7 +1170,7 @@ async def node_claims(url: str, nodes: list[str], *, before: str | None = None,
             await session.initialize()
             for i in range(0, len(nodes), SUBJECT_CLAIM_BATCH):
                 batch = nodes[i:i + SUBJECT_CLAIM_BATCH]
-                args: dict = dict(node_uuids=batch, kinds=list(NODE_HOP_KINDS), limit_per_node=limit_per_node)
+                args: dict = dict(node_uuids=batch, kinds=list(NODE_HOP_KINDS), limit_per_node=limit_per_node, verbose=True)
                 if before:
                     args['before'] = before
                 reply = await _reader_call(session, 'get_node_claims', args, 'results')
@@ -1282,7 +1282,7 @@ async def _node_hop_fetch(url: str, subjects: list[str], *, before: str | None =
             fetch_ids = list(dict.fromkeys([*direct_subjects, *top_neighbors]))
             for i in range(0, len(fetch_ids), SUBJECT_CLAIM_BATCH):
                 batch = fetch_ids[i:i + SUBJECT_CLAIM_BATCH]
-                args: dict = dict(node_uuids=batch, kinds=list(NODE_HOP_KINDS), limit_per_node=NODE_HOP_LIMIT_PER_NODE)
+                args: dict = dict(node_uuids=batch, kinds=list(NODE_HOP_KINDS), limit_per_node=NODE_HOP_LIMIT_PER_NODE, verbose=True)
                 if before:
                     args['before'] = before
                 reply = await _reader_call(session, 'get_node_claims', args, 'results')

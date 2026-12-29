@@ -47,9 +47,9 @@ INCREMENT_CONTEXT_MESSAGES: int = 8     # matches wary/extract/increment.py:CONT
 INCREMENT_CONTEXT_CHARS: int = 40_000   # matches wary/extract/increment.py:CONTEXT_CHARS
 
 CODING_FAMILIES: frozenset[str] = frozenset({'codex', 'claude-code', 'antigravity', 'gemini-cli', 'wary-workbench'})
-WEB_CHAT_FAMILIES: frozenset[str] = frozenset({'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'grok-web'})
+WEB_CHAT_FAMILIES: frozenset[str] = frozenset({'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'grok-web', 'antigravity-remote'})
 SOURCE_FAMILIES: tuple[str, ...] = (
-    'codex', 'claude-code', 'antigravity', 'gemini-cli', 'wary-workbench', 'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'grok-web', 'other',
+    'codex', 'claude-code', 'antigravity', 'antigravity-remote', 'gemini-cli', 'wary-workbench', 'chatgpt-native', 'claude-web', 'gemini-web', 'muse-web', 'grok-web', 'other',
 )
 DEFAULT_OWNER_ROLES: frozenset[str] = frozenset({'user', 'owner', 'human'})
 
@@ -253,6 +253,8 @@ def infer_source_family(ref: str = '', kind: str = '', source_family: str | None
             'claude-code': 'claude-code',
             'codex': 'codex',
             'antigravity': 'antigravity',
+            'antigravity-remote': 'antigravity-remote',
+            'antigravity_remote': 'antigravity-remote',
             'gemini-cli': 'gemini-cli',
             'gemini_cli': 'gemini-cli',
             'gemini': 'gemini-web',
@@ -273,6 +275,7 @@ def infer_source_family(ref: str = '', kind: str = '', source_family: str | None
         'codex': 'codex',
         'claude-code': 'claude-code',
         'antigravity': 'antigravity',
+        'antigravity-remote': 'antigravity-remote',
         'gemini-cli': 'gemini-cli',
         'gemini-web': 'gemini-web',
         'muse-web': 'muse-web',
@@ -295,6 +298,8 @@ def infer_source_family(ref: str = '', kind: str = '', source_family: str | None
         return 'claude-code'
     if 'codex' in lowered_kind:
         return 'codex'
+    if 'antigravity remote' in lowered_kind or 'antigravity chat' in lowered_kind:
+        return 'antigravity-remote'
     if 'antigravity' in lowered_kind:
         return 'antigravity'
     if 'workbench' in lowered_kind:
@@ -725,6 +730,9 @@ def analyze_item(
         elif src == 'Grok':
             ref = ref or (f'grok-web:{cid}' if cid else '')
             kind = kind or 'Grok chat'
+        elif src == 'Antigravity':
+            ref = ref or (f'antigravity-remote:{cid}' if cid else '')
+            kind = kind or 'Antigravity chat'
 
     messages: Sequence[Mapping[str, Any]]
     dialogue_fn = item.get('dialogue')

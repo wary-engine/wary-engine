@@ -67,7 +67,7 @@ for p in paths:
             raise ValueError("chat JSON must be a regular file inside the export directory")
         d = json.loads(io_path(p).read_text(encoding="utf-8"))
         if p.name.startswith("_listing-"):
-            if d.get("site") not in {"chatgpt", "claude", "gemini", "muse"} or not d.get("listed_at") or not isinstance(d.get("chats"), list):
+            if d.get("site") not in {"chatgpt", "claude", "gemini", "muse", "antigravity"} or not d.get("listed_at") or not isinstance(d.get("chats"), list):
                 raise ValueError("invalid bulk listing")
             if "complete" in d and (d["complete"] is not True or d.get("issues") != []):
                 raise ValueError(f"incomplete bulk listing: {d.get('issues')}")
@@ -76,7 +76,7 @@ for p in paths:
                 print("WARN   historical listing has no completeness metadata")
             continue
         conv, msgs = d["conversation"], d["messages"]
-        if str(conv.get("source", "")).lower() not in {"chatgpt", "claude", "gemini", "muse"}:
+        if str(conv.get("source", "")).lower() not in {"chatgpt", "claude", "gemini", "muse", "antigravity"}:
             raise ValueError("unsupported export site")
         if not isinstance(msgs, list) or not msgs:
             raise ValueError("messages is empty or invalid")

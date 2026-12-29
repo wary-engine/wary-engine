@@ -24,6 +24,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -765,6 +766,137 @@ def _extract_journal_witnesses(journal_path: Path) -> tuple[dict[str, list[dict]
         for ref in sorted(sources_by_ref) if sources_by_ref[ref]
     }
     return sources, ep_witness
+
+
+def _sources_compatible(accumulated: dict[tuple[str, str], dict], candidate: dict[str, list[dict]]) -> bool:
+    """Return True iff every (source_ref, native_id) row in `candidate` agrees with `accumulated`."""
+    for ref, rows in candidate.items():
+        for row in rows:
+            key = (ref, row['id'])
+            existing = accumulated.get(key)
+            if existing is not None and existing != row:
+                return False
+    return True
+
+
+def _record_source_messages(accumulated: dict[tuple[str, str], dict], sources: dict[str, list[dict]]) -> None:
+    for ref, rows in sources.items():
+        for row in rows:
+            accumulated[(ref, row['id'])] = row
+
+
+def _build_staged_operations_preview(bundles: list[dict]) -> tuple[list[dict], list[dict]]:
+    all_exec_decisions: list[dict] = []
+    preview: list[dict] = []
+    for b in bundles:
+        linked_noop = {(r['node_uuid'], r['target_uuid']) for r in b.get('already_linked') or []}
+        for d in b['exec_decisions']:
+            all_exec_decisions.append(d)
+            uid = d['node_uuid']
+            target = d.get('target_uuid')
+            present = d['action'] == 'link' and (uid, target) in linked_noop
+            if present and not d.get('new_name'):
+                continue  # already-stored reviewed link: nothing to stage or approve
+            by_u = b['by_uuid']
+            preview.append(dict(
+                packet_id=b['packet']['packet_id'],
+                focus_title=b['packet'].get('focus_title'),
+                action=d['action'],
+                node_uuid=uid,
+                node_name=by_u[uid]['props'].get('name'),
+                node_types=[x for x in by_u[uid]['labels'] if x != 'Entity'],
+                target_uuid=target,
+                target_name=by_u[target]['props'].get('name') if target and target in by_u else None,
+                new_name=d.get('new_name'),
+                reason=d.get('reason'),
+                episode_uuids=d.get('episode_uuids') or [],
+                part_of_already_present=present,
+            ))
+    return all_exec_decisions, preview
+
+
+def _prepare_unified_bundles(
+    fold_mod,
+    session,
+    bundles: list[dict],
+    ws_name: str,
+    backup_path: Path,
+    *,
+    project_topology,
+    excluded_packets: list[str],
+    unmatched_exclude_packets: list[str],
+    workspace_exclude_file: str | None,
+) -> tuple[dict | None, dict[str, list[dict]], list[dict], list[dict], list[dict]]:
+    """Prepare one unified fold plan across `bundles`, isolating any failing bundle without discarding innocent ones."""
+    def _try_batch(batch: list[dict]) -> tuple[dict, dict[str, list[dict]]]:
+        exec_decisions, _ = _build_staged_operations_preview(batch)
+        merged_sources = _merge_journal_sources([b['sources'] for b in batch])
+        try:
+            res = _prepare_packet_bundle(
+                fold_mod, session, {'packet_id': 'combined-staged'},
+                exec_decisions, merged_sources,
+                f'staged-batch:{ws_name}', backup_path, project_topology=project_topology,
+                excluded_packets=excluded_packets,
+                unmatched_exclude_packets=unmatched_exclude_packets,
+                workspace_exclude_file=workspace_exclude_file,
+            )
+            return res, merged_sources
+        except (cc.CorrespondenceRefused, fold_mod.rc.Refused, ValueError) as exc:
+            return dict(status='exception', reason=str(exc)), merged_sources
+
+    if not bundles:
+        return None, {}, [], [], []
+
+    unified, unified_sources = _try_batch(bundles)
+    if unified.get('status') == 'ready':
+        _, preview = _build_staged_operations_preview(bundles)
+        return unified['effect_plan'], unified_sources, bundles, preview, []
+
+    if len(bundles) == 1:
+        packet = bundles[0]['packet']
+        exc_row = _make_exception(
+            packet_id=packet['packet_id'],
+            focus_title=packet.get('focus_title') or packet['packet_id'],
+            category=unified.get('category', 'combined_plan_refused'),
+            question='Which packets can safely execute together?',
+            proposal='Review the combined fold refusal and restage compatible packets.',
+            pros_cons=[],
+            nodes=unified.get('nodes', []),
+            raw_reason=unified.get('reason', unified.get('status', 'combined_plan_refused')),
+        )
+        return None, {}, [], [], [exc_row]
+
+    # Isolate offending bundle(s) greedily so one bad or mutually incompatible bundle
+    # never discards unrelated ready bundles or stamps its error onto them.
+    kept: list[dict] = []
+    kept_plan: dict | None = None
+    kept_sources: dict[str, list[dict]] = {}
+    isolated_exceptions: list[dict] = []
+    for b in bundles:
+        candidate = [*kept, b]
+        res, cand_sources = _try_batch(candidate)
+        if res.get('status') == 'ready':
+            kept = candidate
+            kept_plan = res['effect_plan']
+            kept_sources = cand_sources
+            continue
+        # Distinguish a bundle that fails on its own from a clean cross-bundle collision
+        # that can simply wait for the next wave once `kept` applies.
+        solo, _ = _try_batch([b]) if kept else (res, cand_sources)
+        if solo.get('status') != 'ready':
+            packet = b['packet']
+            isolated_exceptions.append(_make_exception(
+                packet_id=packet['packet_id'],
+                focus_title=packet.get('focus_title') or packet['packet_id'],
+                category=solo.get('category', 'combined_plan_refused'),
+                question='Which packets can safely execute together?',
+                proposal='Review the isolated fold refusal and restage this packet.',
+                pros_cons=[],
+                nodes=solo.get('nodes', []),
+                raw_reason=solo.get('reason', solo.get('status', 'combined_plan_refused')),
+            ))
+    _, preview = _build_staged_operations_preview(kept)
+    return kept_plan, kept_sources, kept, preview, isolated_exceptions
 
 
 def _merge_journal_sources(journals: list[dict]) -> dict:
@@ -1516,69 +1648,36 @@ def _stage_locked(
             print(json.dumps(summary, indent=2))
             return summary
         combined_plan = None
+        merged_sources: dict[str, list[dict]] = {}
         staged_operations_preview = []
         used_nodes: set[str] = set()
+        used_messages: dict[tuple[str, str], dict] = {}
         accepted_bundles = []
         for b in ready_bundles:
             if set(b['touched_ids']) & used_nodes:
                 # Overlapping packet: stage in next wave rather than colliding in one transaction
                 continue
+            if not _sources_compatible(used_messages, b['sources']):
+                # Conflicting native message row for a shared (source_ref, native_id):
+                # defer this packet to a later wave rather than nulling out shared witness rows.
+                continue
             used_nodes.update(b['touched_ids'])
+            _record_source_messages(used_messages, b['sources'])
             accepted_bundles.append(b)
 
         if accepted_bundles:
-            all_exec_decisions: list[dict] = []
-            for b in accepted_bundles:
-                linked_noop = {(r['node_uuid'], r['target_uuid']) for r in b.get('already_linked') or []}
-                for d in b['exec_decisions']:
-                    all_exec_decisions.append(d)
-                    uid = d['node_uuid']
-                    target = d.get('target_uuid')
-                    present = d['action'] == 'link' and (uid, target) in linked_noop
-                    if present and not d.get('new_name'):
-                        continue  # already-stored reviewed link: nothing to stage or approve
-                    by_u = b['by_uuid']
-                    staged_operations_preview.append(dict(
-                        packet_id=b['packet']['packet_id'],
-                        focus_title=b['packet'].get('focus_title'),
-                        action=d['action'],
-                        node_uuid=uid,
-                        node_name=by_u[uid]['props'].get('name'),
-                        node_types=[x for x in by_u[uid]['labels'] if x != 'Entity'],
-                        target_uuid=target,
-                        target_name=by_u[target]['props'].get('name') if target and target in by_u else None,
-                        new_name=d.get('new_name'),
-                        reason=d.get('reason'),
-                        episode_uuids=d.get('episode_uuids') or [],
-                        part_of_already_present=present,
-                    ))
-
-            merged_sources = _merge_journal_sources([b['sources'] for b in accepted_bundles])
-            try:
-                unified = _prepare_packet_bundle(
-                    fold_mod, session, {'packet_id': 'combined-staged'},
-                    all_exec_decisions, merged_sources,
-                    f'staged-batch:{ws.name}', backup_path, project_topology=project_topology,
-                    excluded_packets=excluded_packets,
-                    unmatched_exclude_packets=unmatched_exclude_packets,
-                    workspace_exclude_file=workspace_exclude_file,
-                )
-            except (cc.CorrespondenceRefused, fold_mod.rc.Refused, ValueError) as exc:
-                unified = dict(status='exception', reason=str(exc))
-            if unified['status'] == 'ready':
-                combined_plan = unified['effect_plan']
-            else:
-                for b in accepted_bundles:
-                    packet = b['packet']
-                    exceptions.append(_make_exception(
-                        packet_id=packet['packet_id'], focus_title=packet.get('focus_title') or packet['packet_id'],
-                        category=unified.get('category', 'combined_plan_refused'),
-                        question='Which packets can safely execute together?',
-                        proposal='Review the combined fold refusal and restage compatible packets.',
-                        pros_cons=[], nodes=unified.get('nodes', []), raw_reason=unified.get('reason', unified['status']),
-                    ))
-                accepted_bundles = []
-                staged_operations_preview = []
+            combined_plan, merged_sources, accepted_bundles, staged_operations_preview, batch_exceptions = _prepare_unified_bundles(
+                fold_mod,
+                session,
+                accepted_bundles,
+                ws.name,
+                backup_path,
+                project_topology=project_topology,
+                excluded_packets=excluded_packets,
+                unmatched_exclude_packets=unmatched_exclude_packets,
+                workspace_exclude_file=workspace_exclude_file,
+            )
+            exceptions.extend(batch_exceptions)
         if combined_plan is None:
             (staged_dir / 'sources.json').unlink(missing_ok=True)
 
@@ -1937,6 +2036,237 @@ def cmd_sweep(args):
     return summary
 
 
+def _active_process_error_info(pdir: Path) -> tuple[str | None, str | None, list[dict]]:
+    """Inspect all passes in `_active_passes(pdir)` for recoverable `process_error` chains.
+
+    Returns `(latest_pass_name, combined_error_text, pass_results)` when at least one pass is
+    `process_error` and every other pass in the active chain is either `process_error` or a
+    deferred pass (`gpu_busy` / `yielded_to_owner`). Returns `(None, None, pass_results)` if
+    any pass is a completed proposal or `held_run` (which must never be archived by `archive-errors`).
+    """
+    passes = _active_passes(pdir)
+    if not passes:
+        return None, None, []
+    results = [(folder, _pass_result(folder)) for folder in passes]
+    err_entries = [(folder, res) for folder, res in results if res.get('status') == 'process_error']
+    if not err_entries:
+        return None, None, [res for _, res in results]
+    allowed_statuses = {'process_error'} | DEFERRED_PASS_STATUSES
+    if any(res.get('status') not in allowed_statuses for _, res in results):
+        return None, None, [res for _, res in results]
+    latest_err_folder, _ = err_entries[-1]
+    err_texts = [str(res.get('error') or res.get('stderr') or '') for _, res in err_entries]
+    return latest_err_folder.name, '\n'.join(t for t in err_texts if t), [res for _, res in results]
+
+
+def cmd_archive_errors(args):
+    """Explicitly and reversibly archive dead historical `process_error` runs so packets re-enter the untouched queue."""
+    all_errors = bool(getattr(args, 'all_errors', False))
+    matches = [m for m in (getattr(args, 'match', None) or []) if isinstance(m, str)]
+    if not all_errors:
+        if not matches or any(not m.strip() for m in matches):
+            raise SystemExit('archive-errors requires non-empty --match SUBSTRING or --all-errors')
+    dry_run = bool(getattr(args, 'dry_run', False))
+    ws = Path(args.workspace).resolve()
+    runs_root = ws / 'runs'
+    staged_dir = ws / 'staged'
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    scope = _scope()
+
+    def _error_matches(text: str) -> bool:
+        return all_errors or any(m in text for m in matches)
+
+    with locked(staged_dir / 'publication.lock'):
+        saw_scope = False
+        scope_verified = True
+        manifest_path = ws / 'packets.json'
+        packets_manifest = json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.exists() else {}
+        if packets_manifest:
+            saw_scope = True
+            scope_verified = _check_scope(packets_manifest, scope) and scope_verified
+        active_pids = {p['packet_id'] for p in packets_manifest.get('packets', []) if p.get('packet_id')}
+
+        exc_path = staged_dir / 'exceptions.json'
+        exc_doc = json.loads(exc_path.read_text(encoding='utf-8')) if exc_path.exists() else None
+        if exc_doc is not None:
+            saw_scope = True
+            scope_verified = _check_scope(exc_doc, scope) and scope_verified
+
+        matched: list[dict] = []
+        remaining_active_errors = 0
+        run_dirs = [p for p in (sorted(runs_root.glob('*')) if runs_root.exists() else []) if p.is_dir()]
+        evaluated_run_pids: set[str] = set()
+        for pdir in run_dirs:
+            pid = pdir.name
+            if active_pids and pid not in active_pids:
+                continue
+            if (pdir / 'applied.json').exists():
+                evaluated_run_pids.add(pid)
+                continue
+            latest_pass, err_text, pass_results = _active_process_error_info(pdir)
+            for res in pass_results:
+                saw_scope = True
+                scope_verified = _check_scope(res, scope) and scope_verified
+            if any(res.get('status') not in DEFERRED_PASS_STATUSES for res in pass_results):
+                evaluated_run_pids.add(pid)
+            if latest_pass is None or err_text is None:
+                continue
+            if not _error_matches(err_text):
+                remaining_active_errors += 1
+                continue
+            matched.append(dict(
+                packet_id=pid,
+                pdir=pdir,
+                latest_pass=latest_pass,
+                error_excerpt=err_text[:500],
+            ))
+
+        # Also identify active process_error rows in staged/exceptions.json whose runs/<pid>
+        # directory is absent or has only deferred active passes (e.g., pass2=yielded_to_owner),
+        # matching _stage_locked()'s preservation rule so they do not leave status='incomplete' stuck.
+        orphan_exc_pids: set[str] = set()
+        if exc_doc is not None:
+            for ex in exc_doc.get('exceptions') or []:
+                if ex.get('category') != 'process_error':
+                    continue
+                pid = ex.get('packet_id')
+                if not pid or pid in evaluated_run_pids:
+                    continue
+                if active_pids and pid not in active_pids:
+                    continue
+                raw_reason = str(ex.get('raw_reason') or '')
+                if _error_matches(raw_reason):
+                    orphan_exc_pids.add(pid)
+                else:
+                    remaining_active_errors += 1
+
+        now_utc = datetime.now(timezone.utc)
+        stamp = now_utc.strftime('%Y%m%dT%H%M%SZ')
+        archive_root = ws / 'archived_errors'
+        archive_dir = archive_root / stamp
+        if archive_dir.exists():
+            archive_dir = archive_root / now_utc.strftime('%Y%m%dT%H%M%S%fZ')
+
+        published_scope = scope if (saw_scope and scope_verified) else dict.fromkeys(scope)
+        archived_records: list[dict] = []
+        archived_exception_ids: list[str] = []
+        skipped_busy: list[str] = []
+        archive_manifest_path: Path | None = None
+
+        if dry_run:
+            matched_pids_dry = {item['packet_id'] for item in matched} | orphan_exc_pids
+            if exc_doc is not None and matched_pids_dry:
+                for ex in exc_doc.get('exceptions') or []:
+                    if ex.get('category') == 'process_error' and ex.get('packet_id') in matched_pids_dry:
+                        archived_exception_ids.append(ex.get('exception_id') or ex['packet_id'])
+            archived_records = [
+                dict(
+                    packet_id=item['packet_id'],
+                    original_path=_display_path(item['pdir']),
+                    latest_pass=item['latest_pass'],
+                    error_excerpt=item['error_excerpt'],
+                )
+                for item in matched
+            ]
+        elif matched or orphan_exc_pids:
+            moved_pids: set[str] = set()
+            try:
+                for item in matched:
+                    pdir = item['pdir']
+                    pid = item['packet_id']
+                    try:
+                        # Briefly check per-packet lock so we never race a running attempt,
+                        # then release before moving on Windows.
+                        with locked(pdir / 'attempt.lock', timeout=0):
+                            if (pdir / 'applied.json').exists():
+                                continue
+                            rechecked_pass, rechecked_err, _ = _active_process_error_info(pdir)
+                            if rechecked_pass is None or rechecked_err is None or not _error_matches(rechecked_err):
+                                continue
+                        archive_dir.mkdir(parents=True, exist_ok=True)
+                        dest = archive_dir / pid
+                        shutil.move(str(pdir), str(dest))
+                    except (TimeoutError, PermissionError, OSError):
+                        skipped_busy.append(pid)
+                        remaining_active_errors += 1
+                        continue
+                    moved_pids.add(pid)
+                    archived_records.append(dict(
+                        packet_id=pid,
+                        original_path=_display_path(pdir),
+                        archived_path=_display_path(dest),
+                        latest_pass=rechecked_pass,
+                        error_excerpt=rechecked_err[:500],
+                    ))
+            finally:
+                # Always flush exception cleanup + audit manifest for any packets moved or
+                # orphan exceptions matched, even if a later packet errored.
+                clean_pids = moved_pids | orphan_exc_pids
+                if clean_pids:
+                    archive_dir.mkdir(parents=True, exist_ok=True)
+                    archive_manifest_path = archive_dir / 'manifest.json'
+                    if exc_doc is not None:
+                        kept_exc: list[dict] = []
+                        stale_exc = list(exc_doc.get('archived_stale_exceptions') or [])
+                        seen_stale = {e.get('exception_id') for e in stale_exc if e.get('exception_id')}
+                        for ex in exc_doc.get('exceptions') or []:
+                            if ex.get('category') == 'process_error' and ex.get('packet_id') in clean_pids:
+                                eid = ex.get('exception_id')
+                                if eid:
+                                    archived_exception_ids.append(eid)
+                                archived_row = dict(
+                                    ex,
+                                    archive_reason='archived_error_recovery',
+                                    archived_errors_manifest=_display_path(archive_manifest_path),
+                                )
+                                if not eid or eid not in seen_stale:
+                                    stale_exc.append(archived_row)
+                                    if eid:
+                                        seen_stale.add(eid)
+                            else:
+                                kept_exc.append(ex)
+                        exc_doc['exceptions'] = kept_exc
+                        exc_doc['exception_count'] = len(kept_exc)
+                        exc_doc['archived_stale_exceptions'] = stale_exc
+                        _publish_json(exc_path, exc_doc)
+
+                    if archived_records or archived_exception_ids:
+                        _publish_json(archive_manifest_path, dict(
+                            archived_at=now_utc.isoformat(),
+                            workspace=_display_path(ws),
+                            **published_scope,
+                            match_substrings=matches,
+                            all_errors=all_errors,
+                            archived_count=len(archived_records),
+                            archived_exception_ids=archived_exception_ids,
+                            orphan_exception_packets=sorted(orphan_exc_pids),
+                            skipped_busy_packets=skipped_busy,
+                            archived_packets=archived_records,
+                        ))
+                        _withdraw_stage(staged_dir)
+                    else:
+                        archive_manifest_path = None
+                        if archive_dir.is_dir() and not any(archive_dir.iterdir()):
+                            archive_dir.rmdir()
+
+    summary = dict(
+        status='ok',
+        dry_run=dry_run,
+        workspace=_display_path(ws),
+        match_substrings=matches,
+        all_errors=all_errors,
+        archived_count=len(archived_records),
+        archived_exception_count=len(archived_exception_ids),
+        orphan_exception_packets=sorted(orphan_exc_pids),
+        skipped_busy_packets=skipped_busy,
+        remaining_active_process_errors=remaining_active_errors,
+        manifest_path=_display_path(archive_manifest_path) if archive_manifest_path else None,
+        archived_packets=[r['packet_id'] for r in archived_records],
+    )
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -2030,6 +2360,26 @@ def main():
     )
     p_sweep.add_argument('--result', type=Path, help='Write this invocation outcome, including deferred work')
     p_sweep.set_defaults(func=cmd_sweep)
+
+    p_archive = sub.add_parser(
+        'archive-errors',
+        help='Explicitly and reversibly archive dead historical process_error runs into archived_errors/<utc-ts>/',
+    )
+    p_archive.add_argument('--workspace', type=Path, required=True)
+    p_archive_sel = p_archive.add_mutually_exclusive_group(required=True)
+    p_archive_sel.add_argument(
+        '--match',
+        action='append',
+        default=None,
+        help='Archive only active process_error packets whose latest error text contains this substring (repeatable).',
+    )
+    p_archive_sel.add_argument(
+        '--all-errors',
+        action='store_true',
+        help='Archive all active process_error packets (never touches applied, completed, held_run, or semantic exceptions).',
+    )
+    p_archive.add_argument('--dry-run', action='store_true', help='Report matching process_error packets without moving files.')
+    p_archive.set_defaults(func=cmd_archive_errors)
 
     args = ap.parse_args()
     result = args.func(args)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wary-engine"
-version = "1.0.0a58"
+version = "1.0.0"
 description = "One local memory shared across Claude Code, Codex, Antigravity, and MCP so fresh chats inherit your past decisions and corrections, backed by exact quotes from your own transcripts."
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,9 +13,9 @@ requires-python = ">=3.11"
 authors = [
   { name = "Matthew MacKenzie" },
 ]
-keywords = ["memory", "knowledge-graph", "neo4j", "graphiti", "mcp", "provenance", "llm"]
+keywords = ["memory", "knowledge-graph", "neo4j", "mcp", "provenance", "llm"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",

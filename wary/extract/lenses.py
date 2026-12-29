@@ -1,11 +1,11 @@
-"""Clean-room declarative lens engine for focused extraction passes (`DELIVERABLE`, `WORLD`, `PROJECT`).
+"""Clean-room declarative lens engine for focused extraction passes (`DELIVERABLE`, `WORLD`, `PROJECT`, `STATE`, `RESONANCE`).
 
 Replaces ad-hoc duplicated side-pass runners with one small `LensSpec` engine built
 directly on V1's shared primitives (`evidence_spans`, `floor_spans`, `owner`).
 
 Config gating:
 - `extract.lenses` defaults to `[]` (OFF) so V1 Core stays lean and unchanged unless opted in.
-- Opt in via `wary.yaml` (`extract.lenses: [deliverable, world, project]`), `WARY_LENSES`, or explicit
+- Opt in via `wary.yaml` (`extract.lenses: [deliverable, world, project, state, resonance]`), `WARY_LENSES`, or explicit
   `--lenses` on `wary ingest-live prepare`.
 - Prompts carry explicit `wording_reviewed` flags so unreviewed wording stays visible for
   owner sign-off before any production model run.
@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Callable
+from urllib.parse import unquote as _url_unquote, urlsplit as _urlsplit
 import uuid
 
 if not __package__:
@@ -37,6 +38,58 @@ _SPAN_PART_SPLIT_RE = re.compile(r'\s*,\s*')
 _WORLD_CATEGORY_WORDS: frozenset[str] = frozenset({
     'device', 'service', 'possession', 'software', 'item', 'thing', 'hardware', 'plan',
 })
+# Hardware/manufacturer brand tokens guarded against pretrained-prior hallucination
+# (e.g. expanding "My x14 arrived" to "Lenovo X14" when "lenovo" never appeared in the chat).
+_WORLD_BRAND_TOKENS: frozenset[str] = frozenset({
+    'lenovo', 'asus', 'apple', 'dell', 'hp', 'samsung', 'google', 'motorola', 'sony',
+    'microsoft', 'acer', 'msi', 'lg', 'ubiquiti', 'garmin', 'ulefone', 'nokia', 'oneplus',
+    'xiaomi', 'huawei', 'netgear', 'arris', 'wouxun', 'baofeng', 'bosch', 'makita',
+    'dewalt', 'milwaukee', 'honda', 'toyota', 'ford', 'subaru', 'canon', 'nikon',
+    'bose', 'sonos', 'dyson', 'synology', 'framework',
+})
+_WORLD_TOKEN_RE = re.compile(r'[a-z0-9]+')
+
+
+def _unstated_world_brands(item_name: str, messages: list[dict]) -> list[str]:
+    """Return known brand tokens in `item_name` that never appear anywhere in `messages`."""
+    item_tokens = set(_WORLD_TOKEN_RE.findall(item_name.casefold()))
+    present_brands = sorted(item_tokens & _WORLD_BRAND_TOKENS)
+    if not present_brands:
+        return []
+    corpus = '\n'.join(str(m.get('text') or '') for m in messages).casefold()
+    corpus_tokens = set(_WORLD_TOKEN_RE.findall(corpus))
+    missing: list[str] = []
+    for brand in present_brands:
+        if len(brand) <= 3:
+            if brand not in corpus_tokens:
+                missing.append(brand)
+        elif brand not in corpus_tokens and brand not in corpus:
+            missing.append(brand)
+    return missing
+
+
+_STATE_GENERIC_SUBJECTS: frozenset[str] = frozenset({
+    'status', 'state', 'update', 'event', 'metric', 'milestone', 'schedule', 'fact', 'item', 'thing',
+})
+STATE_EVENT_KINDS: tuple[str, ...] = ('status', 'milestone', 'metric', 'schedule')
+STATE_SUBJECT_TYPES: tuple[str, ...] = (
+    'Project', 'Software', 'Device', 'Service', 'Event',
+    'Organization', 'Person', 'Location', 'Artifact', 'Possession', 'Topic',
+)
+_RESONANCE_GENERIC_SUBJECTS: frozenset[str] = frozenset({
+    'assistant', 'ai', 'model', 'bot', 'response', 'reply', 'message', 'answer',
+    'praise', 'resonance', 'reaction', 'compliment', 'output', 'idea', 'thing', 'item',
+    'good', 'win', 'work', 'chat', 'conversation',
+})
+RESONANCE_SUBJECT_TYPES: tuple[str, ...] = (
+    'Topic', 'Artifact', 'Project', 'Software', 'Device', 'Service',
+    'Event', 'Organization', 'Person', 'Location', 'Possession',
+)
+_RESONANCE_QUOTE_LINE_RE = re.compile(r'^\s*>\s?')
+_RESONANCE_AT_HEADER_RE = re.compile(
+    r'^\s*@\[[^\]]+\]\s+is\s+a\s+\[(?:Text Block|Quote)\]\s*:\s*$',
+    re.IGNORECASE,
+)
 LOCAL_COMPACT_WINDOW_CHARS = 65_000
 CLOUD_COMPACT_WINDOW_CHARS = 140_000
 LOCAL_WORLD_MAX_TOKENS = 16_384
@@ -65,8 +118,11 @@ _GENERIC_PARENT_DIRS: frozenset[str] = frozenset({
 })
 
 _DRIVE_OR_TILDE_RE = re.compile(r'^(?:[A-Za-z]:|~)$')
+_FILE_URI_RE = re.compile(r'^file://', re.IGNORECASE)
 _URL_SCHEME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
 _TRAILING_PAREN_RE = re.compile(r'^(?P<head>.+?)\s+(?P<paren>\([^()]*\))$')
+_TRAILING_EMDASH_FILELIST_RE = re.compile(r'^(?P<head>.+)\s+[—–]\s+(?P<tail>[^—–]+)$')
+_TRAILING_HYPHEN_FILELIST_RE = re.compile(r'^(?P<head>.+)\s+-\s+(?P<tail>(?:(?![—–]|\s+-\s+).)+)$')
 _COMMON_FILE_EXT_RE = re.compile(
     r'\.(?:md|txt|rst|py|js|ts|tsx|jsx|json|jsonl|yaml|yml|toml|html|htm|css|ps1|sh|bat|cmd|csv|tsv|sql|xml|pdf|docx|xlsx|pptx|zip|tar|gz|log|ini|cfg)$',
     re.IGNORECASE,
@@ -123,7 +179,24 @@ def _split_top_level_compound(text: str) -> list[tuple[str, str]]:
 def _shorten_single_deliverable_path(token: str) -> str:
     """Shorten a single filesystem path to a clean Artifact subject, preserving context for generic basenames."""
     text = token.strip()
-    if not text or _URL_SCHEME_RE.match(text):
+    if not text:
+        return text
+    if _FILE_URI_RE.match(text):
+        try:
+            parsed = _urlsplit(text)
+        except ValueError:
+            return text
+        decoded_path = _url_unquote(parsed.path or '')
+        netloc = _url_unquote(parsed.netloc or '')
+        if netloc and netloc.lower() != 'localhost':
+            tail = decoded_path.lstrip('/')
+            decoded_path = f'{netloc}/{tail}' if tail else netloc
+        else:
+            decoded_path = re.sub(r'^/([A-Za-z]:)', r'\1', decoded_path)
+        if not decoded_path.strip('/'):
+            return text
+        text = decoded_path
+    elif _URL_SCHEME_RE.match(text):
         return text
 
     # Preserve a trailing parenthetical qualifier only when the path sits outside the parentheses.
@@ -185,20 +258,67 @@ def _shorten_single_deliverable_path(token: str) -> str:
     return '/'.join(reversed(collected)) + trailing_paren
 
 
+def _trim_bloated_dash_filelist(text: str) -> str:
+    """Strip an oversized trailing dash-separated file list before compound splitting/path shortening."""
+    if len(text) <= 80:
+        return text
+    result = text
+    trimmed_dash_list = False
+    for pattern in (_TRAILING_EMDASH_FILELIST_RE, _TRAILING_HYPHEN_FILELIST_RE):
+        dash_match = pattern.match(result)
+        if not dash_match:
+            continue
+        head = dash_match.group('head').strip()
+        tail = dash_match.group('tail').strip()
+        if len(head) >= 8 and tail.count(',') >= 2:
+            result = head
+            trimmed_dash_list = True
+            break
+    if trimmed_dash_list:
+        paren_match = _TRAILING_PAREN_RE.match(result)
+        if paren_match:
+            head = paren_match.group('head').strip()
+            paren = paren_match.group('paren').strip()
+            inner = paren[1:-1].strip()
+            if len(head) >= 8 and (
+                inner.lower().startswith(('merged ', 'isolated ', 'commit '))
+                or ',' in inner or ';' in inner or len(paren) > 30
+            ):
+                result = head
+    return result
+
+
+def _trim_bloated_trailing_paren(subject: str) -> str:
+    """Drop an oversized trailing parenthetical file-list dump while artifact_ref keeps the full ref."""
+    if len(subject) <= 80:
+        return subject
+    paren_match = _TRAILING_PAREN_RE.match(subject)
+    if paren_match:
+        head = paren_match.group('head').strip()
+        paren = paren_match.group('paren').strip()
+        inner = paren[1:-1].strip()
+        if len(head) >= 8 and (',' in inner or ';' in inner or ' + ' in inner or len(paren) > 30):
+            return head
+    return subject
+
+
 def _deliverable_subject(ref_text: str) -> str:
     """Derive a clean, disambiguated Artifact subject from a deliverable `ref`."""
     cleaned = ' '.join(str(ref_text or '').split()).strip()
     if not cleaned:
         return ''
-    parts = _split_top_level_compound(cleaned)
+    trimmed = _trim_bloated_dash_filelist(cleaned)
+    parts = _split_top_level_compound(trimmed)
     if len(parts) == 1:
-        return _shorten_single_deliverable_path(parts[0][0]) or cleaned
+        result = _shorten_single_deliverable_path(parts[0][0]) or trimmed
+        return _trim_bloated_trailing_paren(result)
     rebuilt: list[str] = []
     for piece, sep in parts:
         rebuilt.append(_shorten_single_deliverable_path(piece) if piece else '')
         if sep:
             rebuilt.append(sep)
-    return ''.join(rebuilt).strip() or cleaned
+    result = ''.join(rebuilt).strip() or trimmed
+    return _trim_bloated_trailing_paren(result)
 
 
 def _sha256(text: str) -> str:
@@ -303,14 +423,15 @@ Rules:
 
 Return strict JSON matching the schema."""
 
-WORLD_PROMPT_TEMPLATE = """Record only concrete physical items {owner} (or {owner}'s household) currently owns, runs, or just bought/replaced, and recurring real-world personal, household, or transit services {owner} actively uses or pays for (marking any item stopped or replaced by the end of the chat); exclude all software, apps, websites, media, book titles, employer/work tools, generic unnamed devices (e.g. bare "phone" or "laptop" with no model/OS), anecdotal clothing/props, hypotheticals, and contemplated purchases. Deduplicate to one entry per concrete item using the clearest span in {owner}'s numbered turns. If nothing qualifies, return {{"items": []}}.
+WORLD_PROMPT_TEMPLATE = """Record only concrete physical items {owner} (or {owner}'s household) currently owns, runs, or just bought/replaced, and recurring real-world personal, household, or transit services {owner} actively uses or pays for (marking any item stopped or replaced by the end of the chat); exclude all software, apps, websites, media, book titles, employer/work tools, generic unnamed devices (e.g. bare "phone" or "laptop" with no model/OS), anecdotal clothing/props, unrelated non-household third-party possessions, and all hypotheticals, scenario/tier examples, shortlist options, or contemplated purchases (even when phrased in present tense like "at those tiers, I have X" or "if I bought X"). Deduplicate to one entry per concrete item and holder using the clearest span in {owner}'s numbered turns. If nothing qualifies, return {{"items": []}}.
 
 {selector_instruction}
 
 Fields per item:
-- item_name: short concrete name (brand + model if stated; omit retail/condition fluff; NEVER write a category word like "Device" or "Service" here).
+- item_name: short concrete name using ONLY brand/model words actually stated in the conversation (NEVER guess or infer an unstated brand or manufacturer from memory, e.g. write "X14", not "Lenovo X14", when only "x14" was said; omit retail/condition fluff; NEVER write a category word like "Device" or "Service" here).
 - category: Device (physical hardware or appliance), Service (recurring real-world utility, ISP/internet plan, transit line, or personal/household service), or Possession (other concrete physical belonging).
-- kind: OWNS (physical item {owner}/household owns, bought, received, or calls "my X") or USES (physical hardware {owner} runs without claiming ownership, or a recurring real-world utility/ISP/transit/personal service {owner} actively uses or pays for).
+- kind: OWNS (physical item actually owned, bought, received, or called "my X" / "<person>'s X"; never hypothetical tier or shortlist candidates) or USES (physical hardware {owner} runs without claiming ownership, or a recurring real-world utility/ISP/transit/personal service {owner} actively uses or pays for).
+- holder: who owns or uses the item — "{owner}" for {owner}'s own items, "household" for shared household items/utilities, or the named household/family member (e.g. "Sam") when explicitly attributed to that person ("Sam's laptop", "her watch"). Never attribute another person's possession to {owner}.
 - span: exact span ID from {owner}'s numbered turns (never cite unnumbered context).
 - ended_span: span ID of a later {owner} turn explicitly stating the item was unplugged, replaced, sold, returned, cancelled, or stopped by the end of the chat; otherwise null."""
 
@@ -335,6 +456,62 @@ PROJECT_PROMPT_TEMPLATE = """You are a segmentation specialist. Identify active,
 3. **No Over-splitting or Slash-merging:** Use one overarching project name per effort — do NOT split sub-topics of one effort into separate projects, and NEVER combine two distinct independent efforts with "/" or "&" into a single segment (emit one segment per distinct effort).
 4. **Provenance:** `anchor_span` must be a single, exact, dotted span ID (e.g., "12.1") from {owner}'s numbered floor in THIS window. Never use bare integers or IDs from `[EARLIER WINDOW CONTEXT]` headers.
 5. **Ranges:** `start_turn` and `end_turn` must bound only the numbered [N] turns in THIS window where the project is active. Skip casual setup turns.
+
+Return strict JSON matching the schema."""
+
+# Clean-room STATE lens prompt reviewed and approved on 2026-12-23 (Seam 4: 13 real chats, 93.1% P / 90.0% R / 91.5% F1, 0 span refusals).
+STATE_PROMPT_TEMPLATE = """Pull out concrete, durable factual state reports, completed milestones, numeric metrics or rates, and schedule updates explicitly stated by {owner} in {owner}'s numbered turns (assistant turns are context only; never cite them). If nothing qualifies, return {{"events": []}}.
+
+Include only:
+- `status`: current operational state, outage, recovery, active blocker, or cleared blocker (e.g., "the build server is back online", "the staging deploy is blocked on DNS").
+- `milestone`: a concrete event that happened, cleared, landed, shipped, or closed (e.g., "the final venue invoice cleared", "the permit was approved").
+- `metric`: a concrete figure, amount, rate, balance, multiplier, quota, or price that holds or changed (e.g., "the annual bonus came in at $4,200", "the dining multiplier changed to 3x").
+- `schedule`: a concrete date, window, deadline, or rescheduling (e.g., "the closing date moved to June 14").
+
+Skip:
+- decisions, rules, preferences, requirements, commitments, or principles ("we should use X", "never do Y", "I'll do Z next week"); other layers handle those,
+- physical possessions owned or recurring household/transit services used without a state or rate change; the world lens handles those,
+- open questions, guesses, hypotheticals, contemplated plans, or conditional "if/what-if" scenarios,
+- ephemeral turn-local chatter ("I pasted the log below", "let me run tests", "looking at line 42"),
+- assistant-reported status or pasted third-party material.
+
+Rules:
+- Emit ONE atomic entry per distinct factual state or event. Deduplicate repeats within the same chat to the clearest/latest span.
+- {selector_instruction}
+- `subject`: concrete name of the system, account, event, project, card, or thing whose state holds or changed (never a generic label like "Status" or "Update").
+- `subject_type`: pick the closest label from the enum (never use `Software` for abstract concepts or topics).
+- `state_kind`: pick `status`, `milestone`, `metric`, or `schedule`.
+- `statement`: one short plain third-person factual sentence preserving exact numbers, units, dates, and qualifiers.
+- `related_entity`: concrete name of one directly affected project, goal, system, or event if explicitly named in the same span, else `null`.
+- `span`: exact `[n.i]` span ID from {owner}'s numbered floor (never cite unnumbered context).
+
+Return strict JSON matching the schema."""
+
+# Clean-room RESONANCE lens prompt (owner wording approved & Seam 4 evaluated 2026-12-27).
+RESONANCE_PROMPT_TEMPLATE = """Pull out moments where {owner} expresses genuine positive reaction, earned delight, or praise for a specific assistant output, move, framing, or idea in {owner}'s numbered turns (assistant turns and quoted blocks are context only; never cite them). If nothing qualifies, return {{"resonances": []}}.
+
+Include:
+- Explicit delight, earned laughter, or strong praise ("nailed it", "spot on", "music to my ears", "I love that framing", "lolol good quote reference").
+- Understated or conversational shorthand praise that goes beyond routine approval ("good looks", "good man", "ideal", "beauty", "heads up play", "heads up change", "clean improvement", "nice one", "you did good", "you sound well aligned", "let it be so").
+- Positive reaction emojis used as live praise, earned delight, or respect in context (e.g., "🍻", "🤙", "🤜🤛", "🔥", "🎯", "👏", "🙌", "😂", "🤣", "💯", "🥂").
+- Explicit starring ("*" or "* resonance" or "star" under a quoted passage).
+- Mixed turns: a single reply can carry both a correction/decision and genuine praise; still capture the praise.
+
+Skip:
+- Routine operational sign-offs, bare acknowledgements, or plain go-aheads without praise ("ok", "got it", "thanks", "looks good", "sounds good", "good on the rest", "go", "yes", "approved", "ship it").
+- Mixed-mostly-critique turns where a light compliment immediately pivots into rejecting or faulting the same thing ("cool but out of place", "cool but unpredictable and not useful").
+- Negative, skeptical, awkward, or tired emojis (e.g., "😅" which signals slight dissatisfaction, "😓", "😳", "😪", "😬", "👎") and emoji sequences discussed as examples rather than live feedback (e.g., "🤜🤛🤙😓😳😪😅").
+- Non-reactive, hypothetical, question, or negated uses of praise words ("what is the ideal temp?", "not ideal", "X would be ideal", "I don't think it nailed it", "I don't love that", "thanks for the heads up").
+- Nostalgia, literal nouns, or remarks unrelated to an output or idea ("I used to love that", "not competing on beauty").
+- Assistant self-praise or third-party pasted text.
+
+Rules:
+- Emit ONE atomic entry per distinct positive reaction. Deduplicate repeats of the same reaction within a chat.
+- {selector_instruction}
+- `subject`: concrete short name of the specific idea, move, framing, draft, tool, or topic that earned the reaction (never generic "Assistant", "Response", "Reply", or "Resonance").
+- `subject_type`: default to `Topic` for an idea, framing, diagnosis, approach, workflow, or judgment call; `Artifact` for a document, write-up, chart, canvas, file, or skill; `Software` for a tool, code change, or software feature; `Project` for a named workstream or campaign; use `Person`, `Organization`, `Location`, or `Device` ONLY for a literally named human, organization, location, or physical hardware device (never `Person` for an assistant, workflow, or framing; never `Device` for a document, write-up, or graph).
+- `what_landed`: one short plain third-person sentence naming the specific idea, move, or quality that earned {owner}'s reaction; do not merely repeat the praise words or turn one reaction into a universal style rule.
+- `span`: exact `[n.i]` span ID from {owner}'s numbered floor where {owner} expresses the reaction (never cite unnumbered context).
 
 Return strict JSON matching the schema."""
 
@@ -384,6 +561,7 @@ def _world_schema() -> dict:
         'item_name': {'type': 'string'},
         'category': {'type': 'string', 'enum': ['Device', 'Service', 'Possession']},
         'kind': {'type': 'string', 'enum': ['OWNS', 'USES']},
+        'holder': {'type': 'string'},
         'span': dict(evidence_spans.SELECTOR_SCHEMA),
         'ended_span': {'anyOf': [dict(evidence_spans.SELECTOR_SCHEMA), {'type': 'null'}]},
     }
@@ -423,6 +601,94 @@ def _project_schema() -> dict:
         'required': ['segments'],
         'properties': {
             'segments': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'required': list(item_props),
+                    'properties': item_props,
+                },
+            },
+        },
+    }
+
+
+def _state_prompt() -> str:
+    return STATE_PROMPT_TEMPLATE.format(
+        owner=owner.owner_name(),
+        selector_instruction=evidence_spans.SELECTOR_INSTRUCTION,
+    )
+
+
+def _state_schema() -> dict:
+    item_props = {
+        'subject': {'type': 'string'},
+        'subject_type': {'type': 'string', 'enum': list(STATE_SUBJECT_TYPES)},
+        'state_kind': {'type': 'string', 'enum': list(STATE_EVENT_KINDS)},
+        'statement': {'type': 'string'},
+        'related_entity': {'anyOf': [{'type': 'string'}, {'type': 'null'}]},
+        'span': dict(evidence_spans.SELECTOR_SCHEMA),
+    }
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['events'],
+        'properties': {
+            'events': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'required': list(item_props),
+                    'properties': item_props,
+                },
+            },
+        },
+    }
+
+
+def resonance_prefilter_matches(messages: list[dict]) -> bool:
+    """Lossless structural gate: skip non-conversational or 1-turn sources lacking any user turn after an assistant turn.
+
+    For incremental grown-source slices (`min(n) > 1`), earlier turns are already committed so any
+    non-empty owner turn in the new slice qualifies.
+    """
+    non_empty = [m for m in (messages or ()) if str(m.get('text') or '').strip()]
+    if not non_empty:
+        return False
+    nums = [int(m['n']) for m in non_empty if isinstance(m.get('n'), int)]
+    if nums and min(nums) > 1:
+        return any((m.get('role') or '').strip().lower() == 'user' for m in non_empty)
+    saw_assistant = False
+    for msg in non_empty:
+        role = (msg.get('role') or '').strip().lower()
+        if role == 'assistant':
+            saw_assistant = True
+        elif role == 'user' and saw_assistant:
+            return True
+    return False
+
+
+def _resonance_prompt() -> str:
+    return RESONANCE_PROMPT_TEMPLATE.format(
+        owner=owner.owner_name(),
+        selector_instruction=evidence_spans.SELECTOR_INSTRUCTION,
+    )
+
+
+def _resonance_schema() -> dict:
+    item_props = {
+        'subject': {'type': 'string'},
+        'subject_type': {'type': 'string', 'enum': list(RESONANCE_SUBJECT_TYPES)},
+        'what_landed': {'type': 'string'},
+        'span': dict(evidence_spans.SELECTOR_SCHEMA),
+    }
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['resonances'],
+        'properties': {
+            'resonances': {
                 'type': 'array',
                 'items': {
                     'type': 'object',
@@ -517,9 +783,20 @@ def _materialize_world(item: dict, messages: list[dict], index: int) -> dict:
         end_max = max(ev['message'] for ev in ended_ev)
         if end_max < ev_max:
             raise ValueError(f'world ended_span (message {end_max}) precedes evidence span (message {ev_max})')
-    holder = str(item.get('holder') or owner.owner_name()).strip() or owner.owner_name()
+    unstated = _unstated_world_brands(item_name, messages)
+    if unstated:
+        raise ValueError(f"world item_name introduces unstated brand token(s): {', '.join(unstated)}")
+    raw_holder = str(item.get('holder') or '').strip()
+    if not raw_holder or owner.is_owner_name(raw_holder):
+        holder = owner.owner_name()
+        subject_phrase = owner.owner_name()
+    elif raw_holder.casefold() == 'household':
+        holder = 'household'
+        subject_phrase = 'household'
+    else:
+        holder = raw_holder
+        subject_phrase = raw_holder
     verb = 'owns' if kind == 'OWNS' else 'uses'
-    subject_phrase = 'household' if holder.lower() == 'household' else owner.owner_name()
     return {
         'key': f'W{index}',
         'kind': kind,
@@ -607,6 +884,234 @@ def _materialize_project(item: dict, messages: list[dict], index: int) -> dict:
         'summary': summary,
         'review': 'code-checked, not reviewed',
     }
+
+
+def _materialize_state(item: dict, messages: list[dict], index: int) -> dict:
+    raw_subject = item.get('subject')
+    raw_statement = item.get('statement')
+    subject = raw_subject.strip() if isinstance(raw_subject, str) else ''
+    statement = raw_statement.strip() if isinstance(raw_statement, str) else ''
+    if not subject or not statement:
+        raise ValueError('state event requires non-empty subject and statement')
+    if subject.casefold() in _STATE_GENERIC_SUBJECTS:
+        raise ValueError(f'state subject cannot be generic label: {subject!r}')
+    subject_type = str(item.get('subject_type') or '').strip()
+    if subject_type not in STATE_SUBJECT_TYPES:
+        raise ValueError(f'state subject_type invalid: {subject_type!r}')
+    state_kind = str(item.get('state_kind') or '').strip().lower()
+    if state_kind not in STATE_EVENT_KINDS:
+        raise ValueError(f'state_kind invalid: {state_kind!r}')
+    raw_related = item.get('related_entity')
+    if raw_related is not None and not isinstance(raw_related, str):
+        raise ValueError(f'state related_entity must be string or null, got {type(raw_related).__name__}')
+    related_entity = raw_related.strip() if isinstance(raw_related, str) else ''
+    if related_entity.casefold() == subject.casefold():
+        related_entity = ''
+
+    ev_list = materialize_multi_span(item.get('span', ''), messages, owner_only=True)
+    for ev in ev_list:
+        ev.setdefault('match', 'exact')
+
+    rec = {
+        'key': f'ST{index}',
+        'kind': 'STATE_EVENT',
+        'statement': statement,
+        'subject': subject,
+        'subject_type': subject_type,
+        'actor_role': owner.owner_role(),
+        'actor_name': '',
+        'stance': 'stated',
+        'adoption': [],
+        'changes': [],
+        'conditions': '',
+        'reason': '',
+        'uncertainty': '',
+        'evidence': ev_list,
+        'lens': 'state',
+        'state_kind': state_kind,
+        'review': 'code-checked, not reviewed',
+    }
+    if related_entity:
+        rec['related_entity'] = related_entity
+    return rec
+
+
+def _state_dedupe_key(rec: dict) -> tuple:
+    ev_sig = tuple(
+        (e.get('message'), str(e.get('quote') or ''))
+        for e in (rec.get('evidence') or ())
+        if isinstance(e, dict)
+    )
+    norm_stmt = ' '.join(str(rec.get('statement') or '').split()).casefold()
+    return (
+        ev_sig,
+        str(rec.get('subject') or '').casefold(),
+        str(rec.get('state_kind') or '').casefold(),
+        norm_stmt,
+    )
+
+
+_RESONANCE_REPLY_COMMENT_RE = re.compile(r'<!--\s*reply\b[^>]*-->', re.IGNORECASE)
+_RESONANCE_AT_TAG_RE = re.compile(r'@\[([^\]]+)\]')
+
+
+def _extract_at_quote_blocks(text: str) -> list[tuple[str, str]]:
+    """Parse individual `@[Tag] is a [Text Block|Quote]:` appendix blocks in order."""
+    lines = text.splitlines()
+    blocks: list[tuple[str, list[str]]] = []
+    cur_tag: str | None = None
+    cur_lines: list[str] = []
+    header_re = re.compile(r'^\s*@\[([^\]]+)\]\s+is\s+a\s+\[(?:Text Block|Quote)\]\s*:\s*$', re.IGNORECASE)
+    for ln in lines:
+        m = header_re.match(ln)
+        if m:
+            if cur_tag is not None:
+                blocks.append((cur_tag, cur_lines))
+            cur_tag = m.group(1)
+            cur_lines = []
+        elif cur_tag is not None:
+            cur_lines.append(ln)
+    if cur_tag is not None:
+        blocks.append((cur_tag, cur_lines))
+    return [(tag, '\n'.join(blines)) for tag, blines in blocks]
+
+
+def _matched_quoted_assistant_evidence(
+    owner_msg: dict,
+    cited_ev: dict,
+    messages: list[dict],
+) -> dict | None:
+    """Attach the earlier assistant span ONLY when directly quoted for `cited_ev` (never an unrelated quote)."""
+    from wary.graph import records
+
+    text = str(owner_msg.get('text') or '')
+    quote = str(cited_ev.get('quote') or '')
+    if not text or not quote:
+        return None
+    bounds = cited_ev.get('evidence_range')
+    if isinstance(bounds, (list, tuple)) and len(bounds) == 2 and all(isinstance(x, int) for x in bounds):
+        span_start, span_end = bounds
+    else:
+        span_start = text.find(quote)
+        if span_start < 0:
+            return None
+        span_end = span_start + len(quote)
+
+    candidates: list[str] = []
+    # 1. Antigravity `@[Tag]` reference inside the cited owner span itself.
+    span_tags = _RESONANCE_AT_TAG_RE.findall(text[span_start:span_end])
+    if span_tags:
+        blocks = _extract_at_quote_blocks(text)
+        # Match ordinal occurrence of the referenced tag among owner-floor occurrences before/at span_end.
+        prior_body = text[:span_start]
+        target_tag = span_tags[0]
+        tag_ordinal = sum(1 for t in _RESONANCE_AT_TAG_RE.findall(prior_body) if t == target_tag)
+        matching_blocks = [body for tag, body in blocks if tag == target_tag]
+        chosen_body = matching_blocks[tag_ordinal] if tag_ordinal < len(matching_blocks) else (
+            matching_blocks[0] if len(matching_blocks) == 1 else ''
+        )
+        cleaned = [ln.strip() for ln in chosen_body.splitlines() if len(ln.strip()) >= 12]
+        if cleaned:
+            candidates.append(max(cleaned, key=len))
+    else:
+        # 2. Markdown blockquote immediately preceding `span_start` with no intervening non-blank owner prose.
+        segs = floor_spans.split(text)
+        for seg in reversed(segs):
+            if seg['end'] > span_start:
+                continue
+            if seg.get('reason') == 'blockquote':
+                between = _RESONANCE_REPLY_COMMENT_RE.sub('', text[seg['end']:span_start])
+                if not between.strip():
+                    lines = [_RESONANCE_QUOTE_LINE_RE.sub('', ln).strip() for ln in str(seg.get('text') or '').splitlines()]
+                    cleaned = [ln for ln in lines if len(ln) >= 12]
+                    if cleaned:
+                        candidates.append(max(cleaned, key=len))
+                break
+            elif str(seg.get('text') or '').strip():
+                # Intervening non-blockquote segment before the cited span -> no directly preceding quote.
+                between = _RESONANCE_REPLY_COMMENT_RE.sub('', str(seg.get('text') or ''))
+                if between.strip():
+                    break
+    if not candidates:
+        return None
+
+    owner_n = owner_msg['n']
+    earlier_asst = [
+        m for m in reversed(messages)
+        if (m.get('role') or '').strip().lower() == 'assistant' and m['n'] < owner_n
+    ]
+    for piece in candidates:
+        for asst in earlier_asst:
+            asst_text = str(asst.get('text') or '')
+            if piece in asst_text:
+                return {'message': asst['n'], 'quote': piece, 'match': 'exact'}
+            if records.match(piece, asst_text) != 'none':
+                spaced_asst = records.spaced(asst_text)
+                spaced_piece = records.spaced(piece)
+                idx = spaced_asst.find(spaced_piece)
+                if idx >= 0:
+                    return {'message': asst['n'], 'quote': asst_text[idx:idx + len(spaced_piece)], 'match': 'exact'}
+    return None
+
+
+def _materialize_resonance(item: dict, messages: list[dict], index: int) -> dict:
+    raw_subject = item.get('subject')
+    raw_what = item.get('what_landed')
+    subject = ' '.join(raw_subject.split()).strip() if isinstance(raw_subject, str) else ''
+    what_landed = ' '.join(raw_what.split()).strip() if isinstance(raw_what, str) else ''
+    if not subject or not what_landed:
+        raise ValueError('resonance item requires non-empty subject and what_landed')
+    if subject.casefold() in _RESONANCE_GENERIC_SUBJECTS:
+        raise ValueError(f'resonance subject cannot be generic label: {subject!r}')
+    subject_type = str(item.get('subject_type') or '').strip()
+    if subject_type not in RESONANCE_SUBJECT_TYPES:
+        raise ValueError(f'resonance subject_type invalid: {subject_type!r}')
+    if subject_type == 'Person' and 'assistant' in subject.casefold():
+        subject_type = 'Topic'
+
+    ev_list = materialize_multi_span(item.get('span', ''), messages, owner_only=True)
+    for ev in ev_list:
+        ev.setdefault('match', 'exact')
+
+    by_num = {m['n']: m for m in messages}
+    primary_msg = by_num.get(ev_list[0]['message'])
+    if primary_msg is not None:
+        asst_ev = _matched_quoted_assistant_evidence(primary_msg, ev_list[0], messages)
+        if asst_ev is not None:
+            ev_list.append(asst_ev)
+
+    who = owner.owner_name()
+    detail = what_landed.rstrip('.')
+    statement = f'{who} expressed resonance with {subject}: {detail}.'
+    return {
+        'key': f'RS{index}',
+        'kind': 'RESONANCE',
+        'statement': statement,
+        'subject': subject,
+        'subject_type': subject_type,
+        'actor_role': owner.owner_role(),
+        'actor_name': '',
+        'stance': 'stated',
+        'adoption': [],
+        'changes': [],
+        'conditions': '',
+        'reason': '',
+        'uncertainty': "what landed is the extractor's reading; the cited reaction span is verbatim",
+        'evidence': ev_list,
+        'lens': 'resonance',
+        'valence': 'positive',
+        'review': 'code-checked, not reviewed',
+    }
+
+
+def _resonance_dedupe_key(rec: dict) -> tuple:
+    owner_ev = tuple(
+        (e.get('message'), str(e.get('quote') or ''))
+        for e in (rec.get('evidence') or ())
+        if isinstance(e, dict)
+    )
+    first_ev = owner_ev[0] if owner_ev else (None, '')
+    return (first_ev[0], first_ev[1].casefold(), str(rec.get('subject') or '').casefold())
 
 
 def _merge_turn_ranges(raw_ranges: list[tuple[int, int]]) -> list[list[int]]:
@@ -765,7 +1270,7 @@ LENS_SPECS: dict[str, LensSpec] = {
         list_key='items',
         owner_only=True,
         has_critic=False,
-        prompt_version='v3-optB-tight',
+        prompt_version='v4-holder-grounded',
         wording_reviewed=True,
         build_prompt=_world_prompt,
         build_schema=_world_schema,
@@ -789,6 +1294,46 @@ LENS_SPECS: dict[str, LensSpec] = {
         build_schema=_project_schema,
         materialize_item=_materialize_project,
         extra_fields=('start_turn', 'end_turn', 'summary'),
+    ),
+    # Prefix 'ST' avoids colliding with combine_layers' K/P/PR/T/S/O and lens D/W/PJ/PH prefixes.
+    # Clean-room STATE prompt reviewed & approved on 2026-12-23 (13 real chats, 91.5% F1, 0 span refusals).
+    'state': LensSpec(
+        name='state',
+        prefix='ST',
+        kinds=('STATE_EVENT',),
+        identity_family='lens:STATE_EVENT',
+        allowed_subject_types=STATE_SUBJECT_TYPES,
+        list_key='events',
+        owner_only=True,
+        has_critic=False,
+        prompt_version='v1-state-events',
+        wording_reviewed=True,
+        build_prompt=_state_prompt,
+        build_schema=_state_schema,
+        materialize_item=_materialize_state,
+        extra_fields=('state_kind', 'related_entity'),
+        dedupe_key=_state_dedupe_key,
+    ),
+    # Prefix 'RS' avoids colliding with combine_layers' K/P/PR/T/S/O and lens D/W/PJ/PH/ST prefixes.
+    # Reuses core RESONANCE kind and its isolated 'resonance' identity family.
+    # 2026-12-27 Seam 4 real-chat eval (18 conversations: 10/10 target recall, 8/8 lookalike rejections, 0 span refusals; Pass-2 15/15 clean subject_types) + owner approval.
+    'resonance': LensSpec(
+        name='resonance',
+        prefix='RS',
+        kinds=('RESONANCE',),
+        identity_family='resonance',
+        allowed_subject_types=RESONANCE_SUBJECT_TYPES,
+        list_key='resonances',
+        owner_only=True,
+        has_critic=False,
+        prompt_version='v1-resonance-praise',
+        wording_reviewed=True,
+        build_prompt=_resonance_prompt,
+        build_schema=_resonance_schema,
+        materialize_item=_materialize_resonance,
+        extra_fields=('valence',),
+        prefilter=resonance_prefilter_matches,
+        dedupe_key=_resonance_dedupe_key,
     ),
 }
 
@@ -836,7 +1381,7 @@ def build_live_packet(
 
     Returns `None` for core V1 layers (`governing`, `principles`, `standing`, `open`)
     so existing core layer prompts stay untouched; builds packets for clean-room lenses.
-    Owner-only lenses (`world`, `project`) default to compact-assistant whole-chat rendering.
+    Owner-only lenses (`world`, `project`, `state`, `resonance`) default to compact-assistant whole-chat rendering.
     """
     from wary.intake import scrub
     spec = registered_lens_specs().get(lens)
@@ -1105,7 +1650,11 @@ def _dedupe_lens_records(lens: str, records_list: list[dict]) -> list[dict]:
     seen: dict[tuple, int] = {}
     for rec in records_list:
         if lens == 'world':
-            sig = (str(rec.get('subject') or '').casefold(), str(rec.get('kind') or '').upper())
+            sig = (
+                str(rec.get('holder') or owner.owner_name()).casefold(),
+                str(rec.get('subject') or '').casefold(),
+                str(rec.get('kind') or '').upper(),
+            )
             if sig in seen:
                 prev = deduped[seen[sig]]
                 if rec.get('ended') and not prev.get('ended'):
@@ -1162,7 +1711,7 @@ def stage_lens(
     model: str | None = None,
     max_tokens: int | None = None,
 ) -> dict:
-    """Run one clean-room lens (`world`, `project`, `deliverable`) on prepared messages via `calls.call`."""
+    """Run one clean-room lens (`world`, `project`, `deliverable`, `state`, `resonance`) on prepared messages via `calls.call`."""
     from wary.extract import calls
     from wary.extract import gpu
     from wary.extract import prepare as prep

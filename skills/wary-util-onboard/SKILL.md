@@ -26,7 +26,7 @@ Discover the local inference setup before asking the user to choose a route. Run
 
 Then inspect the installation:
 
-- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0a58"`), from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0a58-py3-none-any.whl[local]"`), or from a clone (`python -m pip install ".[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
+- Install the prebuilt wheel into `<WARY_ROOT>/.venv` from PyPI (`python -m pip install "wary-engine[local]==1.0.0"`), from an extracted release ZIP (`python -m pip install "dist/wary_engine-1.0.0-py3-none-any.whl[local]"`), or from a clone (`python -m pip install ".[local]"`; Windows Credential Manager and macOS Keychain work natively, add `,keychain` on Linux if you want `keyring` OS credential vault support; if upgrading from `alpha.47` or earlier, run `python -m pip uninstall -y wary` first) and run `<WARY_VENV_BIN>/wary setup --init --install-skills`.
 - Check effective environment overrides (`WARY_*`, `NEO4J_*`, `GRAPHITI_GROUP_ID`) so an ambient variable does not redirect to another database or group.
 - Run read-only smoke checks (`wary setup --status --json` also reports `seat_auth` sign-in state for detected Claude/Codex CLIs):
 
@@ -104,7 +104,7 @@ python -m wary.intake.scrub check "PATH_TO_SAMPLE_TRANSCRIPT"
 
 ### 4. Set up the browser-chat export bridge (optional, one-time manual browser click)
 
-Ask whether the user also wants to export web conversations from `chatgpt.com`, `claude.ai`, `gemini.google.com`, or `muse.ai` into Wary Engine. If they decline, record `declined` and skip straight to Step 5.
+Ask whether the user also wants to export web conversations from `chatgpt.com`, `claude.ai`, `gemini.google.com`, `muse.ai`, or `antigravity.google.com` into Wary Engine. If they decline, record `declined` and skip straight to Step 5.
 
 Explain transparently why this step includes one manual click: **Chrome, Edge, and Brave intentionally block silent script installation of unpacked MV3 extensions.** The CLI automates Native Messaging host registration, while loading the unpacked extension is a one-time 10-second click by the user.
 
@@ -117,7 +117,7 @@ Explain transparently why this step includes one manual click: **Chrome, Edge, a
    - Turn on **Developer mode**.
    - Click **Load unpacked** and select `<checkout>/tools/chat-export/extension`.
    - Wait for the user to confirm it is loaded before continuing.
-3. **Verify live bridge connectivity and sign-in state** (ask which site(s) the user actually uses and check those via `--site chatgpt|claude|gemini|muse`, or omit `--site` only when all three background sites (`chatgpt`, `claude`, and `gemini`) are signed in; `muse` requires a visible foreground tab):
+3. **Verify live bridge connectivity and sign-in state** (ask which site(s) the user actually uses and check those via `--site chatgpt|claude|gemini|muse|antigravity`, or omit `--site` only when all three background sites (`chatgpt`, `claude`, and `gemini`) are signed in; `muse` requires a visible foreground tab):
    ```sh
    python tools/chat-export/install_bridge.py status
    python tools/chat-export/cli.py status --site <site>
@@ -163,7 +163,7 @@ Verify:
 ### 7. Connect the client, enable nightly scheduled capture, and verify live recall
 
 1. Start `wary database start` + `wary serve` on `127.0.0.1:18090` (and run `wary database autostart` so both start silently at sign-in), then verify `http://127.0.0.1:18090/health` reports the configured database and group.
-2. Run `wary connect --register-hook` (auto-selecting the sole detected client, or passing `--client all` across detected harnesses) to register the loopback read-only MCP endpoint (`http://127.0.0.1:18090/mcp/`), write read-only MCP auto-approval trust where supported (`mcp__wary__*` and `mcp__plugin_wary_wary__*` in Claude Code, `default_tools_approval_mode = "auto"` in Codex, `mcpServers.wary.trust = true` in Gemini CLI), and merge the client prompt hook cleanly on `claude`, `codex`, and `gemini-cli` without overwriting existing hooks (`cursor`, `windsurf`, and `copilot` register MCP + global skills without a prompt-hook adapter). **Keep read-only MCP auto-trust enabled by default:** every Wary MCP tool is strictly loopback and read-only (`readOnlyHint=True`, zero write/delete tools), so never pass `--no-trust-mcp` unilaterally or fall back to untrusted manual `claude mcp add` unless the user explicitly asks to opt out. If a client harness (such as Claude Code's auto-mode classifier) restricts agents from editing its own settings file, ask the user to run `wary connect --register-hook` once in their terminal (or approve that command by name) so auto-trust and hooks are both applied cleanly.
+2. Run `wary connect --register-hook` (auto-selecting the sole detected client, or passing `--client all` across detected harnesses) to register the loopback read-only MCP endpoint (`http://127.0.0.1:18090/mcp/`), add read-only MCP tool approval entries where supported (`mcp__wary__*` and `mcp__plugin_wary_wary__*` in Claude Code, `default_tools_approval_mode = "auto"` in Codex, `mcpServers.wary.trust = true` in Gemini CLI; pass `--no-trust-mcp` if the user prefers per-call prompts), and merge the client prompt hook cleanly on `claude`, `codex`, and `gemini-cli` without overwriting existing hooks (`cursor`, `windsurf`, and `copilot` register MCP + global skills without a prompt-hook adapter). If a client restricts an agent from editing its own settings file, ask the user to run `wary connect --register-hook` directly in their terminal.
 3. **Set up automatic nightly scheduled capture (30-day lookback, daily-capped default):** Preview and, with user approval, authorize the user's native chat folder(s) (`codex=...`, `claude-code=...`) with Wary's default 30-day lookback window, 20-source per-run cap, and daily spend/call caps, then register the OS nightly task so memory stays fresh automatically without manual `/wary-capture` runs:
    ```sh
    wary schedule configure --source <kind>=<folder> --group wary-dev-walkthrough --registry data/state/identity-walkthrough --profile local --dollars 0 --calls 80 --approve

@@ -57,7 +57,7 @@ JUDGE_TWO_QUESTION = True
 DIRECT_KINDS = frozenset({'DECISION', 'CORRECTION', 'REQUIREMENT'})
 CONTEXT_KINDS = frozenset({'PRINCIPLE', 'PHILOSOPHY', 'PREFERENCE', 'COMMITMENT', 'OPTION', 'PROPOSAL', 'DELIVERABLE',
                            'PROJECT_STATE', 'PROJECT_RISK', 'PROJECT_PURPOSE', 'PROJECT_ROLE', 'PROJECT_RESPONSIBILITY',
-                           'PROJECT_LINK', 'PROJECT_GAIN', 'NODE PROPERTY', 'NODE RELATIONSHIP'})
+                           'PROJECT_LINK', 'PROJECT_GAIN', 'STATE_EVENT', 'NODE PROPERTY', 'NODE RELATIONSHIP'})
 # Kinds whose meaning is tied to a specific project/moment; never surface cross-project in ambient turns
 # when their project_names are disjoint from the active workspace/conversation context.
 PROJECT_LOCAL_KINDS = frozenset({'PROJECT_STATE', 'PROJECT_RISK', 'PROJECT_PURPOSE', 'PROJECT_ROLE',

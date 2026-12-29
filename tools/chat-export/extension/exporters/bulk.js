@@ -1,4 +1,4 @@
-// Whole-account export. Paste after claude.js, chatgpt.js, gemini.js, or muse.js, in the matching site's tab.
+// Whole-account export. Paste after claude.js, chatgpt.js, gemini.js, muse.js, or antigravity.js, in the matching site's tab.
 //   await bulkList()                 -> enumerates every chat, auto-names files, returns counts per source
 //   await bulkList({skip: [...]})    -> same, minus chats already on disk (pass their 8-char id prefixes)
 //   await bulkList({updatedSince})   -> incremental: only chats created or updated after that ISO time
@@ -11,7 +11,7 @@
 // download, which is unworkable at hundreds of chats. Split bundles locally with unbundle.py.
 // File stems: <kebab-title, 60 chars>-<first 8 of id>, prefixed chatgpt- for ChatGPT, so titles never collide.
 window.bulkList = async ({ skip = [], updatedSince = null } = {}) => {
-  const site = location.hostname.includes('chatgpt') ? 'chatgpt' : location.hostname.includes('gemini') ? 'gemini' : location.hostname.includes('muse') ? 'muse' : 'claude';
+  const site = location.hostname.includes('chatgpt') ? 'chatgpt' : location.hostname.includes('gemini') ? 'gemini' : location.hostname.includes('muse') ? 'muse' : location.hostname.includes('antigravity') ? 'antigravity' : 'claude';
   const kebab = s => (s || 'untitled').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'untitled';
   const found = new Map();
   if (window.__bulk?.running) return { error: 'export already running' };
@@ -95,6 +95,14 @@ window.bulkList = async ({ skip = [], updatedSince = null } = {}) => {
       if (typeof window.museSessions !== 'function') throw new Error('muse.js not loaded');
       for (const s of rows(await window.museSessions())) {
         add(s.is_primary ? 'main' : (s.archived ? 'archived' : 'threads'), s.session_id, s.title ?? null, s.updated_at ?? s.created_at ?? null);
+      }
+    } else if (site === 'antigravity') {
+      if (typeof window.antigravityList !== 'function') throw new Error('antigravity.js not loaded');
+      const listed = await window.antigravityList();
+      for (const issue of listed.issues || []) issues.push(issue);
+      if (listed.rateLimited) rateLimited = true;
+      for (const c of rows(listed.chats || [])) {
+        add(c.archived ? 'archived' : 'cloud', c.id, c.title ?? null, c.updated_at ?? c.created_at ?? null);
       }
     } else if (site === 'gemini') {
       const wiz = window.WIZ_global_data || {};
@@ -213,7 +221,7 @@ window.bulkList = async ({ skip = [], updatedSince = null } = {}) => {
   const ms = t => (t == null ? null : typeof t === 'number' ? (t < 1e12 ? t * 1000 : t) : Date.parse(t));
   const skipSet = new Set(skip);
   const all = [...found].map(([id, c]) => ({
-    id, name: `${site === 'chatgpt' ? 'chatgpt-' : site === 'gemini' ? 'gemini-' : site === 'muse' ? 'muse-' : ''}${kebab(c.title)}-${id.slice(0, 8)}`, relation: null, updated: ms(c.updated),
+    id, name: `${site === 'chatgpt' ? 'chatgpt-' : site === 'gemini' ? 'gemini-' : site === 'muse' ? 'muse-' : site === 'antigravity' ? 'antigravity-' : ''}${kebab(c.title)}-${id.slice(0, 8)}`, relation: null, updated: ms(c.updated),
   }));
   const fresh = since == null ? all : all.filter(i => i.updated == null || i.updated > since);
   const items = fresh.filter(i => !skipSet.has(i.id.slice(0, 8))).map(({ updated, ...i }) => i);
@@ -244,7 +252,7 @@ window.bulkStart = ({ flushEvery = 100, prefix = `${window.__bulk?.site}-bundle`
     else (window.__bundle ??= []).push({ filename: listing, blob: listingBlob });
     b.listingQueued = listing;
   }
-  const run = b.site === 'chatgpt' ? exportChatGPT : b.site === 'gemini' ? exportGemini : b.site === 'muse' ? exportMuse : exportClaude;
+  const run = b.site === 'chatgpt' ? exportChatGPT : b.site === 'gemini' ? exportGemini : b.site === 'muse' ? exportMuse : b.site === 'antigravity' ? exportAntigravity : exportClaude;
   b.running = true; b.done = false; b.stop = b.listingRateLimited; b.rateLimited = b.listingRateLimited;
   b.part ??= 0; b.sinceFlush = 0;
   const flush = () => flushBundle(`${prefix}-part${++b.part}.jsonl`);

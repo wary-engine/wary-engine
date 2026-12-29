@@ -1051,6 +1051,7 @@ async def investigate(args):
                     limit_per_node=min(limit_n, 20),
                     history=True,
                     group_assertions=False,
+                    verbose=True,
                 )
                 try:
                     return await graph.call('get_node_claims', dict(base_args, include_outgoing=True))

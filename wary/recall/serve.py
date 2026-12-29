@@ -110,7 +110,7 @@ def _build_mcp_instructions(
         "",
         "Lookup order:",
         "- Claims & wording: search_claims (semantic + reranked claims with authorship, adoption, evidence UUIDs) and search_episodes (BM25 verbatim source turns).",
-        "- Known subject: resolve_nodes (exact/hybrid) -> get_node_claims (defaults to DECISION/CORRECTION/REQUIREMENT); resolve_mentions finds stored names in text; get_node_links reads containment/project edges.",
+        "- Known subject: resolve_nodes (exact/hybrid) -> get_node_claims (defaults to DECISION/CORRECTION/REQUIREMENT/STATE_EVENT); resolve_mentions finds stored names in text; get_node_links reads containment/project edges.",
         "- Source context: get_source_windows (position='around'|'tail'|'head') for bounded neighboring turns; get_source_episodes for complete verbatim text.",
         "- Inventories & audits: inspect_graph (view='projects'|'dossier'|...) or prepared_view (topic inventory).",
     ]
@@ -709,7 +709,7 @@ async def source_windows(server, episode_uuids: list[str], before: str | None = 
         return {"error": "Source window lookup failed; retry later."}
 
 
-async def node_read(server, operation, values, *, _log_walk: bool = True, **options) -> dict:
+async def node_read(server, operation, values, *, _log_walk: bool = True, verbose: bool | None = None, **options) -> dict:
     """Shared deterministic node readers, scoped to the initialized group."""
     from wary.recall import node_reads
     walk_log = _walk_log_path() if (_log_walk and operation in ('resolve_nodes', 'get_node_claims', 'get_node_links')) else None
@@ -718,13 +718,17 @@ async def node_read(server, operation, values, *, _log_walk: bool = True, **opti
     service = getattr(server, 'graphiti_service', None)
     seeds = values if (operation in ('get_node_claims', 'get_node_links') and isinstance(values, list)) else []
     payload: dict
-    if not group or service is None:
+    if verbose is not None and type(verbose) is not bool:
+        payload = {'error': 'verbose must be a boolean.'}
+    elif not group or service is None:
         payload = {'error': 'Node lookup is unavailable until the configured group is initialized.'}
     else:
         try:
             client = await service.get_client()
             result = await getattr(node_reads, operation)(client.driver, group, values, **options)
             payload = json.loads(json.dumps(result, default=str))
+            if operation == 'get_node_claims' and not verbose and 'error' not in payload:
+                payload = compact_node_claims_payload(payload)
         except ValueError as exc:
             from wary.graph.assertion_reader import AssertionCorrespondenceError
             if isinstance(exc, AssertionCorrespondenceError):
@@ -841,10 +845,205 @@ async def graph_traverse(
 
 
 MAX_SEARCH_QUERY_CHARS = 2000
+COMPACT_QUOTE_MAX_CHARS = 360
+_COMPACT_CLAIM_DROP = frozenset({
+    "extraction", "identity", "authored_by", "source_node_uuid", "start_turn", "end_turn",
+})
+
+
+def _compact_iso(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    return value[:-6] + "Z" if value.endswith("+00:00") else value
+
+
+def _compact_evidence_entry(entry: dict, *, claim_actor: str | None = None) -> dict:
+    """Normalize one evidence span: keep exact quote (bounded) + provenance, drop duplicated sentence/noise."""
+    out: dict = {}
+    if entry.get("episode"):
+        out["episode"] = entry["episode"]
+    if entry.get("message") is not None:
+        out["message"] = entry["message"]
+    quote = (entry.get("quote") or "").strip() if isinstance(entry.get("quote"), str) else ""
+    sentence = (entry.get("sentence") or "").strip() if isinstance(entry.get("sentence"), str) else ""
+    text = quote or sentence
+    if text:
+        if len(text) > COMPACT_QUOTE_MAX_CHARS:
+            out["quote"] = text[:COMPACT_QUOTE_MAX_CHARS].rstrip() + "…"
+            out["quote_truncated"] = True
+        else:
+            out["quote"] = text
+    if "verbatim" in entry:
+        out["verbatim"] = bool(entry["verbatim"])
+    match_val = entry.get("match")
+    if isinstance(match_val, str) and match_val and match_val != "exact":
+        out["match"] = match_val
+    speaker = entry.get("speaker")
+    if isinstance(speaker, str) and speaker and speaker != claim_actor:
+        out["speaker"] = speaker
+    for key in ("quoted", "reply", "reply_message", "outside_source", "external", "stated_at", "source", "url"):
+        val = entry.get(key)
+        if val not in (None, "", [], {}, False):
+            out[key] = _compact_iso(val) if key == "stated_at" else val
+    return out
+
+
+def _compact_claim_leaf(leaf: dict) -> dict:
+    """Compact & field-normalize a single claim dict for agent consumption without losing provenance."""
+    if not isinstance(leaf, dict):
+        return leaf
+    default_contract = owner.contract("record")
+    actor = leaf.get("actor") if isinstance(leaf.get("actor"), str) else None
+    out: dict = {}
+    for key, val in leaf.items():
+        if key in _COMPACT_CLAIM_DROP:
+            continue
+        if val in (None, "", [], {}):
+            continue
+        if key == "current" and val is True:
+            continue
+        if key == "contract" and val == default_contract:
+            continue
+        if key == "actor_role" and actor and isinstance(val, str) and val.lower() == actor.lower():
+            continue
+        if key in ("valid_at", "invalid_at", "decided_at"):
+            out[key] = _compact_iso(val)
+            continue
+        if key == "rerank_score" and isinstance(val, (int, float)):
+            out[key] = round(float(val), 4)
+            continue
+        if key == "evidence" and isinstance(val, list):
+            evs = [_compact_evidence_entry(e, claim_actor=actor) for e in val if isinstance(e, dict)]
+            if evs:
+                out["evidence"] = evs
+            continue
+        if key == "adoption" and isinstance(val, list):
+            adoptions = []
+            for entry in val:
+                if not isinstance(entry, dict):
+                    continue
+                ad = {k: v for k, v in entry.items() if k != "evidence" and v not in (None, "", [], {})}
+                if isinstance(entry.get("evidence"), list):
+                    evs = [_compact_evidence_entry(e, claim_actor=actor) for e in entry["evidence"] if isinstance(e, dict)]
+                    if evs:
+                        ad["evidence"] = evs
+                adoptions.append(ad)
+            if adoptions:
+                out["adoption"] = adoptions
+            continue
+        if key == "relations" and isinstance(val, list):
+            rels = [
+                {rk: (_compact_iso(rv) if rk in ("valid_at", "decided_at") else rv)
+                 for rk, rv in r.items() if rv not in (None, "", [], {})}
+                for r in val if isinstance(r, dict)
+            ]
+            if rels:
+                out["relations"] = rels
+            continue
+        out[key] = val
+    return out
+
+
+def _compact_assertion_unit(unit: dict) -> dict:
+    if not isinstance(unit, dict):
+        return unit
+    out = {k: v for k, v in unit.items()
+           if k not in ("evidence_interpretation", "correspondence_digest", "review_plan_revision")
+           and v not in (None, "", [], {})}
+    if isinstance(unit.get("source_families"), list):
+        out["source_families"] = [
+            dict(
+                {fk: fv for fk, fv in fam.items() if fk != "revisions" and fv not in (None, "", [], {})},
+                revisions=[_compact_claim_leaf(leaf) for leaf in (fam.get("revisions") or ())],
+            )
+            for fam in unit["source_families"] if isinstance(fam, dict)
+        ]
+    return out
+
+
+def compact_retrieval_trace(trace: dict | None, *, returned: int) -> dict:
+    """Replace verbose RRF/channel UUID dumps with a concise retrieval summary (use verbose=true for full trace)."""
+    if not isinstance(trace, dict):
+        return {"returned": returned}
+    out: dict = {}
+    if trace.get("strategy"):
+        out["strategy"] = trace["strategy"]
+    out["returned"] = returned
+    if trace.get("before"):
+        out["before"] = _compact_iso(trace["before"])
+    if trace.get("group_assertions"):
+        out["group_assertions"] = True
+    if trace.get("project_scope"):
+        out["project_scope"] = trace["project_scope"]
+    if trace.get("named_scope"):
+        out["named_scope"] = trace["named_scope"]
+    sf = trace.get("superseded_follow")
+    if isinstance(sf, dict) and sf.get("resolved_count"):
+        out["superseded_followed"] = int(sf["resolved_count"])
+    rr = trace.get("reranker")
+    if isinstance(rr, dict) and rr.get("truncated"):
+        out["reranker_truncated"] = True
+    return out
+
+
+def compact_claim_payload(payload: dict) -> dict:
+    """Compact a `search_claims` response while preserving every provenance & reasoning field."""
+    if not isinstance(payload, dict) or "error" in payload:
+        return payload
+    out: dict = {}
+    if "group" in payload:
+        out["group"] = payload["group"]
+    if isinstance(payload.get("assertions"), list):
+        units = [_compact_assertion_unit(u) for u in payload["assertions"]]
+        out["assertions"] = units
+        if isinstance(payload.get("counts"), dict):
+            out["counts"] = payload["counts"]
+        returned = len(units)
+    else:
+        claims = [_compact_claim_leaf(c) for c in (payload.get("claims") or ())]
+        out["claims"] = claims
+        returned = len(claims)
+    out["retrieval"] = compact_retrieval_trace(payload.get("retrieval"), returned=returned)
+    return out
+
+
+def compact_node_claims_payload(payload: dict) -> dict:
+    """Compact a `get_node_claims` response across all returned node buckets."""
+    if not isinstance(payload, dict) or "error" in payload:
+        return payload
+    out: dict = {}
+    for key in ("group", "kinds", "limit_per_node", "history", "before", "group_assertions"):
+        val = payload.get(key)
+        if val not in (None, False) or key in ("group", "limit_per_node"):
+            out[key] = _compact_iso(val) if key == "before" else val
+    results = []
+    for row in payload.get("results") or ():
+        if not isinstance(row, dict):
+            continue
+        item: dict = {"node_uuid": row.get("node_uuid"), "available": row.get("available")}
+        node = row.get("node")
+        if isinstance(node, dict):
+            item["node"] = {k: v for k, v in node.items() if v not in (None, "", [], {})}
+        if isinstance(row.get("assertions"), list):
+            item["assertions"] = [_compact_assertion_unit(u) for u in row["assertions"]]
+            if isinstance(row.get("counts"), dict):
+                item["counts"] = row["counts"]
+            if row.get("eligible_assertion_unit_count") is not None:
+                item["eligible_assertion_unit_count"] = row["eligible_assertion_unit_count"]
+        else:
+            item["claims"] = [_compact_claim_leaf(c) for c in (row.get("claims") or ())]
+        for opt in ("next_cursor", "mention_episodes", "eligible_leaf_count", "returned_unit_count", "truncated"):
+            val = row.get(opt)
+            if val not in (None, [], {}):
+                item[opt] = val
+        results.append(item)
+    out["results"] = results
+    return out
 
 
 async def claim_search(server, query, limit=10, history=False, kind=None, before=None, rerank=True, project=None,
-                       group_assertions=False, exclude_kinds: list[str] | None = None) -> dict:
+                       group_assertions=False, exclude_kinds: list[str] | None = None,
+                       verbose: bool = False) -> dict:
     """Accepted records (contract wary-record and the side passes in records.SERVED) in the configured group only, with authorship, adoption and evidence."""
     from wary.graph import records
 
@@ -869,6 +1068,8 @@ async def claim_search(server, query, limit=10, history=False, kind=None, before
         return _finish({"error": "Limit must be an integer between 1 and 50."})
     if type(group_assertions) is not bool:
         return _finish({"error": "group_assertions must be a boolean."})
+    if type(verbose) is not bool:
+        return _finish({"error": "verbose must be a boolean."})
     from wary.recall import project_scope
     try:
         project_scope.request(project)
@@ -900,7 +1101,8 @@ async def claim_search(server, query, limit=10, history=False, kind=None, before
                                            **(dict(project=project) if project is not None else {}),
                                            **(dict(group_assertions=True) if group_assertions else {}))
         payload = claims if group_assertions else dict(claims=claims)
-        return _finish(json.loads(json.dumps(dict(group=group, **payload, retrieval=trace), default=str)))
+        raw_result = json.loads(json.dumps(dict(group=group, **payload, retrieval=trace), default=str))
+        return _finish(raw_result if verbose else compact_claim_payload(raw_result))
     except records.ClaimScoringError as exc:
         return _finish(dict(error=str(exc), status='reranker-unavailable'))
     except Exception as exc:
@@ -1261,25 +1463,27 @@ def restrict(server, *, tool_profile: str | None = None) -> None:
     async def get_node_claims(node_uuids: list[str], kinds: list[str] | None = None,
                               limit_per_node: int = 10, history: bool = False,
                               before: str | None = None, group_assertions: bool = False,
-                              after: dict | None = None, include_outgoing: bool = False) -> dict:
-        """Read exact TARGET-subject claims for 1-50 node UUIDs (default kinds: DECISION, CORRECTION, REQUIREMENT;
-        limit_per_node 1-50; sorted valid_at desc). Pass history/before, group_assertions, or cursor after."""
+                              after: dict | None = None, include_outgoing: bool = False,
+                              verbose: bool = False) -> dict:
+        """Read exact TARGET-subject claims for 1-50 node UUIDs (default kinds: DECISION, CORRECTION, REQUIREMENT, STATE_EVENT;
+        limit_per_node 1-50; sorted valid_at desc). Pass history/before, group_assertions, cursor after, or verbose=true for full receipts."""
         return await node_read(server, 'get_node_claims', node_uuids, kinds=kinds,
                                limit_per_node=limit_per_node, history=history,
                                before=before, group_assertions=group_assertions, after=after,
-                               include_outgoing=include_outgoing)
+                               include_outgoing=include_outgoing, verbose=verbose)
 
     @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def search_claims(query: str, limit: int = 10, history: bool = False, kind: str | None = None,
                             before: str | None = None, rerank: bool = True, project: str | None = None,
-                            group_assertions: bool = False, exclude_kinds: list[str] | None = None) -> dict:
+                            group_assertions: bool = False, exclude_kinds: list[str] | None = None,
+                            verbose: bool = False) -> dict:
         """Search accepted memory records (current committed only unless history=true). Returns derived statements,
-        kind, actor/authored_by, decided_by/decided_at, separate owner adoption, and verbatim evidence UUIDs
-        (verify via get_source_episodes). Filter by kind or exclude_kinds, ISO cutoff before, or project name/UUID
-        (unresolved scope returns 0). group_assertions=true groups reviewed revisions; rerank=false skips cross-encoder."""
+        kind, actor, decided_by/decided_at, separate owner adoption, and verbatim evidence UUIDs (verify via
+        get_source_episodes). Filter by kind/exclude_kinds, ISO before, or project. Pass group_assertions=true,
+        rerank=false, or verbose=true for full receipts and retrieval trace."""
         return await claim_search(server, query, limit=limit, history=history, kind=kind, before=before,
                                   rerank=rerank, project=project, group_assertions=group_assertions,
-                                  exclude_kinds=exclude_kinds)
+                                  exclude_kinds=exclude_kinds, verbose=verbose)
 
     @server.mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def search_episodes(query: str, limit: int = 5, before: str | None = None,

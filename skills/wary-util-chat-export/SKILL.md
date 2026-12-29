@@ -1,21 +1,21 @@
 ---
 name: wary-util-chat-export
-description: Set up and run the bundled local Chrome, Edge, or Brave Native Messaging bridge and CLI (`tools/chat-export/`) to export selected or incremental ChatGPT, Claude, Gemini, and Muse browser conversations (plus generated artifacts) into validated flat JSON ready for `wary admit --kind chat-export`.
+description: Set up and run the bundled local Chrome, Edge, or Brave Native Messaging bridge and CLI (`tools/chat-export/`) to export selected or incremental ChatGPT, Claude, Gemini, Muse, and Antigravity Remote browser conversations (plus generated artifacts) into validated flat JSON ready for `wary admit --kind chat-export`.
 ---
 
 # Wary browser chat export (`wary-util-chat-export`)
 
-Capture active branches and generated artifacts from signed-in `chatgpt.com`, `claude.ai`, `gemini.google.com`, and `muse.ai` tabs into validated flat JSON and companion files, using the bundled local MV3 extension (`<WARY_CHECKOUT>/tools/chat-export/extension/`) and provider-agnostic CLI (`<WARY_CHECKOUT>/tools/chat-export/cli.py`).
+Capture active branches and generated artifacts from signed-in `chatgpt.com`, `claude.ai`, `gemini.google.com`, `muse.ai`, and `antigravity.google.com` tabs into validated flat JSON and companion files, using the bundled local MV3 extension (`<WARY_CHECKOUT>/tools/chat-export/extension/`) and provider-agnostic CLI (`<WARY_CHECKOUT>/tools/chat-export/cli.py`).
 
 > **Working from another workspace (including Claude Code plugin installs):** Resolve `<WARY_KIT>` first (`<WARY_ROOT>/kit/` for wheel/plugin installs, such as `%LOCALAPPDATA%\Wary\kit` on Windows, `~/Library/Application Support/Wary/kit` on macOS, `~/.local/share/wary/kit` on Linux; or the checkout root for source installs) and prefix `tools/chat-export/...` commands with `<WARY_KIT>/`.
 
 ## Non-Negotiable Rules
 
-1. **Keep credentials in the browser tab.** The local MV3 extension (`tools/chat-export/extension/manifest.json`) restricts `host_permissions` strictly to `https://chatgpt.com/*`, `https://claude.ai/*`, `https://gemini.google.com/*`, and `https://muse.ai/*`, makes zero external network calls, and never exports cookies or bearer tokens. Never ask the user to paste cookies, tokens, or passwords into a shell or chat.
+1. **Keep credentials in the browser tab.** The local MV3 extension (`tools/chat-export/extension/manifest.json`) restricts `host_permissions` strictly to `https://chatgpt.com/*`, `https://claude.ai/*`, `https://gemini.google.com/*`, `https://muse.ai/*`, and `https://antigravity.google.com/*`, makes zero external network calls, and never exports cookies or bearer tokens. Never ask the user to paste cookies, tokens, or passwords into a shell or chat.
 2. **Require explicit owner approval before enumerating or exporting.** Confirm the target URLs or bulk scope (`--site`, `--incremental`, `--dest`) before starting any export. Do not treat `--dry-run` or `cli.py status` as permission to pull an entire account.
 3. **Screen before admitting into Wary Engine.** Ensure `data/screen.txt` is configured (see [`wary-util-onboard`](../wary-util-onboard/SKILL.md#3-populate-confidential-screening-rules-datascreentxt-required-gate)) and run `python -m wary.intake.scrub check` on exported files before running `wary admit --kind chat-export --approve`.
 4. **Respect rate limits.** Treat HTTP 429 as a stop and cooldown signal, never something to hammer through.
-5. **Muse requires a visible foreground tab.** `muse.ai` connects its attested-VM gateway only in an active visible tab. `--site all` defaults to background-safe sites (`chatgpt`, `claude`, `gemini`) so unattended runs never exit `4` when `muse.ai` is closed; pass `--site muse` (or `--site all --include-muse`) only when a visible signed-in `muse.ai` tab is open.
+5. **Optional sites (`muse`, `antigravity`).** `--site all` defaults to `chatgpt`, `claude`, and `gemini` so unattended runs never exit `4` when optional platforms are unused or closed. Pass `--site antigravity` (or `--site all --include-antigravity`) for cloud Antigravity Remote runs (local `rc~` Remote Control sessions are skipped automatically so they never duplicate disk transcripts). `muse.ai` connects its attested-VM gateway only in a visible foreground tab; pass `--site muse` (or `--site all --include-muse`) only when a visible signed-in `muse.ai` tab is open.
 
 ## 1. One-Time Setup (Chrome, Edge, or Brave Bridge)
 
@@ -31,7 +31,7 @@ Works from any terminal, AI coding harness, or scheduled task without triggering
    - Turn on **Developer mode**.
    - Click **Load unpacked** and select `tools/chat-export/extension/`.
    - The manifest pins deterministic extension ID `bdaginmdpkmhpbeidkhcjkdonhnemlhk`, so it binds automatically to `dev.wary.chat_export`. On a fresh install, the extension opens its Details page (`chrome://extensions/?id=bdaginmdpkmhpbeidkhcjkdonhnemlhk`) automatically so the user can flip **Allow in Incognito** (Brave: **Allow in Private**, Edge: **Allow in InPrivate**) in one click; the toolbar popup also exposes **Enable in Private / Incognito** whenever disabled.
-3. **Verify bridge connectivity and sign-in state** (pass `--site chatgpt|claude|gemini|muse` if you only use specific sites; `--site all` checks ChatGPT, Claude, and Gemini together):
+3. **Verify bridge connectivity and sign-in state** (pass `--site chatgpt|claude|gemini|muse|antigravity` if you only use specific sites; `--site all` checks ChatGPT, Claude, and Gemini together):
    ```sh
    python tools/chat-export/install_bridge.py status
    python tools/chat-export/cli.py status --site <site>
@@ -52,6 +52,7 @@ python tools/chat-export/cli.py export \
   --url https://chatgpt.com/c/<id> \
   --url https://claude.ai/chat/<id> \
   --url https://gemini.google.com/app/<id> \
+  --url https://antigravity.google.com/remote/<uuid> \
   --dest sources/exports/_incoming
 ```
 
@@ -92,7 +93,7 @@ python -I tools/chat-export/muse_eyi.py "PATH_TO_EYI_PACKAGE.zip" --dest sources
 
 ### Manual console fallback (without the extension)
 
-If the user prefers not to install the browser extension, use the standalone single-chat console scripts (`chatgpt.js`, `claude.js`, `gemini.js`, `muse.js`, `bulk.js`) plus `unbundle.py`, `validate.py`, and `finalize.py`, or admit official account exports (`--kind chatgpt-export` / `--kind claude-export`). See [tools/chat-export/README.md](../../tools/chat-export/README.md) for exact commands.
+If the user prefers not to install the browser extension, use the standalone single-chat console scripts (`chatgpt.js`, `claude.js`, `gemini.js`, `muse.js`, `antigravity.js`, `bulk.js`) plus `unbundle.py`, `validate.py`, and `finalize.py`, or admit official account exports (`--kind chatgpt-export` / `--kind claude-export`). See [tools/chat-export/README.md](../../tools/chat-export/README.md) for exact commands.
 
 ## 3. Screen and Admit into Wary Engine
 

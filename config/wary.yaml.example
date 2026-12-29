@@ -53,6 +53,8 @@ llm:
   #   librarian: model-id
   #   scrub: model-id
   #   links: model-id
+  #   state: model-id
+  #   resonance: model-id
   # Guided setup records each role it qualified under role_routes. Each list
   # accepts only models authorized for that role. Prefer qualified local
   # models, then signed-in Codex (codex-seat) or Claude Code (claude-seat), then an API-key provider. For example:
@@ -194,6 +196,10 @@ links:
   #   - intranet.example.com
   # exclude_paths:
   #   - /private-org/
+
+# Optional opt-in clean-room extraction lenses (default OFF: []).
+# extract:
+#   lenses: []  # available: deliverable, world, project, state, resonance
 
 # Optional foreground hook contention policy (when sharing one local GPU pool with batch work):
 # hook:

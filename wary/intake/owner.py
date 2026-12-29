@@ -580,7 +580,7 @@ def contract(name: str) -> str:
 
 _SCHEMA_TOKEN_RE = re.compile(
     r'(?:\b|(?<=%27))wary(_[a-z0-9_]*|'
-    r'-(?:record(?:-[a-z0-9]+)?|facet|observation|dev-[A-Za-z0-9_-]*|dev-|project(?:-[a-z0-9_-]+)?|'
+    r'-(?:record(?:-[a-z0-9]+)?|facet|observation|resonance|dev-[A-Za-z0-9_-]*|dev-|project(?:-[a-z0-9_-]+)?|'
     r'link|email(?:-[a-z0-9_-]+)?|philosophy|world|artifact|concept-correspondence(?:-[a-z0-9_-]+)?|'
     r'assertion-correspondence(?:-[a-z0-9_-]+)?|same-claim(?:-[a-z0-9_-]+)?|person(?:-[a-z0-9_-]+)?|'
     r'entity-binding|assistant-family|conversation|backup(?:-[a-z0-9_-]+)?|mem(?:-[a-z0-9_-]+)?|'

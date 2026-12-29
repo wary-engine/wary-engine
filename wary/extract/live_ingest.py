@@ -45,7 +45,7 @@ from wary.intake import owner
 
 DEFAULT_LENSES = ('governing', 'principles', 'standing')
 CORE_LENSES = ('governing', 'principles', 'standing', 'open')
-SUPPORTED_LENSES = ('governing', 'principles', 'standing', 'open', 'deliverable', 'world', 'project')
+SUPPORTED_LENSES = ('governing', 'principles', 'standing', 'open', 'deliverable', 'world', 'project', 'state', 'resonance')
 _FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\r?\n?(.*?)\r?\n?\s*```\s*$', re.DOTALL | re.IGNORECASE)
 
 
@@ -294,10 +294,11 @@ def checked_window_output(manifest, child):
             if (not manifest['packets'][child['lens']].get('empty_owner_floor')
                     or any(message.get('role') == 'user' and message.get('text', '').strip() for message in messages)):
                 raise ValueError('Private no-owner gate disagrees with the source')
-        elif rule == 'philosophy-prefilter' and child['lens'] == 'philosophy':
+        elif rule == f"{child['lens']}-prefilter" and child['lens'] in ('philosophy', 'resonance'):
             from wary.extract.lenses import registered_lens_specs
-            if registered_lens_specs()['philosophy'].prefilter(messages):
-                raise ValueError('Private philosophy gate disagrees with the source')
+            spec = registered_lens_specs()[child['lens']]
+            if spec.prefilter is None or spec.prefilter(messages):
+                raise ValueError(f"Private {child['lens']} gate disagrees with the source")
         else:
             raise ValueError('Unknown private deterministic window gate')
         if any(_load_json_output(Path(child['output_path']), list_key=child['list_key']).values()):
@@ -690,11 +691,28 @@ def _ensure_admitted(args) -> tuple[str | None, dict | None]:
             'command': cmd_hint,
         }
 
-    admit_argv = ['--kind', args.kind, '--path', str(path), '--approve']
+    # Freeze the exact approved bytes into an immutable snapshot before admitting so a live
+    # session transcript growing later cannot invalidate personal-sources.json's SHA-256 pin.
+    # Use a compact sha[:16] directory to stay under Windows MAX_PATH (matching recurring_sources._snapshot).
+    snapshot_path = None
+    for prefix in (sha[:16], sha[:32], sha):
+        candidate = _state_root() / 'data/state/source-snapshots' / prefix / path.name
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with candidate.open('xb') as stream:
+                stream.write(content)
+            snapshot_path = candidate
+            break
+        except FileExistsError:
+            if candidate.read_bytes() == content:
+                snapshot_path = candidate
+                break
+    if snapshot_path is None:
+        raise ValueError(f'existing admission snapshot failed its byte pin: {sha[:16]}')
+
+    admit_argv = ['--kind', args.kind, '--path', str(snapshot_path), '--ref', ref, '--approve']
     if getattr(args, 'no_screen_rules', False):
         admit_argv.append('--no-screen-rules')
-    if args.ref:
-        admit_argv += ['--ref', args.ref]
     if args.conversation_id:
         admit_argv += ['--conversation-id', args.conversation_id]
     # Run admit.main() in-process with stdout captured so our CLI stdout stays clean single-JSON.
@@ -981,6 +999,11 @@ def _cmd_prepare(args, claims) -> int:
             mode = plan_doc['mode']
             if new_only and mode not in ('new', 'grown', 'unchanged'):
                 raise ValueError(f'{ref}: cannot prove an unprocessed suffix ({mode})')
+            if mode == 'changed' and plan_doc.get('reason') == 'native dialogue identity or provenance changed':
+                raise ValueError(
+                    f"{ref}: existing episodes match content but differ in native identity or provenance; "
+                    "aborting before extraction (projector verify would refuse)"
+                )
             if mode == 'unchanged':
                 manifest = {
                     'contract': 'wary-live-ingest-v1',
@@ -1588,7 +1611,7 @@ def _commit_prepared(args, run_dir, manifest, group, profile, target_id) -> int:
         with contextlib.redirect_stdout(io.StringIO()):
             layer_open.merge(combined_path, run_dir / 'open' / source_name / 'accepted.json', messages_path)
 
-    # Merge any opted-in clean-room lenses (`deliverable`, `world`, `project`) into the combined artifact so they
+    # Merge any opted-in clean-room lenses (`deliverable`, `world`, `project`, `state`) into the combined artifact so they
     # validate and project through the exact same `records.validate` / `identity.py` / `projector.py` seam,
     # keeping `combined['layers']` as a dict[str, str] for resolve_pending.py compatibility.
     extra_lenses = [lens for lens in lenses if lens not in CORE_LENSES]

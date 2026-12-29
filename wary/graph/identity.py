@@ -232,7 +232,7 @@ def family(kind: str) -> str:
         return 'deliverable'
     if kind in ('OWNS', 'USES'):
         return 'world:' + kind
-    if kind.startswith('PROJECT_') or kind == 'PHILOSOPHY':
+    if kind.startswith('PROJECT_') or kind in ('PHILOSOPHY', 'STATE_EVENT'):
         return 'lens:' + kind
     return 'principle' if kind == 'PRINCIPLE' else 'resonance' if kind == 'RESONANCE' else 'governing'
 

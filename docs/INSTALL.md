@@ -11,10 +11,10 @@ If you have this repository or an extracted release ZIP locally, point your desk
 If you have not downloaded the repository yet, open your desktop AI app (Google Antigravity, Claude Desktop Code tab, ChatGPT Desktop Codex mode, Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, or VS Code Copilot) and optionally paste:
 
 ```text
-Read https://waryengine.com/install/ and help me install Wary Engine.
+Read https://waryengine.com/install.md and help me install Wary Engine.
 ```
 
-Wary Engine runs locally on your computer rather than inside a web browser tab or phone app. If you do not yet have a desktop AI app with local terminal access, install one first:
+Wary Engine runs locally on your computer rather than inside a web browser tab or phone app (see also the [web install guide](https://waryengine.com/install/)). If you do not yet have a desktop AI app with local terminal access, install one first:
 
 - **Gemini:** [Google Antigravity](https://antigravity.google/download)
 - **Claude:** [Claude Desktop](https://claude.ai/download) (open the **Code** tab)
@@ -31,7 +31,7 @@ Wary keeps one private personal graph locally on Windows, macOS, or Linux (**Pyt
 | Personal graph with OpenAI | The base Python package and an OpenAI API Platform key and approved budget. A ChatGPT or IDE subscription does not supply this key. Extraction, embeddings and paid recall use the configured provider. [OpenAI setup](INSTALL-AGENT.md#use-openai-with-a-personal-graph) |
 | Bring your own model | A supported OpenAI-compatible endpoint, its model names, dimensions, rates and endpoint-specific credentials. [Configuration template](../config/wary.yaml.example) |
 
-Local agents should follow **[AGENTS.md](../AGENTS.md)** and the **[agent installation playbook & command reference](INSTALL-AGENT.md)** to execute setup on the user's behalf across Windows, macOS, and Linux, pausing only for genuine user decisions (confidential screening rules, cloud/API authorization, or IT restrictions).
+Local agents can follow **[AGENTS.md](../AGENTS.md)** and the **[agent installation playbook & command reference](INSTALL-AGENT.md)** to set up Wary Engine across Windows, macOS, and Linux under the user's normal confirmation flow, checking explicitly on confidential screening rules, cloud/API authorization, and any IT restrictions.
 
 ## A successful first installation
 

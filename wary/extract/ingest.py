@@ -1203,6 +1203,8 @@ def currency(d: Path, args, env: dict) -> dict:
             select_cmd += ['--since', args.currency_since]
         if getattr(args, 'currency_include_project_state', False):
             select_cmd.append('--include-project-state')
+        if getattr(args, 'currency_include_state_events', False):
+            select_cmd.append('--include-state-events')
         said['select'] = last_json(run(select_cmd, env, SUBPROCESS_CWD), 'currency select')
     if args.currency == 'judge':
         judge_cmd = [STAGE_PYTHON, CURRENCY, 'judge', '--run', out, '--dollars', args.currency_dollars,
@@ -2058,6 +2060,8 @@ def main(argv=None) -> int:
                     help='optional reasoning effort passed to currency judge')
     ap.add_argument('--currency-include-project-state', action='store_true',
                     help='opt in to include PROJECT_STATE records in currency pair selection')
+    ap.add_argument('--currency-include-state-events', action='store_true',
+                    help='opt in to include STATE_EVENT records in currency pair selection')
     ap.add_argument('--currency-run', type=Path, help='the currency folder (default DIR/currency), e.g. an earlier '
                                                        'select/judge whose reviewed.json is to be applied')
     ap.add_argument('--whole', action='store_true', help='a grown source is processed whole, not for its new messages only '

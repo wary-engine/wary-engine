@@ -56,7 +56,7 @@ PREAMBLE = (
     "not changed by the later evidence. Absence of a link does not establish either agreement or conflict. "
     "More evidence is available with "
     "the Wary Engine MCP tools search_claims and get_source_episodes (episode UUIDs below). Use what bears on "
-    "the answer without narrating this mechanism.")
+    "the answer directly without explaining the memory lookup.")
 
 
 LATER = {'replaced_by': 'replaced by', 'refined_by': 'refined by', 'suspended_by': 'suspended by'}
