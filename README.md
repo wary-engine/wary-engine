@@ -8,7 +8,7 @@ Reasoning models and coding tools turn over every few months; your decisions, co
 
 Wary can use local GPU models, a signed-in Claude Code (`claude-seat`) or Codex (`codex-seat`) account, or a configured hosted provider. Extraction and recall judging are configured per role based on your device and installed harnesses, with explicit call and API-dollar limits. [Model qualification and reference measurements](docs/BENCHMARKS.md)
 
-**One cross-platform release (`v1.0.0` / `1.0.0`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.0`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and prereleases](docs/VERSIONING.md)
+**One cross-platform release (`v1.0.1` / `1.0.1`):** install the prebuilt universal wheel from PyPI (`wary-engine[local]==1.0.1`) or extract the release ZIP on Windows, macOS, or Linux, read the one-page [End-User Quick Reference (PDF)](Wary-Quick-Reference.pdf) and [Security & Scrubbing Architecture (PDF)](Wary-Security-Guide.pdf), try the offline example (`wary example` or `python example/run.py`), and hand setup to your AI agent ([AGENTS.md](AGENTS.md)) or run the `wary` commands below. [Version numbers and prereleases](docs/VERSIONING.md)
 
 ---
 
@@ -96,14 +96,14 @@ Runs the fictional [Lantern Seed Library handoff](example/Lantern-handoff.md) an
 ```sh
 python -m venv "<WARY_ROOT>/.venv"
 # Install from PyPI (recommended), from a release ZIP wheel, or with `pip install .` on a clone:
-"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0"
+"<WARY_VENV_PYTHON>" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.1"
 "<WARY_VENV_BIN>/wary" setup --init --install-skills
 "<WARY_VENV_BIN>/wary" database start --home "PATH_TO_NEO4J"
 "<WARY_VENV_BIN>/wary" setup --download-cpu-onnx
 "<WARY_VENV_BIN>/wary" database init-embeddings
 ```
 
-Fresh installs default `config/wary.yaml` to `group_id: wary-memory`. Authorize `wary-memory` in `data/state/destinations.json` ([Authorize a durable group](docs/OPERATOR.md#authorize-a-durable-group)) before enabling durable capture, or for a disposable first trial set `group_id: wary-dev-walkthrough` in `config/wary.yaml` (and pass `--group wary-dev-walkthrough` to `wary schedule configure`) so writer and reader share one group.
+Fresh installs default `config/wary.yaml` to `group_id: wary-memory`. Authorize it explicitly with `wary setup --authorize-group wary-memory` ([Authorize a durable group](docs/OPERATOR.md#authorize-a-durable-group)) before enabling durable capture, or pass `--group wary-dev-walkthrough` for an optional disposable trial.
 
 ### 3. Connect & enable nightly capture
 
@@ -111,8 +111,8 @@ Fresh installs default `config/wary.yaml` to `group_id: wary-memory`. Authorize 
 "<WARY_VENV_BIN>/wary" database autostart
 # Start the read-only reader in the current session (on Windows, `Start-ScheduledTask -TaskName "Wary Services"` or `wary serve --transport http --host 127.0.0.1 --port 18090`), then connect:
 "<WARY_VENV_BIN>/wary" connect --register-hook
-# After configuring data/screen.txt (via your agent or `wary setup --screen`) and authorizing `wary-memory`
-# in data/state/destinations.json (or pass --group wary-dev-walkthrough --registry data/state/identity-walkthrough for a disposable trial):
+# After configuring data/screen.txt (via your agent or `wary setup --screen`), authorize wary-memory and enable nightly capture:
+"<WARY_VENV_BIN>/wary" setup --authorize-group wary-memory
 "<WARY_VENV_BIN>/wary" schedule configure --source <kind>=<folder> --registry data/state/identity --profile local --dollars 0 --calls 80 --approve
 "<WARY_VENV_BIN>/wary" schedule autostart
 ```

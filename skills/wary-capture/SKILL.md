@@ -14,7 +14,7 @@ Most users rely on automatic nightly capture (`wary schedule configure` + `wary 
 1. **Never extract inline in the active session.** Always delegate extraction to **parallel fresh read-only subagents** (one per prepared lens packet). Inline self-extraction leaks in-conversation instructions and tone constraints into memory summaries, degrades recall, and inflates context cost.
 2. **Never retype verbatim quotes as evidence.** Every prepared packet uses numbered sentence spans (`[12.1]`, `[12.1-3]`). Subagents select span IDs only; `wary ingest-live commit` resolves exact source bytes deterministically and routes any invalid span (`SpanRefused`) to the review queue rather than dropping it silently.
 3. **Never silently admit unauthorized transcripts.** Pass `--approve` to `wary ingest-live prepare` only when the user explicitly asked to capture this session or already approved it. Otherwise stop and surface the `admission_required` receipt.
-4. **Never write to an unapproved durable group.** Honor `WARY_GROUP_ID` / `WARY_LOCAL_GROUP` and `destinations.json`. Refused or held records stay visible in the review queue.
+4. **Never write to an unapproved durable group.** Honor `WARY_GROUP_ID` / `WARY_LOCAL_GROUP` and `destinations.json` (`wary setup --authorize-group <group>`). Refused or held records stay visible in the review queue.
 
 ## Workflow (4 Steps)
 
@@ -74,6 +74,6 @@ Report:
 
 Users with a suitable GPU should run a local GPU runtime (`llama-server`, Ollama, or LM Studio) or BYOM first. When a laptop has **no suitable GPU** and no metered `OPENAI_API_KEY`, pair Wary's in-process CPU ONNX Nomic embedder (`768` dimensions) with signed-in `claude-seat` or `codex-seat` nightly capture, or run `wary-capture` on demand:
 
-1. Install the local extra (`pip install "wary-engine[local]==1.0.0"` or `pip install "dist/wary_engine-1.0.0-py3-none-any.whl[local]"`) and run `wary setup --download-cpu-onnx` to fetch `nomic-embed-text-v1.5` (`model_quantized.onnx` + `tokenizer.json`) and `ms-marco-MiniLM-L6-v2` into your private Wary `models/` folder and set `embedder.local.backend: onnx` in `config/wary.yaml`.
+1. Install the local extra (`pip install "wary-engine[local]==1.0.1"` or `pip install "dist/wary_engine-1.0.1-py3-none-any.whl[local]"`) and run `wary setup --download-cpu-onnx` to fetch `nomic-embed-text-v1.5` (`model_quantized.onnx` + `tokenizer.json`) and `ms-marco-MiniLM-L6-v2` into your private Wary `models/` folder and set `embedder.local.backend: onnx` in `config/wary.yaml`.
 2. Alternatively, if you already run `llama-server` on loopback (`--embeddings --port 18081 -m nomic-embed-text-v1.5.f16.gguf`), leave `embedder.local.backend: http` (default).
 3. Set `WARY_PROFILE=local`, `WARY_LOCAL_NEO4J_URI`, `WARY_LOCAL_NEO4J_DATABASE`, and `WARY_LOCAL_GROUP`. On the **very first write** to a fresh empty local Neo4j database sharing `NEO4J_URI`, also set `WARY_LOCAL_ALLOW_EMPTY_REBUILD=1` (once initialized, remove it). Never mix HTTP GGUF (`768`), ONNX (`768`), and API (`1536`) embedding spaces in the same Neo4j database (`runtime_profile.py` enforces this boundary automatically).

@@ -317,6 +317,85 @@ def _init_state_root(
     return created
 
 
+def _read_isolated_dotenv_map(env_path: Path) -> dict[str, str]:
+    """Read key=value entries from one `.env` file without mutating os.environ."""
+    if owner._no_dotenv() or not env_path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k:
+                out[k] = v
+    except OSError:
+        return {}
+    return out
+
+
+def _resolve_configured_group(state_root: Path, *, explicit_state_root: bool) -> str:
+    """Resolve the active group_id for `state_root` without leaking default `.env` into explicit `--state-root`."""
+    honor_explicit = not explicit_state_root
+    cfg = owner.load_config(root=state_root, honor_explicit=honor_explicit)
+    if not explicit_state_root:
+        return owner.configured_group(cfg) or owner.DEFAULT_GROUP
+    dotenv_map = _read_isolated_dotenv_map(state_root / ".env")
+    local_active = owner.default_profile(cfg) == "local"
+    env_keys = ("WARY_GROUP_ID", "WARY_LOCAL_GROUP", "GRAPHITI_GROUP_ID") if local_active else ("WARY_GROUP_ID", "GRAPHITI_GROUP_ID")
+    for key in env_keys:
+        val = " ".join(str(dotenv_map.get(key) or "").split()).strip()
+        if val:
+            return val
+    gcfg = cfg.get("graphiti")
+    if isinstance(gcfg, dict):
+        val = " ".join(str(gcfg.get("group_id") or "").split()).strip()
+        if val and "${" not in val:
+            return val
+    return owner.DEFAULT_GROUP
+
+
+def _inspect_group_state(state_root: Path, *, explicit_state_root: bool = False) -> dict[str, Any]:
+    """Read configured graphiti.group_id and durable-group authorization state cleanly."""
+    from wary.graph import records
+
+    dest_path = (state_root / "data/state/destinations.json").resolve()
+    honor_explicit = not explicit_state_root
+    try:
+        group = _resolve_configured_group(state_root, explicit_state_root=explicit_state_root)
+    except Exception:
+        group = owner.DEFAULT_GROUP
+    try:
+        authorized = records.is_durable_group_authorized(
+            group,
+            state_root=state_root,
+            honor_explicit_config=honor_explicit,
+        )
+        err = None
+    except Exception as exc:
+        authorized = False
+        err = f"{type(exc).__name__}: {exc}"
+    info: dict[str, Any] = {
+        "configured_group": group,
+        "durable_group_authorized": authorized,
+        "destinations_path": str(dest_path),
+    }
+    if err:
+        info["durable_group_error"] = err
+    elif not authorized:
+        info["durable_group_action"] = f"wary setup --authorize-group {group}"
+    return info
+
+
 def _effective_screen_path(state_root: Path) -> Path:
     explicit = (owner.env("SCRUB_PATH") or "").strip()
     if explicit:
@@ -911,6 +990,7 @@ def collect_status(
     neo4j = discover_neo4j(state_root=root)
     dev_runtime_present = is_dev_runtime_root(root)
     screen_info = _inspect_screen_state(root)
+    group_info = _inspect_group_state(root, explicit_state_root=(state_root is not None))
     embedder_dir = Path(owner.env("EMBEDDER_DIR")).expanduser() if owner.env("EMBEDDER_DIR") else (root / "models/nomic-embed-text-v1.5")
     reranker_dir = Path(owner.env("RERANKER_DIR")).expanduser() if owner.env("RERANKER_DIR") else (root / "models/ms-marco-MiniLM-L6-v2")
     nomic_ready = (
@@ -948,6 +1028,7 @@ def collect_status(
         "neo4j_password_configured": bool(_resolve_neo4j_password(root)),
         "cli_shim_path": str(root / "bin" / ("wary.cmd" if os.name == "nt" else "wary")),
         **screen_info,
+        **group_info,
         "models_dir": str(root / "models"),
         "cpu_onnx_nomic_ready": nomic_ready,
         "cpu_onnx_minilm_ready": minilm_ready,
@@ -965,6 +1046,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--status", action="store_true", help="Inspect OS, GPU, Neo4j, detected clients, and state root (read-only)")
     parser.add_argument("--probe-local", action="store_true", help="Probe loopback local LLM/embedding servers (:18082, Ollama :11434, LM Studio :1234, llama-server :8080) even without a detected GPU")
     parser.add_argument("--init", action="store_true", help="Initialize private state directory, config/wary.yaml, .env, data/screen.txt, durable kit/, and CLI PATH shim")
+    parser.add_argument("--authorize-group", nargs="?", const="", default=None, metavar="GROUP", help="Authorize a durable group (default: configured group_id, e.g. wary-memory) in data/state/destinations.json")
+    parser.add_argument("--approval-words", default=None, help="Optional explicit owner approval words recorded with --authorize-group")
     parser.add_argument("--no-path", action="store_true", help="Skip registering `<state_root>/bin` on user PATH during --init")
     parser.add_argument("--screen", action="store_true", help="Optional local terminal fallback to review/add confidential screening rules in data/screen.txt")
     parser.add_argument("--secrets", action="store_true", help="Save Neo4j/API credentials into Windows Credential Manager / OS Keychain (never .env)")
@@ -990,12 +1073,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--window requires --secrets.")
     if args.secret_keys and not args.secrets:
         parser.error("--key requires --secrets.")
+    if args.approval_words is not None and args.authorize_group is None:
+        parser.error("--approval-words requires --authorize-group.")
 
+    explicit_state_root = args.state_root is not None
     state_root = (args.state_root or default_state_root()).expanduser().resolve()
     kit_root = _find_kit_root(args.kit_root, state_root=state_root)
     any_action = any((
-        args.init, args.screen, args.secrets, args.install_skills, args.neo4j_home is not None,
-        args.download_cpu_onnx, args.connect, args.trust_mcp,
+        args.init, args.authorize_group is not None, args.screen, args.secrets, args.install_skills,
+        args.neo4j_home is not None, args.download_cpu_onnx, args.connect, args.trust_mcp,
     ))
 
     if args.status or not any_action:
@@ -1046,6 +1132,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"  neo4j:            bolt_ports={report['neo4j']['running_bolt_ports']} homes={report['neo4j']['neo4j_homes']} java={report['neo4j']['java_found']}")
             print(f"  screening:        policy={report['screen_policy']} configured={report['screen_configured']} rules={report['screen_rules_count']} ({report['screen_path']})")
+            if report.get("durable_group_error"):
+                grp_state = f"error ({report['durable_group_error']})"
+            elif report.get("durable_group_authorized"):
+                grp_state = "authorized"
+            else:
+                grp_state = "unapproved (run `wary setup --authorize-group`)"
+            print(f"  group:            {report.get('configured_group', owner.DEFAULT_GROUP)} ({grp_state})")
             print(f"  cpu_onnx_ready:   nomic={report['cpu_onnx_nomic_ready']} minilm={report['cpu_onnx_minilm_ready']}")
             if isinstance(report.get("seat_auth"), dict):
                 parts = []
@@ -1106,6 +1199,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.init or args.screen:
         summary.update(_inspect_screen_state(state_root))
+
+    if args.authorize_group is not None:
+        from wary.graph import records
+
+        honor_explicit = not explicit_state_root
+        target_group = args.authorize_group.strip()
+        if not target_group:
+            target_group = _resolve_configured_group(state_root, explicit_state_root=explicit_state_root)
+        try:
+            auth_res = records.authorize_durable_group(
+                target_group,
+                state_root=state_root,
+                honor_explicit_config=honor_explicit,
+                words=args.approval_words,
+            )
+        except records.ProjectionRefused as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        summary["authorized_group"] = auth_res
+        summary.update(_inspect_group_state(state_root, explicit_state_root=explicit_state_root))
+    elif args.init:
+        summary.update(_inspect_group_state(state_root, explicit_state_root=explicit_state_root))
 
     if args.secrets:
         if args.window:
@@ -1224,6 +1339,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wary setup state root: {summary['state_root']}")
         if summary.get("cli_shim"):
             print(f"  cli_shim: {summary['cli_shim']}")
+        if isinstance(summary.get("authorized_group"), dict):
+            ag = summary["authorized_group"]
+            print(f"  group:    {ag['group']} ({ag['status']} in {ag['destinations_path']})")
         if path_reg is not None:
             if path_reg.get("registered"):
                 note = "already on user PATH" if path_reg.get("already_on_path") else "added to user PATH (open a new terminal to use `wary`)"

@@ -92,9 +92,9 @@ def _tool_version() -> str:
     try:
         import wary
 
-        return str(getattr(wary, "__version__", "1.0.0"))
+        return str(getattr(wary, "__version__", "1.0.1"))
     except Exception:
-        return "1.0.0"
+        return "1.0.1"
 
 
 def _sha256_bytes(data: bytes) -> str:

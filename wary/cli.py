@@ -78,9 +78,9 @@ def _package_version() -> str:
             continue
     try:
         mod = import_module('wary')
-        return str(getattr(mod, '__version__', '1.0.0'))
+        return str(getattr(mod, '__version__', '1.0.1'))
     except Exception:
-        return '1.0.0'
+        return '1.0.1'
 
 
 def _format_ops_help() -> str:

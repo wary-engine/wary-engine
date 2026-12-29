@@ -486,7 +486,7 @@ def stage_claude_plugin(
     """Build a versioned native Claude Code plugin bundle (skills + optional hook + MCP) under `<state_root>/claude-plugin/`."""
     import wary
 
-    wary_version = getattr(wary, "__version__", "1.0.0")
+    wary_version = getattr(wary, "__version__", "1.0.1")
 
     resolved_state = state_root.expanduser().resolve()
     market_root = resolved_state / "claude-plugin"

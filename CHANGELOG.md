@@ -4,6 +4,17 @@ All notable public changes to **Wary Engine** are recorded here. Wary Engine fol
 
 Full release artifacts and per-file SHA-256 manifests (`PACKAGE-SHA256.json`) are published on [GitHub Releases](https://github.com/wary-engine/wary-engine/releases).
 
+## [v1.0.1] (`1.0.1`) - 2026-12-29
+
+Patch release removing first-time durable-group onboarding friction while keeping fail-closed group protection intact.
+
+- **Single-step durable group authorization (`wary setup --authorize-group`):**
+  - Added `wary setup --authorize-group [GROUP]` (defaulting to configured `graphiti.group_id` / `wary-memory`, with optional `--approval-words`) backed by atomic `wary.graph.records.authorize_durable_group()` writes to `data/state/destinations.json`, refusing unsafe names and disposable `wary-dev-*` prefixes while preserving existing entries and remaining idempotent on repeats.
+  - Added `configured_group`, `durable_group_authorized`, `destinations_path`, and `durable_group_action` to `wary setup --status` (`--json` and plain text), and updated `ProjectionRefused` errors from `wary schedule configure --approve` and `wary ingest` to print the exact `wary setup --authorize-group <group>` command.
+- **Aligned `wary-memory` onboarding across skills and runbooks:**
+  - Updated `wary-util-onboard`, `README.md`, `AGENTS.md`, `docs/INSTALL-AGENT.md`, `docs/OPERATOR.md`, and `setup.md` so fresh personal installations authorize and write directly to `wary-memory` + `data/state/identity` without a throwaway split-group walkthrough or manual `destinations.json` hand-editing (keeping `wary-dev-walkthrough` strictly optional for disposable trials).
+- **Upgrade notes:** Stop any running `wary serve` process before upgrading on Windows (`Stop-ScheduledTask -TaskName "Wary Services"` and confirm no `wary.exe` remains locked), install `"wary-engine[local]==1.0.1"` (or `"dist/wary_engine-1.0.1-py3-none-any.whl[local]"` from `Wary-v1.0.1.zip`), confirm `wary --version` prints `wary 1.0.1`, run `wary setup --install-skills` and `wary connect --register-hook` (`wary connect --client antigravity` on Antigravity), and restart services with `wary database autostart`.
+
 ## [v1.0.0] (`1.0.0`) - 2026-12-29
 
 First stable **Wary Engine V1 Core** release (includes all `v1.0.0-rc.1` updates below, which remained internal-only and were superseded by `v1.0.0`).

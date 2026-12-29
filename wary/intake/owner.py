@@ -646,19 +646,24 @@ def _user_config_path() -> Path | None:
     return _readable_config_path(_existing_config_paths(_user_config_paths()))
 
 
-def _config_candidates(root: Path | None = None) -> tuple[bool, Iterable[Path]]:
+def _config_candidates(root: Path | None = None, *, honor_explicit: bool = False) -> tuple[bool, Iterable[Path]]:
+    if root is not None and not honor_explicit:
+        return False, _existing_config_paths((
+            root / 'config/wary.yaml',
+            root / 'config/wary.yaml.example',
+        ))
     explicit = env('CONFIG') or os.environ.get('CONFIG_PATH')
     if explicit:
         candidate = Path(explicit)
         if not candidate.is_file():
             raise FileNotFoundError(f'Explicit Wary configuration does not exist: {candidate}')
         return True, (candidate.resolve(),)
-    root = ROOT if root is None else root
+    base = ROOT if root is None else root
     candidates = (
-        root / 'config/wary.yaml',
+        base / 'config/wary.yaml',
         *_user_config_paths(),
         CODE_ROOT / 'config/wary.yaml',
-        root / 'config/wary.yaml.example',
+        base / 'config/wary.yaml.example',
         CODE_ROOT / 'config/wary.yaml.example',
         Path(__file__).resolve().parents[1] / 'config/wary.yaml.example',
     )
@@ -801,10 +806,10 @@ def _mapping_separator(text: str) -> int | None:
     return None
 
 
-def load_config(*, root: Path | None = None) -> dict:
+def load_config(*, root: Path | None = None, honor_explicit: bool = False) -> dict:
     """Load non-secret YAML configuration, caching on path and stat metadata."""
     global _CONFIG_CACHE
-    explicit, candidates = _config_candidates(root)
+    explicit, candidates = _config_candidates(root, honor_explicit=honor_explicit)
     for path in candidates:
         try:
             stat = path.stat()
@@ -844,8 +849,8 @@ def load_config(*, root: Path | None = None) -> dict:
     return _expand_vars(data)
 
 
-def _owner_section(*, root: Path | None = None) -> dict:
-    section = load_config(root=root).get('owner')
+def _owner_section(*, root: Path | None = None, honor_explicit: bool = False) -> dict:
+    section = load_config(root=root, honor_explicit=honor_explicit).get('owner')
     return section if isinstance(section, dict) else {}
 
 
@@ -853,25 +858,25 @@ def _clean_text(value) -> str:
     return ' '.join(str(value or '').split()).strip()
 
 
-def owner_name(*, root: Path | None = None) -> str:
+def owner_name(*, root: Path | None = None, honor_explicit: bool = False) -> str:
     env_val = _clean_text(env('OWNER_NAME'))
     if env_val:
         return env_val
-    cfg_val = _clean_text(_owner_section(root=root).get('name'))
+    cfg_val = _clean_text(_owner_section(root=root, honor_explicit=honor_explicit).get('name'))
     return cfg_val or DEFAULT_OWNER_NAME
 
 
-def owner_role() -> str:
+def owner_role(*, root: Path | None = None, honor_explicit: bool = False) -> str:
     env_val = _clean_text(env('OWNER_ROLE'))
     if env_val:
         return env_val
-    cfg_val = _clean_text(_owner_section().get('role'))
+    cfg_val = _clean_text(_owner_section(root=root, honor_explicit=honor_explicit).get('role'))
     return cfg_val or DEFAULT_OWNER_ROLE
 
 
-def owner_slug() -> str:
+def owner_slug(*, root: Path | None = None, honor_explicit: bool = False) -> str:
     env_val = _clean_text(env('OWNER_SLUG'))
-    raw = env_val or _clean_text(_owner_section().get('slug')) or DEFAULT_OWNER_SLUG
+    raw = env_val or _clean_text(_owner_section(root=root, honor_explicit=honor_explicit).get('slug')) or DEFAULT_OWNER_SLUG
     sanitized = re.sub(r'[^a-z0-9_-]+', '-', raw.lower()).strip('-')
     return sanitized or DEFAULT_OWNER_SLUG
 
@@ -900,10 +905,12 @@ def owner_aliases() -> tuple[str, ...]:
     return tuple(dict.fromkeys(alias for alias in (*base, *extra) if alias))
 
 
-def is_configured_owner(value: object) -> bool:
+def is_configured_owner(value: object, *, root: Path | None = None, honor_explicit: bool = False) -> bool:
     """Write authorization matches only this installation's configured identity."""
     return isinstance(value, str) and value.strip().casefold() in {
-        owner_name().casefold(), owner_slug().casefold(), owner_role().casefold(),
+        owner_name(root=root, honor_explicit=honor_explicit).casefold(),
+        owner_slug(root=root, honor_explicit=honor_explicit).casefold(),
+        owner_role(root=root, honor_explicit=honor_explicit).casefold(),
     }
 
 

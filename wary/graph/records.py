@@ -936,19 +936,151 @@ def group_directory(root: Path, group: str) -> Path:
     return target
 
 
+def _write_json_atomic(dest_path: Path, payload: dict) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(f'.{dest_path.name}.{os.getpid()}.{uuidlib.uuid4().hex[:8]}.tmp')
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def is_durable_group_authorized(
+    group: str,
+    *,
+    state_root: Path | None = None,
+    honor_explicit_config: bool = False,
+) -> bool:
+    """Return True when `group` is a disposable wary-dev-* group or authorized in data/state/destinations.json."""
+    target_root = (state_root or ROOT).expanduser().resolve()
+    group_directory(target_root / 'data/state/record-projection', group)
+    if group.startswith(DEV_PREFIX):
+        return True
+    dest_path = DESTINATIONS if state_root is None else (target_root / 'data/state/destinations.json')
+    if not dest_path.exists():
+        return False
+    try:
+        data = json.loads(dest_path.read_text(encoding='utf-8'))
+    except ValueError as exc:
+        raise ProjectionRefused(f'Invalid JSON in {dest_path}: {exc}') from None
+    if not isinstance(data, dict):
+        raise ProjectionRefused(f'Expected a JSON object in {dest_path}')
+    approved = data.get('durable', [])
+    if approved is None:
+        return False
+    if not isinstance(approved, list):
+        raise ProjectionRefused(f'Expected "durable" list in {dest_path}')
+    owner_root = None if state_root is None else target_root
+    return any(
+        isinstance(d, dict)
+        and d.get('group') == group
+        and owner.is_configured_owner(d.get('approved_by'), root=owner_root, honor_explicit=honor_explicit_config)
+        and bool(str(d.get('words') or '').strip())
+        for d in approved
+    )
+
+
+def authorize_durable_group(
+    group: str,
+    *,
+    state_root: Path | None = None,
+    honor_explicit_config: bool = False,
+    approved_by: str | None = None,
+    words: str | None = None,
+) -> dict:
+    """Record explicit owner authorization for a durable group in data/state/destinations.json."""
+    target_root = (state_root or ROOT).expanduser().resolve()
+    clean_group = str(group or '').strip()
+    if not clean_group:
+        raise ProjectionRefused('Specify a non-empty durable group name to authorize.')
+    group_directory(target_root / 'data/state/record-projection', clean_group)
+    if clean_group.startswith(DEV_PREFIX):
+        raise ProjectionRefused(
+            f'{clean_group} uses the disposable {DEV_PREFIX}* prefix and does not need durable authorization '
+            'in data/state/destinations.json.'
+        )
+    owner_root = None if state_root is None else target_root
+    approver = str(approved_by or owner.owner_name(root=owner_root, honor_explicit=honor_explicit_config)).strip()
+    if not owner.is_configured_owner(approver, root=owner_root, honor_explicit=honor_explicit_config):
+        raise ProjectionRefused(
+            f'approved_by={approver!r} does not match the configured owner identity for {target_root}.'
+        )
+    explicit_words = str(words).strip() if words is not None else ''
+    if words is not None and not explicit_words:
+        raise ProjectionRefused('approval words must be non-empty when provided.')
+    approval_words = explicit_words or f'Owner authorized durable group {clean_group} via wary setup --authorize-group'
+
+    dest_path = DESTINATIONS if state_root is None else (target_root / 'data/state/destinations.json')
+    if dest_path.exists():
+        try:
+            payload = json.loads(dest_path.read_text(encoding='utf-8'))
+        except ValueError as exc:
+            raise ProjectionRefused(f'Invalid JSON in {dest_path}: {exc}') from None
+        if not isinstance(payload, dict):
+            raise ProjectionRefused(f'Expected a JSON object in {dest_path}')
+        durable = payload.get('durable')
+        if durable is None:
+            durable = []
+        elif not isinstance(durable, list):
+            raise ProjectionRefused(f'Expected "durable" list in {dest_path}')
+    else:
+        payload = {}
+        durable = []
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    for idx, entry in enumerate(durable):
+        if (
+            isinstance(entry, dict)
+            and entry.get('group') == clean_group
+            and owner.is_configured_owner(entry.get('approved_by'), root=owner_root, honor_explicit=honor_explicit_config)
+            and bool(str(entry.get('words') or '').strip())
+        ):
+            if explicit_words and entry.get('words') != explicit_words:
+                updated = {
+                    'group': clean_group,
+                    'approved_by': approver,
+                    'date': today,
+                    'words': explicit_words,
+                }
+                durable[idx] = updated
+                payload['durable'] = durable
+                _write_json_atomic(dest_path, payload)
+                return {'status': 'updated', 'group': clean_group, 'entry': updated, 'destinations_path': str(dest_path)}
+            return {
+                'status': 'already_authorized',
+                'group': clean_group,
+                'entry': dict(entry),
+                'destinations_path': str(dest_path),
+            }
+
+    record = {
+        'group': clean_group,
+        'approved_by': approver,
+        'date': today,
+        'words': approval_words,
+    }
+    durable.append(record)
+    payload['durable'] = durable
+    _write_json_atomic(dest_path, payload)
+    return {'status': 'authorized', 'group': clean_group, 'entry': record, 'destinations_path': str(dest_path)}
+
+
 def dev_group(group: str) -> str:
     """A group records mode may write: a disposable wary-dev-* group, or a durable one approved by name in
     data/state/destinations.json ({"durable": [{"group", "approved_by", "date", "words"}]}).
     The approval names its group and records the authorizing words; nothing widens the guard by prefix."""
-    group_directory(ROOT / 'data/state/record-projection', group)
-    if group.startswith(DEV_PREFIX):
+    if is_durable_group_authorized(group):
         return group
-    approved = json.loads(DESTINATIONS.read_text(encoding='utf-8')).get('durable', []) if DESTINATIONS.exists() else []
-    if any(d.get('group') == group and owner.is_configured_owner(d.get('approved_by'))
-           and d.get('words') for d in approved):
-        return group
-    raise ProjectionRefused(f'records mode writes only to a {DEV_PREFIX}* group or an approved durable destination '
-                            f'(data/state/destinations.json); {group} is neither')
+    raise ProjectionRefused(
+        f'records mode writes only to a {DEV_PREFIX}* group or an approved durable destination '
+        f'(data/state/destinations.json); {group} is neither. '
+        f'Authorize it explicitly with: wary setup --authorize-group {group}'
+    )
 
 
 def refuse_legacy_copy_settings():

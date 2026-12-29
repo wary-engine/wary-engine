@@ -6,7 +6,7 @@ Use this playbook and command reference when setting up Wary Engine on the user'
 
 ## Establish the destination
 
-1. Run `wary setup --status --json` to inspect OS, Python, GPU hardware, Neo4j ports/homes, Java home, detected clients, and seat sign-in status (`seat_auth`) without modifying state. Start with a disposable loopback database (`wary database start --home PATH` for Neo4j Community 5.24+, which configures loopback-only Neo4j, auto-detects portable Java 21 ZIPs extracted into `<WARY_ROOT>/vendor/jdk` when `winget`/admin is unavailable, and auto-generates a strong random `NEO4J_PASSWORD` straight into Windows Credential Manager / macOS Keychain as the recommended default), a new `wary-dev-*` group, and a fresh registry. Whenever the operator wants to supply an existing standalone Neo4j password, choose a custom password, or store an API key, launch `wary setup --secrets --window --key <NAME>` so a dedicated local terminal window pops up for a single paste/entry straight into Credential Manager / OS Keychain (never write passwords or API keys into `.env` or ask for them in chat).
+1. Run `wary setup --status --json` to inspect OS, Python, GPU hardware, Neo4j ports/homes, Java home, configured group authorization (`configured_group`, `durable_group_authorized`), detected clients, and seat sign-in status (`seat_auth`) without modifying state. Start with a local loopback database (`wary database start --home PATH` for Neo4j Community 5.24+, which configures loopback-only Neo4j, auto-detects portable Java 21 ZIPs extracted into `<WARY_ROOT>/vendor/jdk` when `winget`/admin is unavailable, and auto-generates a strong random `NEO4J_PASSWORD` straight into Windows Credential Manager / macOS Keychain as the recommended default). With explicit user approval after confirming `owner.name` and `owner.slug`, authorize the default `wary-memory` group via `wary setup --authorize-group wary-memory` and use `data/state/identity` (use a disposable `wary-dev-*` group such as `wary-dev-walkthrough` and `data/state/identity-walkthrough` only if the user explicitly requests a throwaway trial or is testing against an existing production database). Whenever the operator wants to supply an existing standalone Neo4j password, choose a custom password, or store an API key, launch `wary setup --secrets --window --key <NAME>` so a dedicated local terminal window pops up for a single paste/entry straight into Credential Manager / OS Keychain (never write passwords or API keys into `.env` or ask for them in chat).
 2. Check the GPU, installed runtimes, available model IDs (`local_llm_runtime.discovered_servers`; pass `--probe-local` on no-GPU hosts when checking a CPU/external loopback server), and responding loopback endpoints (`:18082`, Ollama `:11434`, LM Studio `:1234`, `llama-server` `:8080`). When a responding local LLM server is discovered, `wary setup --init` automatically seeds `llm.providers.local.api_url` and `model` into `config/wary.yaml`. If a suitable GPU is present, recommend local GPU models (`llama-server`, Ollama, or LM Studio) or BYOM first. If no suitable GPU is present, offer the in-process CPU ONNX Nomic fallback (`wary setup --download-cpu-onnx`, explicit user opt-in) paired with signed-in `claude-seat` or `codex-seat` (auto-selected by `wary setup --init`), or an authorized API provider. [Hardware discovery](../skills/wary-util-onboard/SKILL.md) · [Platform install commands](#install-python-packages)
 3. Keep the existing graph's embedding space. Record the selected provider and exact model for each role, fixture results, elapsed time and usage in the provider's billing units. Mark unavailable costs as unknown. Preserve existing working settings and obtain authorization before enabling a new destination. [Configure Neo4j and identity](#configure-identity-secrets-and-routing) · [Account setup](#extract-with-a-signed-in-codex-or-claude-account)
 
@@ -46,19 +46,19 @@ The sections below supply exact cross-platform commands and templates for the lo
 
 ### Install Python packages
 
-Install the prebuilt wheel from PyPI (`wary-engine[local]==1.0.0`) or from `dist/` inside the extracted release ZIP into a dedicated virtual environment under `<WARY_ROOT>` (`%LOCALAPPDATA%\Wary` on Windows, `~/Library/Application Support/Wary` on macOS, `~/.local/share/wary` on Linux):
+Install the prebuilt wheel from PyPI (`wary-engine[local]==1.0.1`) or from `dist/` inside the extracted release ZIP into a dedicated virtual environment under `<WARY_ROOT>` (`%LOCALAPPDATA%\Wary` on Windows, `~/Library/Application Support/Wary` on macOS, `~/.local/share/wary` on Linux):
 
 ```powershell
 py -3 -m venv "$env:LOCALAPPDATA\Wary\.venv"
-& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0"
-# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.0-py3-none-any.whl[local]"
+& "$env:LOCALAPPDATA\Wary\.venv\Scripts\python.exe" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.1"
+# Or from an extracted release ZIP: ... install "dist\wary_engine-1.0.1-py3-none-any.whl[local]"
 & "$env:LOCALAPPDATA\Wary\.venv\Scripts\wary.exe" setup --init --install-skills
 ```
 
 ```sh
 python3 -m venv "$HOME/.local/share/wary/.venv"   # macOS: "$HOME/Library/Application Support/Wary/.venv"
-"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.0"
-# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.0-py3-none-any.whl[local]"
+"$HOME/.local/share/wary/.venv/bin/python" -m pip --disable-pip-version-check install "wary-engine[local]==1.0.1"
+# Or from an extracted release ZIP: ... install "dist/wary_engine-1.0.1-py3-none-any.whl[local]"
 "$HOME/.local/share/wary/.venv/bin/wary" setup --init --install-skills
 ```
 
@@ -90,7 +90,7 @@ For an external Neo4j Desktop or standalone Community Server bound to loopback, 
 NEO4J_URI=bolt://127.0.0.1:19187
 NEO4J_DATABASE=neo4j
 NEO4J_USER=neo4j
-GRAPHITI_GROUP_ID=wary-dev-walkthrough
+GRAPHITI_GROUP_ID=wary-memory
 ```
 
 If using Docker instead, set `NEO4J_AUTH` privately in the launching shell and publish only loopback ports:
@@ -122,10 +122,10 @@ wary admit --kind codex --path "PATH_TO_TRANSCRIPT"
 
 ### Use OpenAI with a personal graph
 
-Set `llm.provider` and `embedder.provider` to `openai` in private `config/wary.yaml`, store `OPENAI_API_KEY` via `wary setup --secrets --window --key OPENAI_API_KEY` (never in `.env`), and preview a bounded ingest (replace `SOURCE_REF` with the admission ref):
+Set `llm.provider` and `embedder.provider` to `openai` in private `config/wary.yaml`, store `OPENAI_API_KEY` via `wary setup --secrets --window --key OPENAI_API_KEY` (never in `.env`), authorize `wary-memory` via `wary setup --authorize-group wary-memory` (or pass `--group wary-dev-walkthrough --registry data/state/identity-walkthrough` for a disposable trial), and preview a bounded ingest (replace `SOURCE_REF` with the admission ref):
 
 ```sh
-wary ingest --profile api --provider openai --run data/runs/walkthrough --group wary-dev-walkthrough --selection personal --ref SOURCE_REF --registry data/state/identity-walkthrough --neo4j-uri bolt://127.0.0.1:19187 --neo4j-database neo4j --dollars 0.80 --calls 40 --dry-run
+wary ingest --profile api --provider openai --run data/runs/walkthrough --group wary-memory --selection personal --ref SOURCE_REF --registry data/state/identity --neo4j-uri bolt://127.0.0.1:19187 --neo4j-database neo4j --dollars 0.80 --calls 40 --dry-run
 ```
 
 For a custom hosted endpoint (such as xAI / Grok at `https://api.x.ai/v1` with `XAI_API_KEY`, or OpenRouter / LiteLLM), configure its HTTPS URL, model names, dimensions, rates and endpoint-specific `api_key_env` in the provider blocks. Use a fresh database and registry when changing embedding spaces. [Configuration example](../config/wary.yaml.example)
@@ -154,17 +154,17 @@ Run ingest with `--profile local --provider local --dollars 0`, and remove `WARY
 
 ### Extract with a signed-in Codex or Claude account
 
-Configure local embeddings (`:18081` or `wary setup --download-cpu-onnx`) and MiniLM, verify `codex login status` (`codex-seat`) or `claude auth status` (`claude-seat`), and preview a zero-API-spend ingest:
+Configure local embeddings (`:18081` or `wary setup --download-cpu-onnx`) and MiniLM, authorize `wary-memory` via `wary setup --authorize-group wary-memory`, verify `codex login status` (`codex-seat`) or `claude auth status` (`claude-seat`), and preview a zero-API-spend ingest:
 
 ```sh
-wary ingest --profile local --provider codex-seat --selection personal --ref SOURCE_REF --run data/runs/walkthrough --registry data/state/identity-walkthrough --group wary-dev-walkthrough --neo4j-uri bolt://127.0.0.1:19187 --neo4j-database neo4j --dollars 0 --calls 40 --dry-run
+wary ingest --profile local --provider codex-seat --selection personal --ref SOURCE_REF --run data/runs/walkthrough --registry data/state/identity --group wary-memory --neo4j-uri bolt://127.0.0.1:19187 --neo4j-database neo4j --dollars 0 --calls 40 --dry-run
 ```
 
 Swap `--provider claude-seat` on Claude-only machines. If the CLI rejects the model, set `llm.providers.codex-seat.model` or `llm.providers.claude-seat.model` in `config/wary.yaml` and preview again. (For optional immediate capture without waiting for nightly runs, see [`wary-capture`](../skills/wary-capture/SKILL.md) / `wary ingest-live`.)
 
 ### Extract and verify one source
 
-After user approval, repeat the dry-run ingest command without `--dry-run` (pass `--manual-review` to pause governing/principles layers for human edits). Run `wary preflight --status --run data/runs/walkthrough`, confirm Neo4j `SHOW INDEXES` reports indexes online, start `wary serve --config config/wary.yaml --transport http --host 127.0.0.1 --port 18090 --group-id wary-dev-walkthrough`, check `http://127.0.0.1:18090/health`, and run `wary connect --register-hook`.
+After user approval, repeat the dry-run ingest command without `--dry-run` (pass `--manual-review` to pause governing/principles layers for human edits). Run `wary preflight --status --run data/runs/walkthrough`, confirm Neo4j `SHOW INDEXES` reports indexes online, start `wary serve --config config/wary.yaml --transport http --host 127.0.0.1 --port 18090`, check `http://127.0.0.1:18090/health`, and run `wary connect --register-hook`.
 
 ### Compare the first replies on your own decision
 
@@ -186,7 +186,7 @@ On Windows, stop any running `wary serve` process (including `Wary Services` aut
 
 1. Stop `wary serve` before running `pip`. On Windows, run `Stop-ScheduledTask -TaskName "Wary Services"` (if autostart is enabled) **and** confirm no `wary.exe` / `wary serve` process remains running (builds before `alpha.56` leave the reader alive after `Stop-ScheduledTask`). On macOS/Linux, unload or stop the user service (`launchctl bootout "gui/$(id -u)/dev.wary.services"` / `systemctl --user stop wary-services.service`) or stop any manually started `wary serve`.
 2. **Upgrading from `alpha.47` or earlier (`wary` -> `wary-engine` migration):** run `python -m pip uninstall -y wary` first (if both were installed, uninstall both `wary` and `wary-engine`). `<WARY_ROOT>/data/` (including `data/screen.txt`) stays untouched.
-3. Install the new wheel inside `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.0"` (or `"dist/wary_engine-1.0.0-py3-none-any.whl[local]"`) and verify `wary --version` prints `wary 1.0.0`. If an interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.0"`.
+3. Install the new wheel inside `.venv`: `python -m pip install --upgrade "wary-engine[local]==1.0.1"` (or `"dist/wary_engine-1.0.1-py3-none-any.whl[local]"`) and verify `wary --version` prints `wary 1.0.1`. If an interrupted upgrade left `~ary*` directories in `site-packages`, delete them and run `python -m pip install --force-reinstall --no-deps "wary-engine==1.0.1"`.
 4. Run `wary setup --install-skills` and `wary connect --register-hook` (pass `--client all` on multi-client machines; Antigravity: `wary connect --client antigravity`) to refresh global skills, update Claude Code's plugin cache, and surface any stale-config warnings.
 5. Restart services: run `wary database autostart` (refreshes the launcher) and on Windows `Start-ScheduledTask -TaskName "Wary Services"` (or restart `wary serve` directly for external Neo4j). Skip `wary database init-embeddings`, screening setup, and `wary database start --home` on an existing installation.
 

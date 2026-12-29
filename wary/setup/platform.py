@@ -62,6 +62,24 @@ def default_state_root(*, home: Path | None = None, ignore_env: bool = False) ->
         env_root = (os.environ.get("WARY_STATE_ROOT") or "").strip()
         if env_root:
             return Path(env_root).expanduser().resolve()
+        here = Path(__file__).resolve()
+        if (
+            len(here.parents) >= 3
+            and here.parent.name == "setup"
+            and here.parents[1].name == "wary"
+            and here.parents[2].name in ("site-packages", "dist-packages")
+        ):
+            venv_candidates: list[Path] = []
+            for ancestor in here.parents:
+                if ancestor.name in (".venv", "venv"):
+                    venv_candidates.append(ancestor.parent)
+                    break
+            prefix = Path(sys.prefix).resolve()
+            if prefix.name in (".venv", "venv") and prefix.parent not in venv_candidates:
+                venv_candidates.append(prefix.parent)
+            for parent in venv_candidates:
+                if (parent / "config/wary.yaml").is_file() or (parent / "data/screen.txt").is_file():
+                    return parent
     user_home = (home or Path.home()).expanduser()
     if sys.platform == "win32":
         local_app = (os.environ.get("LOCALAPPDATA") or "").strip() if home is None else ""
